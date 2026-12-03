@@ -11,7 +11,15 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - **N1.2 mostly DONE (session 3, Nipun approved each GitHub step):** first commit `fbc54c4` pushed to `main` on
   github.com/reddypnipun/UdyogSaathi (no `.env`/`.venv`); CI ran green. Remote URL carries the `reddypnipun@` username
   so this repo uses that login only. Branch protection on `main`: PR required, 1 approval, `agent-and-api` check
-  required (admins can bypass). `gh` CLI installed and logged in as reddypnipun.
+  required (admins can bypass). `gh` CLI installed and logged in as reddypnipun. Board created:
+  https://github.com/users/reddypnipun/projects/1 (To do, Doing, Review, Done; 68 cards, one per task id).
+- **N2.2 Freight DONE (early):** `engine/freight.py` all_in_trip, per_kg (actual load; zero, negative or over-capacity
+  load raises ValueError), rank_transporters (optional `reliability` dict as tie-break, unknown last).
+  9 tests in `engine/tests/test_freight.py`.
+- **N2.3 Landed cost DONE (early):** `engine/landed.py` landed_per_kg (ex-works freight from the rate or the argument,
+  loading, "terms not included" = 0, GST only if not claimable; Missing for unknown freight or GST %),
+  rank_suppliers (leaves out rates that come back Missing). 11 tests in `engine/tests/test_landed.py`.
+  Both worked-example tests now pass, so the CI `engine` job is green.
 - **N1.1 prep DONE:** agenda and checklist in `docs/KICKOFF.md`.
 - **N1.3 freeze prep DONE:** `docs/contracts/CHANGELOG.md` (freeze steps, request log, the `contracts-v1` tag commands)
   and `docs/contracts/REQUEST_TEMPLATE.md`.
@@ -36,9 +44,8 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 
 ## Blocked (needs a person, data or an account)
 - **N1.1 Kickoff** - the meeting needs the whole team; run it from `docs/KICKOFF.md`.
-- **N1.2 rest** - Projects board (needs `gh auth refresh -s project` by Nipun first). Teammates added: Tarang
-  (Tarang-Nanwatkar) accepted; Pallavi (pallaviGitt053) and Priyanshu (priyanshu-1010101) invites pending.
-  Each teammate clones and runs `pytest -q agent api`.
+- **N1.2 rest** - Teammates added: Tarang (Tarang-Nanwatkar) accepted; Pallavi (pallaviGitt053) and Priyanshu
+  (priyanshu-1010101) invites pending. Each teammate clones and runs `pytest -q agent api`.
 - **N1.3 Contract freeze** - needs teammates' field requests (template ready). Then merge the `contract` PR if any,
   tag `contracts-v1` (commands in `docs/contracts/CHANGELOG.md`) and post "contracts frozen".
 - **N1.5 Day 1 gate** - WhatsApp run at `/runs` (Tarang) and dashboard shell (Priyanshu).
@@ -48,17 +55,14 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - Supplier `loading_charge` is ignored (unit ambiguous). Transporter extras not said are taken as 0.
 
 ## Next step (for me or my Claude)
-1. Nipun: run `gh auth refresh -s project`, then Claude creates the board; Pallavi and Priyanshu accept their invites.
+1. Pallavi and Priyanshu accept their repo invites; a teammate reviews PR #1.
 2. Collect teammates' contract requests, decide them with the N1.3 prompt in the plan, run
    `pytest -q agent api engine/tests/test_contracts.py`, post "contracts frozen".
 3. When Pallavi sends her 5 real QuoteDrafts: add them as tests in `engine/tests/test_normalise.py`.
-4. Day 2: N2.1 edge cases, N2.2 `engine/freight.py`, N2.3 `engine/landed.py` (prompts in the plan). The two
-   failing tests in `engine/tests/test_worked_example.py` turn green with those.
+4. Day 2: N2.1 normaliser edge cases and N2.4 guardrail tests (N2.2 and N2.3 are already done).
 
 ## How to check it works
 - `pytest -q agent api` (11 pass)
 - `pytest -q engine/tests/test_normalise.py` (18 pass)
 - `pytest -q engine/tests/test_contracts.py` (9 pass)
-- Full run (re-verified session 3 on Windows): `pytest -q agent api engine` -> 43 passed, 2 failed (the 2 expected Day 2 tests below).
-- `pytest -q engine` -> only `test_transporters_rank_a_first` and `test_delivered_supplier_beats_cheaper_ex_works`
-  fail (expected until Day 2).
+- Full run (session 3 on Windows): `pytest -q agent api engine` -> 65 passed, 0 failed.

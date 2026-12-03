@@ -24,7 +24,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate     macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 copy .env.example .env        # macOS/Linux: cp .env.example .env
-pytest -q agent api           # passes on Day 1 (engine tests go green on Day 3)
+pytest -q agent api engine    # all green
 python -m scripts.offline_demo  # the demo story with no API key
 uvicorn api.main:app --reload --port 8000   # http://localhost:8000/docs
 ```
@@ -58,10 +58,10 @@ Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/N
 |---|---|---|
 | Setup: `.env`, `.venv`, tests, offline demo | DONE | Windows `.venv` built; `pytest -q agent api` 11 pass; offline demo runs. |
 | N1.1 Kickoff | READY | Agenda and checklist in `docs/KICKOFF.md`. The meeting needs the whole team. |
-| N1.2 Repo and board | PARTIAL | Pushed to `main`, CI green, branch protection on. Teammates invited (Pallavi and Priyanshu still to accept). Board waits on `gh auth refresh -s project`. |
+| N1.2 Repo and board | PARTIAL | Pushed to `main`, CI green, branch protection on, [board](https://github.com/users/reddypnipun/projects/1) with 68 cards. Pallavi and Priyanshu still to accept their invites. |
 | N1.3 Contract freeze | READY | Changelog, request template and `contracts-v1` tag steps in `docs/contracts/`. Freeze waits for teammates' requests. |
 | N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py` (re-verified on Windows). Pallavi's 5 real QuoteDrafts still to add (P1.2). |
+| N2.2 Freight, N2.3 Landed cost | DONE (early) | `engine/freight.py`, `engine/landed.py`; 20 new tests; worked-example ranking tests green. |
 | N1.5 Day 1 gate | BLOCKED | Nipun's part (tests green) passes; WhatsApp run needs Tarang, dashboard shell needs Priyanshu. |
 
-Test state: `pytest -q agent api engine` -> 43 passed, 2 failed. The 2 failures are
-`test_transporters_rank_a_first` and `test_delivered_supplier_beats_cheaper_ex_works`, expected until Day 2 (N2.2, N2.3).
+Test state: `pytest -q agent api engine` -> 65 passed, 0 failed.
