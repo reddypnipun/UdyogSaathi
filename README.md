@@ -50,7 +50,7 @@ Set `USE_FAKE_LLM=1` to work with no API calls at all.
 
 See `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`, and your own plan in `docs/plan/`.
 
-## Where Nipun's Day 1 stopped (read this before continuing)
+## Where Nipun's work stands (read this before continuing)
 
 Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/Nipun.md).
 
@@ -62,6 +62,14 @@ Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/N
 | N1.3 Contract freeze | READY | Changelog, request template and `contracts-v1` tag steps in `docs/contracts/`. Freeze waits for teammates' requests. |
 | N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py` (re-verified on Windows). Pallavi's 5 real QuoteDrafts still to add (P1.2). |
 | N2.2 Freight, N2.3 Landed cost | DONE (early) | `engine/freight.py`, `engine/landed.py`; 20 new tests; worked-example ranking tests green. |
+| N2.1 Normaliser edge cases | DONE | `engine/tests/test_normalise_edge.py`; real drafts go in `engine/tests/real_quote_drafts.json`. |
+| N2.4 Guardrail tests | DONE | G1-G12 each tested (`agent/tests/test_guardrails_all.py`); G6/G7 rounding fixed. |
+| N3.1, N3.2 Cost engine | DONE (early) | `engine/cost.py`; worked example fully green; demo numbers tested. |
+| N3.4 Settings validation | DONE | `PUT /settings` returns 422 with a readable message. |
+| N4.2 Engine edge cases | DONE | Suspicious rate, counter below floor, price moves. |
+| N4.3 Red-team | DONE (tests) | `agent/tests/test_red_team.py`; live run with Pallavi on Day 4. |
+| N4.4 Deck v1 | DRAFT | `docs/deck/DECK_v1.md`; `[FILL]` items from teammates. |
+| N3.3, N3.5, N4.1, N4.5, Day 5 | READY | People-only steps: `docs/RUNBOOK_NIPUN.md`. |
 | N1.5 Day 1 gate | BLOCKED | Nipun's part (tests green) passes; WhatsApp run needs Tarang, dashboard shell needs Priyanshu. |
 
-Test state: `pytest -q agent api engine` -> 65 passed, 0 failed.
+Test state: `pytest -q agent api engine` -> 144 passed, 0 failed.

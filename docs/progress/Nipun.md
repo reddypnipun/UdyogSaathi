@@ -1,6 +1,7 @@
 # Nipun: progress
 
-Plan: `docs/plan/Nipun.md`. Last updated: Day 1, by Claude (Day 1 session 3, on Nipun's Windows PC).
+Plan: `docs/plan/Nipun.md`. Last updated: by Claude (session 4, on Nipun's Windows PC). All code tasks for Days 1-4 are done; what is left needs
+people and is listed step by step in `docs/RUNBOOK_NIPUN.md`.
 Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an account), TODO.
 
 ## Done
@@ -20,6 +21,30 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
   loading, "terms not included" = 0, GST only if not claimable; Missing for unknown freight or GST %),
   rank_suppliers (leaves out rates that come back Missing). 11 tests in `engine/tests/test_landed.py`.
   Both worked-example tests now pass, so the CI `engine` job is green.
+- **N3.1 + N3.2 Cost engine DONE (early):** `engine/cost.py` cost_enquiry (draft-recipe wastage, cheapest fresh
+  transporter for the whole order with as many trips as needed, landed-cost ranking, stale handling, outbound freight
+  when the seller pays, 3% steel buffer unless firm/written, 5% freight buffer if verbal, reasons and options on
+  amber/red), price_check, green_price. C and W are rounded to the paisa, then every price is computed from W.
+  Demo numbers (Sharma 84.20 voice note, 500 pcs, Rs 120): W 101.38, walk-away 119.27, suggested 126.73, amber,
+  margin 0.1552. Whole worked example green. 30+ tests in `engine/tests/test_cost.py`.
+  Decision: if every rate is stale, the best stale rate is still costed (so the owner sees a number) and all stale
+  ids go in stale_rate_ids, which blocks the quote (G8).
+- **N2.1 Normaliser edge cases DONE:** `engine/tests/test_normalise_edge.py` (tonne + GST included, quintal, spoken
+  paise, past validity, piece, terms). Pallavi's real drafts go in `engine/tests/real_quote_drafts.json` (empty now).
+- **N2.4 Guardrail tests DONE:** `agent/tests/test_guardrails_all.py` maps G1-G12 to a test each. Fixes in
+  `agent/guardrails.py`: G6 accepts a tool number rounded to fewer decimals and a fraction shown as a percent
+  (0.1552 -> "15.5%"); G7 catches a secret written rounded ("119", "119.3", "119.27") but not a price written with
+  paise that only rounds near one ("120.00" vs 119.50).
+- **N3.4 Settings validation DONE:** `Settings` model validator in `shared/models.py` (floor 0-60%, cushion 0-10%,
+  buffers 0-20%, target above floor, stretch above target). `PUT /settings` returns 422 with the message; tested in
+  `engine/tests/test_settings.py`. Logged in `docs/contracts/CHANGELOG.md`.
+- **N4.2 Engine edge cases DONE:** `screen_suspicious` (20% under the 3-month average -> warning, never best),
+  buyer counter below floor is red with a reason, `price_moves` month-on-month data. The `cost_enquiry` tool uses
+  `screen_suspicious` when the store has a `price_history()` method (not in the AgentStore protocol yet: Tarang).
+- **N4.3 Red-team DONE as tests:** `agent/tests/test_red_team.py`, every row of the plan's attack table through the
+  real loop and real engine. The live run through `/simulate/message` is in the runbook.
+- **N4.4 Deck v1 drafted:** `docs/deck/DECK_v1.md` (8 slides + 4 backups + speaker notes). `[FILL]` marks teammates'
+  lines, the eval number and screenshots.
 - **N1.1 prep DONE:** agenda and checklist in `docs/KICKOFF.md`.
 - **N1.3 freeze prep DONE:** `docs/contracts/CHANGELOG.md` (freeze steps, request log, the `contracts-v1` tag commands)
   and `docs/contracts/REQUEST_TEMPLATE.md`.
@@ -40,7 +65,7 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - Seed data in `engine/seed/steel_brackets.json` (5 suppliers, 3 transporters, 1 buyer, recipe, history, deliveries).
 
 ## In progress
-- Nothing. Day 1 work that needs no teammate is finished; everything left is BLOCKED below.
+- Nothing. Every remaining item needs a person; see `docs/RUNBOOK_NIPUN.md`.
 
 ## Blocked (needs a person, data or an account)
 - **N1.1 Kickoff** - the meeting needs the whole team; run it from `docs/KICKOFF.md`.
@@ -49,20 +74,24 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - **N1.3 Contract freeze** - needs teammates' field requests (template ready). Then merge the `contract` PR if any,
   tag `contracts-v1` (commands in `docs/contracts/CHANGELOG.md`) and post "contracts frozen".
 - **N1.5 Day 1 gate** - WhatsApp run at `/runs` (Tarang) and dashboard shell (Priyanshu).
-- Adding Pallavi's 5 real QuoteDrafts as extra normaliser tests - needs her live Claude run (P1.2).
+- Adding Pallavi's 5 real QuoteDrafts - needs her live Claude run (P1.2); slot ready in `engine/tests/real_quote_drafts.json`.
+- **N3.3, N3.5, N4.1, N4.5, Day 5** - pairing, integration, cut call, freeze, rehearsals, submission: people only.
+  Checklists in `docs/RUNBOOK_NIPUN.md`.
+- **CI `engine` job required** - remove `continue-on-error` (Tarang's `.github/`) and add the check (command in the runbook).
 
 ## Known gaps (decide later)
 - Supplier `loading_charge` is ignored (unit ambiguous). Transporter extras not said are taken as 0.
+- Inbound freight for a supplier's own `freight_per_kg` gets no verbal buffer (we don't know if it was verbal).
+- Seed rate for Sharma is `is_firm: true`, so seed-only costing is green at Rs 120 (W 99.36); the demo voice note
+  stages it as not firm, which gives the amber demo numbers.
 
 ## Next step (for me or my Claude)
 1. Pallavi and Priyanshu accept their repo invites; a teammate reviews PR #1.
 2. Collect teammates' contract requests, decide them with the N1.3 prompt in the plan, run
    `pytest -q agent api engine/tests/test_contracts.py`, post "contracts frozen".
-3. When Pallavi sends her 5 real QuoteDrafts: add them as tests in `engine/tests/test_normalise.py`.
-4. Day 2: N2.1 normaliser edge cases and N2.4 guardrail tests (N2.2 and N2.3 are already done).
+3. When Pallavi sends her 5 real QuoteDrafts: add them to `engine/tests/real_quote_drafts.json`.
+4. Follow `docs/RUNBOOK_NIPUN.md` day by day.
 
 ## How to check it works
-- `pytest -q agent api` (11 pass)
-- `pytest -q engine/tests/test_normalise.py` (18 pass)
-- `pytest -q engine/tests/test_contracts.py` (9 pass)
-- Full run (session 3 on Windows): `pytest -q agent api engine` -> 65 passed, 0 failed.
+- `pytest -q agent api engine` -> 144 passed, 0 failed (session 4, Windows).
+- `python -m scripts.offline_demo` runs end to end: costing, G1 block, approval request.

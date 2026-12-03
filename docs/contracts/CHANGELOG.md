@@ -23,6 +23,13 @@ gets a line here in the same `contract` PR. Newest first.
 |---|---|---|---|
 | (none yet) | | | |
 
+## Changes after the baseline
+| Date | Change | Contract impact |
+|---|---|---|
+| 2026-12-04 | `Settings` gets a validator (N3.4): floor 0-60%, cushion 0-10%, buffers 0-20%, target > floor, stretch > target | No field changed. `PUT /settings` now returns 422 for bad values. |
+| 2026-12-04 | `W` also includes outbound freight when the seller pays (it is in `C`, so `W >= C` always) | Formula note in `docs/CONTRACTS.md` section 2. No signature change. |
+| 2026-12-04 | New engine helpers (not in the public API): `freight.rank_transporters(..., reliability=None)`, `cost.screen_suspicious`, `cost.price_moves`, `cost.green_price` | None: `cost_enquiry`, `price_check`, `normalise`, `is_price_allowed` signatures unchanged. |
+
 ## Versions
 ### contracts-v1 (pending sign-off)
 - Baseline: models, engine API, store protocol, tools, REST routes and button ids exactly as in `docs/CONTRACTS.md`

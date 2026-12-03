@@ -29,10 +29,18 @@ def cost_enquiry_tool(args: CostIn, ctx: ToolContext) -> ToolResult:
     recipe = s.recipe_for(e.product)
     if not recipe:
         return ToolResult(ok=False, error=f"no recipe for {e.product}", ask_owner=f"How much material per {e.product}?")
-    out = cost_enquiry(e, s.rates_for(recipe.material), s.freight_rates(), recipe, s.settings(),
-                       ctx.event.created_at.date())
+    from engine.cost import screen_suspicious
+    rates = s.rates_for(recipe.material)
+    # N4.2: if the store keeps monthly price history (optional, not in the AgentStore protocol yet),
+    # a rate 20% under the 3-month average is set aside and the owner is asked to check it.
+    history_fn = getattr(s, "price_history", None)
+    flagged: list[str] = []
+    if callable(history_fn):
+        rates, flagged = screen_suspicious(rates, history_fn(), recipe.material)
+    out = cost_enquiry(e, rates, s.freight_rates(), recipe, s.settings(), ctx.event.created_at.date())
     if isinstance(out, Missing):
         return ToolResult(ok=False, error="missing: " + ", ".join(out.missing))
+    out.warnings = flagged + out.warnings
     s.save_result(out)
     return ToolResult(ok=True, data=out.model_dump(mode="json"))
 
