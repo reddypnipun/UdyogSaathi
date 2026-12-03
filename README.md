@@ -34,11 +34,11 @@ Set `USE_FAKE_LLM=1` to work with no API calls at all.
 
 ## CI
 
-Before the first push, Nipun copies `docs/setup/ci.yml` to `.github/workflows/ci.yml` (the setup tool could not write into `.github/`).
+`.github/workflows/ci.yml` runs on every push and PR. `agent-and-api` must pass to merge into `main`; `engine` is allowed to fail until Day 3.
 
 ## Branch workflow (everyone)
 
-1. `main` is always demo-able. Nobody pushes to `main` directly; Nipun turns on branch protection on Day 1.
+1. `main` is always demo-able. Nobody pushes to `main` directly: branch protection is on (PR, 1 approval, `agent-and-api` green).
 2. One branch per task: `<name>/<task-id>-<short>` e.g. `pallavi/P2.3-extract-quote`, `tarang/T2.1-webhook-audio`.
 3. Start of every session: `git checkout main && git pull && git checkout -b <branch>` (or `git rebase main` on your branch).
 4. Small PRs (under ~300 lines). Title starts with the task id. `pytest -q agent api engine` must pass.
@@ -56,11 +56,11 @@ Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/N
 
 | Task | Status | Notes |
 |---|---|---|
-| Setup: `.env`, tests, offline demo | DONE | `.env` created; `pytest -q agent api` 11 pass; offline demo runs. Windows `.venv` still to be created by Nipun. |
-| N1.1 Kickoff | BLOCKED | Needs the whole team. |
-| N1.2 Repo and board | PARTIAL | `.github/workflows/ci.yml` copied locally. First commit, push, branch protection, board and adding teammates need Nipun on GitHub (Claude does not touch GitHub). |
-| N1.3 Contract freeze | PARTIAL | `engine/tests/test_contracts.py` proves docs, models, seed and engine API match. Freeze waits for teammates' field requests. |
-| N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py`. Pallavi's 5 real QuoteDrafts still to add (needs her P1.2 run). |
+| Setup: `.env`, `.venv`, tests, offline demo | DONE | Windows `.venv` built; `pytest -q agent api` 11 pass; offline demo runs. |
+| N1.1 Kickoff | READY | Agenda and checklist in `docs/KICKOFF.md`. The meeting needs the whole team. |
+| N1.2 Repo and board | PARTIAL | Pushed to `main`, CI green, branch protection on. Teammates invited (Pallavi and Priyanshu still to accept). Board waits on `gh auth refresh -s project`. |
+| N1.3 Contract freeze | READY | Changelog, request template and `contracts-v1` tag steps in `docs/contracts/`. Freeze waits for teammates' requests. |
+| N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py` (re-verified on Windows). Pallavi's 5 real QuoteDrafts still to add (P1.2). |
 | N1.5 Day 1 gate | BLOCKED | Nipun's part (tests green) passes; WhatsApp run needs Tarang, dashboard shell needs Priyanshu. |
 
 Test state: `pytest -q agent api engine` -> 43 passed, 2 failed. The 2 failures are
