@@ -1,0 +1,46 @@
+{
+  "_comment": "Demo seed for the steel-bracket worked example. OWNER: Nipun. Phones are fake test numbers; replace with your WhatsApp test recipients in .env, never commit real numbers.",
+  "settings": {"floor_pct": "0.15", "cushion_pct": "0.02", "target_pct": "0.20", "stretch_pct": "0.25",
+               "buffer_volatile": "0.03", "buffer_verbal_freight": "0.05", "draft_wastage": "0.05", "cost_of_money": "0.18"},
+  "parties": [
+    {"id": "s_sharma", "name": "Sharma Steel", "type": "supplier", "phone": "910000000001", "city": "Ludhiana", "distance_km": "12", "is_new": false},
+    {"id": "s_far", "name": "Raipur Ispat", "type": "supplier", "phone": "910000000002", "city": "Raipur", "distance_km": "1100", "is_new": false},
+    {"id": "s_gupta", "name": "Gupta Metals", "type": "supplier", "phone": "910000000003", "city": "Ludhiana", "distance_km": "8", "is_new": false},
+    {"id": "s_jindal", "name": "Jindal Traders", "type": "supplier", "phone": "910000000004", "city": "Mandi Gobindgarh", "distance_km": "60", "is_new": false},
+    {"id": "s_new", "name": "Navkar Steel", "type": "supplier", "phone": "910000000005", "city": "Khanna", "distance_km": "45", "is_new": true},
+    {"id": "t_a", "name": "Transporter A (Singh Roadways)", "type": "transporter", "phone": "910000000011", "city": "Ludhiana", "is_new": false},
+    {"id": "t_b", "name": "Transporter B (Bharat Carriers)", "type": "transporter", "phone": "910000000012", "city": "Ludhiana", "is_new": false},
+    {"id": "t_c", "name": "Transporter C (new)", "type": "transporter", "phone": "910000000013", "city": "Ludhiana", "is_new": true},
+    {"id": "b_auto", "name": "Pune Auto Components", "type": "buyer", "phone": "910000000021", "city": "Pune", "is_new": false}
+  ],
+  "recipes": [
+    {"product": "steel bracket", "material": "MS angle", "kg_per_piece": "0.8", "conversion_cost_per_piece": "32", "confidence": "high"}
+  ],
+  "rates": [
+    {"party_id": "s_sharma", "material": "MS angle", "rate_per_kg_ex_gst": "84.20", "gst_pct": "18", "basis": "delivered", "quoted_on": "2026-12-01", "valid_until": "2026-12-12", "is_firm": true, "confirmed_by_owner": true},
+    {"party_id": "s_far", "material": "MS angle", "rate_per_kg_ex_gst": "80.00", "gst_pct": "18", "basis": "ex_works", "freight_per_kg": "5.00", "quoted_on": "2026-12-01", "valid_until": "2026-12-12", "is_firm": true, "confirmed_by_owner": true},
+    {"party_id": "s_gupta", "material": "MS angle", "rate_per_kg_ex_gst": "86.00", "gst_pct": "18", "basis": "delivered", "quoted_on": "2026-11-20", "valid_until": "2026-11-27", "is_firm": false, "confirmed_by_owner": true, "_note": "STALE on purpose, for the stale-rate demo"},
+    {"party_id": "s_jindal", "material": "MS angle", "rate_per_kg_ex_gst": "82.50", "gst_pct": "18", "basis": "ex_works", "freight_per_kg": "3.10", "quoted_on": "2026-12-02", "valid_until": "2026-12-09", "is_firm": false, "confirmed_by_owner": true}
+  ],
+  "freight_rates": [
+    {"party_id": "t_a", "route_from": "Mandi Gobindgarh", "route_to": "Ludhiana unit", "trip_rate": "1800", "loading": "100", "unloading": "100", "waiting": "0", "capacity_kg": "1000", "is_verbal": false, "quoted_on": "2026-12-01", "valid_until": "2026-12-31", "confirmed_by_owner": true},
+    {"party_id": "t_b", "route_from": "Mandi Gobindgarh", "route_to": "Ludhiana unit", "trip_rate": "1500", "loading": "300", "unloading": "200", "waiting": "200", "capacity_kg": "1000", "is_verbal": true, "quoted_on": "2026-12-01", "valid_until": "2026-12-31", "confirmed_by_owner": true}
+  ],
+  "price_history": [
+    {"material": "MS angle", "month": "2026-09", "avg_rate_per_kg": "77.10"},
+    {"material": "MS angle", "month": "2026-10", "avg_rate_per_kg": "78.40"},
+    {"material": "MS angle", "month": "2026-11", "avg_rate_per_kg": "77.90"}
+  ],
+  "deliveries": [
+    {"id": "d1", "party_id": "s_sharma", "promised_on": "2026-09-05", "delivered_on": "2026-09-05", "qty_ordered_kg": "2000", "qty_received_kg": "2000", "quoted_amount": "160000", "billed_amount": "160000"},
+    {"id": "d2", "party_id": "s_sharma", "promised_on": "2026-10-03", "delivered_on": "2026-10-04", "qty_ordered_kg": "1500", "qty_received_kg": "1500", "quoted_amount": "120000", "billed_amount": "120000"},
+    {"id": "d3", "party_id": "s_far", "promised_on": "2026-09-10", "delivered_on": "2026-09-16", "qty_ordered_kg": "3000", "qty_received_kg": "2940", "quoted_amount": "231000", "billed_amount": "236000"},
+    {"id": "d4", "party_id": "s_far", "promised_on": "2026-10-12", "delivered_on": "2026-10-15", "qty_ordered_kg": "2500", "qty_received_kg": "2500", "quoted_amount": "195000", "billed_amount": "195000"},
+    {"id": "d5", "party_id": "s_gupta", "promised_on": "2026-10-20", "delivered_on": "2026-10-20", "qty_ordered_kg": "1000", "qty_received_kg": "990", "quoted_amount": "84000", "billed_amount": "84000"},
+    {"id": "d6", "party_id": "s_jindal", "promised_on": "2026-11-02", "delivered_on": "2026-11-02", "qty_ordered_kg": "1200", "qty_received_kg": "1200", "quoted_amount": "98000", "billed_amount": "99500"},
+    {"id": "d7", "party_id": "t_a", "promised_on": "2026-10-01", "delivered_on": "2026-10-01", "qty_ordered_kg": "800", "qty_received_kg": "800", "quoted_amount": "2000", "billed_amount": "2000"},
+    {"id": "d8", "party_id": "t_a", "promised_on": "2026-11-01", "delivered_on": "2026-11-01", "qty_ordered_kg": "800", "qty_received_kg": "800", "quoted_amount": "2000", "billed_amount": "2000"},
+    {"id": "d9", "party_id": "t_b", "promised_on": "2026-10-08", "delivered_on": "2026-10-09", "qty_ordered_kg": "800", "qty_received_kg": "800", "quoted_amount": "1500", "billed_amount": "2200"},
+    {"id": "d10", "party_id": "t_b", "promised_on": "2026-11-08", "delivered_on": "2026-11-08", "qty_ordered_kg": "800", "qty_received_kg": "800", "quoted_amount": "1500", "billed_amount": "2200"}
+  ]
+}

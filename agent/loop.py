@@ -1,0 +1,117 @@
+"""The agent loop. OWNER: Pallavi.
+
+run_agent(event) is the ONLY entry point. The API calls it for every AgentEvent
+(WhatsApp message, dashboard enquiry, approval decision, schedule tick).
+
+    event -> memory.build_context -> [LLM turn -> guardrails -> tools -> results]* -> final
+                                                     |
+                                   external action => ApprovalRequest (run ends: waiting_approval)
+
+The LLM decides WHICH tool to call. Code decides WHETHER it may (guardrails) and
+computes every number (engine). A human approves every external action.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from agent import guardrails
+from agent.memory import build_context
+from agent.registry import ToolContext, ToolRegistry
+from agent.store import now
+from shared.models import AgentEvent, AgentRun, AgentStep, StepType, ToolResult
+
+SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
+
+
+def _collect_numbers(obj, out: set) -> None:
+    """Remember every number a tool returned, for guardrail G6."""
+    from decimal import Decimal
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_numbers(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_numbers(v, out)
+    elif isinstance(obj, (int, float, Decimal)) and not isinstance(obj, bool):
+        out.add(Decimal(str(obj)).normalize())
+    elif isinstance(obj, str):
+        out |= guardrails.numbers_in(obj)
+
+
+def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun:
+    run = AgentRun(id=store.new_id("run"), event_id=event.id, status="running", started_at=now())
+    store.save_run(run)
+    idx = 0
+
+    def step(t: StepType, summary: str, name=None, payload=None):
+        nonlocal idx
+        store.add_step(AgentStep(run_id=run.id, idx=idx, type=t, name=name, summary=summary,
+                                 payload=payload or {}, at=now()))
+        idx += 1
+
+    party = store.get_party(event.party_id) if event.party_id else None
+    allowed = guardrails.allowed_tools(event.kind.value, party.type.value if party else None)
+    tools = registry.claude_tools(allowed)
+    seen: set = set()
+    if event.text:
+        seen |= guardrails.numbers_in(event.text)  # numbers the sender said may be repeated back
+    ctx = ToolContext(run_id=run.id, event=event, store=store, llm=llm,
+                      settings=store.settings(), seen_numbers=seen)
+    messages: list[dict] = [{"role": "user", "content": build_context(event, store)}]
+
+    for _ in range(guardrails.MAX_STEPS):
+        turn = llm.chat(SYSTEM_PROMPT, messages, tools)
+        run.steps += 1
+        run.input_tokens += turn.input_tokens
+        run.output_tokens += turn.output_tokens
+        step(StepType.llm, (turn.text or f"calls {[u['name'] for u in turn.tool_uses]}")[:300])
+
+        if turn.stop_reason == "refusal":
+            run.status = "error"
+            step(StepType.error, "model declined; owner notified")
+            store.outbox_owner("I could not handle the last message. Please look at it on the dashboard.", run.id)
+            break
+        if turn.stop_reason != "tool_use":
+            run.status = "waiting_approval" if run.status == "waiting_approval" else "done"
+            run.final_text = turn.text
+            step(StepType.final, turn.text[:300])
+            break
+
+        messages.append({"role": "assistant", "content": turn.content})
+        results = []
+        for use in turn.tool_uses:  # parallel calls: run all, return all results in ONE user message
+            step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
+                 name=use["name"], payload={"input": use["input"]})
+            block = guardrails.before_tool(use["name"], use["input"], allowed)
+            if block:
+                res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
+                step(StepType.guardrail_block, block.reason, name=block.guardrail)
+            else:
+                res = registry.run(use["name"], use["input"], ctx)
+                if res.ok:
+                    _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
+                if res.error and res.error.startswith("[G"):
+                    step(StepType.guardrail_block, res.error, name=res.error[1:4].strip("]"))
+                if res.pending_approval_id:
+                    run.status = "waiting_approval"
+                    step(StepType.approval_requested, f"waiting for owner: {res.pending_approval_id}",
+                         payload={"approval_id": res.pending_approval_id})
+            step(StepType.tool_result, (res.error or json.dumps(res.data, default=str))[:300],
+                 name=use["name"], payload=res.model_dump(mode="json"))
+            results.append({"type": "tool_result", "tool_use_id": use["id"],
+                            "content": res.model_dump_json(), "is_error": not res.ok})
+        messages.append({"role": "user", "content": results})
+
+        if run.input_tokens + run.output_tokens > guardrails.MAX_TOKENS_PER_RUN:
+            run.status = "budget_exceeded"
+            break
+    else:
+        run.status = "budget_exceeded"
+
+    if run.status == "budget_exceeded":
+        step(StepType.error, "step/token budget reached; handed to owner", name="G9")
+        store.outbox_owner("I stopped early on this message (too many steps). Please check the dashboard.", run.id)
+    run.ended_at = now()
+    store.save_run(run)
+    return run

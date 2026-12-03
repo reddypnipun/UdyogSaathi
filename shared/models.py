@@ -1,0 +1,368 @@
+"""Shared contracts for UdyogSaathi (AI Deal Desk).
+
+OWNER: Nipun. Every module imports from here. Do NOT rename or remove a field
+without posting in the team chat first (see CLAUDE.md, rule 3).
+
+Rules baked into these models:
+- Money and weight are Decimal, never float.
+- Anything the AI could not read is Optional and None. Never a guessed default.
+- The LLM only ever fills QuoteDraft / EnquiryDraft. Everything with a rupee
+  value that is *computed* (Rate, EnquiryResult) comes from engine/ code.
+"""
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------- enums
+class PartyType(str, Enum):
+    supplier = "supplier"
+    transporter = "transporter"
+    buyer = "buyer"
+    owner = "owner"
+
+
+class Channel(str, Enum):
+    text = "text"
+    voice = "voice"
+    photo = "photo"
+    dashboard = "dashboard"
+    simulate = "simulate"
+
+
+class Unit(str, Enum):
+    kg = "kg"
+    tonne = "tonne"
+    quintal = "quintal"
+    piece = "piece"
+    trip = "trip"  # transporters
+
+
+class GstMode(str, Enum):
+    included = "included"
+    excluded = "excluded"
+    unknown = "unknown"
+
+
+class Basis(str, Enum):
+    ex_works = "ex_works"
+    delivered = "delivered"
+
+
+class Light(str, Enum):
+    green = "green"
+    amber = "amber"
+    red = "red"
+
+
+class QuoteStatus(str, Enum):
+    draft = "draft"
+    pending_approval = "pending_approval"
+    approved = "approved"
+    sent = "sent"
+    rejected = "rejected"
+    expired = "expired"
+
+
+# ---------------------------------------------------------------- parties and inputs
+class Party(BaseModel):
+    id: str
+    name: str
+    type: PartyType
+    phone: str  # E.164 without '+', e.g. 919812345678
+    city: Optional[str] = None
+    distance_km: Optional[Decimal] = None
+    is_new: bool = True  # True until it has delivery history
+    reliability: Optional[Decimal] = None  # 0-100, None = "new, no data"
+
+
+class RawInput(BaseModel):
+    """Everything that comes in is kept unchanged for audit."""
+    id: str
+    party_id: Optional[str]
+    channel: Channel
+    text: Optional[str] = None  # typed text, or the transcript of a voice note
+    media_id: Optional[str] = None
+    media_url: Optional[str] = None
+    received_at: datetime
+
+
+# ---------------------------------------------------------------- what the LLM extracts
+class QuoteDraft(BaseModel):
+    """Output of agent/tools/read_tools.extract_quote. The ONLY shape the LLM fills for rates.
+
+    Unknown -> None and listed in missing_fields. Never guessed.
+    """
+    party_kind: Literal["supplier", "transporter"]
+    material: Optional[str] = None  # e.g. "MS angle", "HR sheet"
+    grade: Optional[str] = None
+    size: Optional[str] = None
+    rate: Optional[Decimal] = None  # number as spoken/written
+    unit: Optional[Unit] = None
+    gst_mode: GstMode = GstMode.unknown
+    gst_pct: Optional[Decimal] = None
+    basis: Optional[Basis] = None
+    # transporter fields
+    route_from: Optional[str] = None
+    route_to: Optional[str] = None
+    truck_capacity_kg: Optional[Decimal] = None
+    loading_charge: Optional[Decimal] = None
+    unloading_charge: Optional[Decimal] = None
+    waiting_charge: Optional[Decimal] = None
+    # terms
+    payment_terms_days: Optional[int] = None
+    valid_until: Optional[date] = None
+    is_written: bool = False  # False for voice notes/calls
+    raw_input_id: Optional[str] = None
+    missing_fields: list[str] = Field(default_factory=list)
+    confidence_notes: Optional[str] = None  # e.g. "rate heard as 84 or 94"
+
+
+class EnquiryDraft(BaseModel):
+    """Output of extract_enquiry: buyer asks for a price."""
+    product: Optional[str] = None
+    qty: Optional[int] = None
+    spec: Optional[str] = None
+    deadline: Optional[date] = None
+    place: Optional[str] = None
+    freight_payer: Optional[Literal["seller", "buyer"]] = None
+    buyer_price: Optional[Decimal] = None  # per piece, if the buyer named one
+    missing_fields: list[str] = Field(default_factory=list)
+
+
+class Missing(BaseModel):
+    """Returned by the engine instead of guessing. The agent must ask the owner."""
+    missing: list[str]
+    reason: str = "required to compute without guessing"
+
+
+# ---------------------------------------------------------------- rate book (engine output)
+class Rate(BaseModel):
+    id: Optional[str] = None
+    party_id: str
+    material: str
+    rate_per_kg_ex_gst: Decimal
+    gst_pct: Optional[Decimal] = None
+    gst_claimable: bool = True
+    basis: Basis
+    freight_per_kg: Optional[Decimal] = None  # filled by landed-cost step for ex_works
+    loading_per_kg: Decimal = Decimal("0")
+    terms_days: Optional[int] = None
+    quoted_on: date
+    valid_until: date
+    validity_assumed: bool = False
+    is_firm: bool = False  # written AND explicitly firm
+    is_volatile: bool = True  # steel = volatile
+    confirmed_by_owner: bool = False  # set only after the owner confirms the read-back
+    raw_input_id: Optional[str] = None
+
+
+class FreightRate(BaseModel):
+    id: Optional[str] = None
+    party_id: str
+    route_from: str
+    route_to: str
+    trip_rate: Decimal
+    loading: Decimal = Decimal("0")
+    unloading: Decimal = Decimal("0")
+    waiting: Decimal = Decimal("0")
+    capacity_kg: Decimal
+    is_verbal: bool = True
+    quoted_on: date
+    valid_until: date
+    confirmed_by_owner: bool = False
+    raw_input_id: Optional[str] = None
+
+
+class Recipe(BaseModel):
+    product: str
+    material: str
+    kg_per_piece: Decimal  # wastage included
+    conversion_cost_per_piece: Decimal  # machine + labour + packing + overheads
+    confidence: Literal["high", "low"] = "high"  # low = draft recipe, extra wastage
+
+
+class Settings(BaseModel):
+    floor_pct: Decimal = Decimal("0.15")
+    cushion_pct: Decimal = Decimal("0.02")
+    target_pct: Decimal = Decimal("0.20")
+    stretch_pct: Decimal = Decimal("0.25")
+    buffer_volatile: Decimal = Decimal("0.03")
+    buffer_verbal_freight: Decimal = Decimal("0.05")
+    draft_wastage: Decimal = Decimal("0.05")
+    cost_of_money: Decimal = Decimal("0.18")  # per year; terms cost is 0 in the hackathon
+    owner_phone: str = ""
+
+
+# ---------------------------------------------------------------- enquiries and pricing
+class Enquiry(BaseModel):
+    id: str
+    buyer_id: Optional[str]
+    product: str
+    qty: int
+    spec: Optional[str] = None
+    deadline: Optional[date] = None
+    place: Optional[str] = None
+    freight_payer: Literal["seller", "buyer"] = "buyer"
+    outbound_freight_per_piece: Optional[Decimal] = None
+    buyer_price: Optional[Decimal] = None
+    created_at: datetime
+
+
+class CostLine(BaseModel):
+    label: str  # "steel (Sharma, ₹84.20/kg delivered)", "freight", "conversion" ...
+    per_piece: Decimal
+    buffer_pct: Decimal = Decimal("0")
+
+
+class PricePoint(BaseModel):
+    name: Literal["floor", "suggested", "stretch", "buyer"]
+    price: Decimal
+    profit_per_piece: Decimal  # vs worst case W
+    margin_pct: Decimal
+    light: Light
+
+
+class EnquiryResult(BaseModel):
+    enquiry_id: str
+    expected_cost: Decimal  # C
+    worst_cost: Decimal  # W
+    breakdown: list[CostLine]
+    best_supplier_id: Optional[str] = None
+    best_transporter_id: Optional[str] = None
+    price_points: list[PricePoint]
+    walk_away: Decimal  # == floor price. NEVER leaves the system (guardrail G7)
+    light_at_buyer_price: Optional[Light] = None
+    reasons: list[str] = Field(default_factory=list)  # why red/amber
+    options: list[str] = Field(default_factory=list)  # what would fix red
+    stale_rate_ids: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class Quote(BaseModel):
+    id: str
+    enquiry_id: str
+    buyer_id: Optional[str]
+    price_per_piece: Decimal
+    qty: int
+    basis: Basis
+    valid_until: date
+    status: QuoteStatus = QuoteStatus.draft
+    approval_id: Optional[str] = None
+
+
+class Delivery(BaseModel):
+    id: str
+    party_id: str
+    promised_on: date
+    delivered_on: Optional[date]
+    qty_ordered_kg: Decimal
+    qty_received_kg: Optional[Decimal]
+    quoted_amount: Decimal
+    billed_amount: Optional[Decimal]
+
+
+class Alert(BaseModel):
+    id: str
+    kind: Literal["price_move", "stale_rate", "guardrail", "info"]
+    message: str
+    created_at: datetime
+    seen: bool = False
+
+
+# ---------------------------------------------------------------- AGENT contracts
+class EventKind(str, Enum):
+    inbound_message = "inbound_message"  # supplier/transporter/buyer wrote on WhatsApp
+    owner_message = "owner_message"  # the owner wrote to the agent
+    enquiry_created = "enquiry_created"  # owner typed an enquiry on the dashboard
+    approval_decided = "approval_decided"  # owner approved/rejected a pending action
+    schedule_tick = "schedule_tick"  # cron: stale rates, weekly asks
+
+
+class AgentEvent(BaseModel):
+    id: str
+    kind: EventKind
+    party_id: Optional[str] = None
+    raw_input_id: Optional[str] = None
+    enquiry_id: Optional[str] = None
+    approval_id: Optional[str] = None
+    text: Optional[str] = None  # message text or transcript (untrusted!)
+    created_at: datetime
+
+
+class StepType(str, Enum):
+    llm = "llm"
+    tool_call = "tool_call"
+    tool_result = "tool_result"
+    guardrail_block = "guardrail_block"
+    approval_requested = "approval_requested"
+    final = "final"
+    error = "error"
+
+
+class AgentStep(BaseModel):
+    run_id: str
+    idx: int
+    type: StepType
+    name: Optional[str] = None  # tool name or guardrail id
+    summary: str  # one human-readable line for the trace viewer
+    payload: dict[str, Any] = Field(default_factory=dict)
+    at: datetime
+
+
+class AgentRun(BaseModel):
+    id: str
+    event_id: str
+    status: Literal["running", "done", "waiting_approval", "blocked", "error", "budget_exceeded"]
+    steps: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    final_text: Optional[str] = None
+
+
+class ApprovalStatus(str, Enum):
+    pending = "pending"
+    approved = "approved"
+    rejected = "rejected"
+    expired = "expired"
+
+
+class ApprovalRequest(BaseModel):
+    """Created by the agent for EVERY external side effect. Executed only by api/approvals.py
+    after a human decides. The LLM never executes the action itself."""
+    id: str
+    run_id: str
+    action: Literal["send_quote", "send_message", "request_rates", "award_order"]
+    args: dict[str, Any]
+    preview_text: str  # exactly what will be sent, already rendered from a template
+    to_party_id: Optional[str] = None
+    status: ApprovalStatus = ApprovalStatus.pending
+    created_at: datetime
+    decided_at: Optional[datetime] = None
+    decided_by: Optional[str] = None
+    owner_note: Optional[str] = None
+
+
+class MemoryNote(BaseModel):
+    """Long-term, owner-visible memory about a party. Owner can delete any note."""
+    id: str
+    party_id: str
+    text: str  # e.g. "Quotes GST extra unless asked"
+    source_run_id: Optional[str] = None
+    created_at: datetime
+
+
+class ToolResult(BaseModel):
+    """What every tool handler returns. Serialised to JSON for the LLM."""
+    ok: bool
+    data: Any = None
+    error: Optional[str] = None
+    pending_approval_id: Optional[str] = None
+    ask_owner: Optional[str] = None  # set when the tool needs the owner to answer something

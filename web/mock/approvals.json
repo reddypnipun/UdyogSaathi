@@ -1,0 +1,6 @@
+[
+  {"id": "appr_1", "run_id": "run_7", "action": "send_quote", "to_party_id": "b_auto",
+   "args": {"enquiry_id": "enq_demo", "price_per_piece": "120.00", "valid_until": "2026-12-11"},
+   "preview_text": "Namaste Pune Auto Components ji. Quotation from Shree Ganesh Fabricators:\nsteel bracket x 500 pcs @ Rs 120.00/pc (delivered, GST extra).\nValid till 2026-12-11. Reply YES to confirm the order.",
+   "status": "pending", "created_at": "2026-12-08T11:02:00"}
+]

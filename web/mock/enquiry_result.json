@@ -1,0 +1,25 @@
+{
+  "enquiry_id": "enq_demo",
+  "expected_cost": "99.36",
+  "worst_cost": "101.38",
+  "breakdown": [
+    {"label": "MS angle, Sharma Steel, Rs 84.20/kg delivered x 0.8 kg", "per_piece": "67.36", "buffer_pct": "0.03"},
+    {"label": "Conversion: machine, labour, packing, overheads", "per_piece": "32.00", "buffer_pct": "0"},
+    {"label": "Outbound freight to Pune (seller pays)", "per_piece": "0.00", "buffer_pct": "0"}
+  ],
+  "best_supplier_id": "s_sharma",
+  "best_transporter_id": "t_a",
+  "price_points": [
+    {"name": "floor", "price": "119.27", "profit_per_piece": "17.89", "margin_pct": "0.15", "light": "amber"},
+    {"name": "suggested", "price": "126.73", "profit_per_piece": "25.35", "margin_pct": "0.20", "light": "green"},
+    {"name": "stretch", "price": "135.17", "profit_per_piece": "33.79", "margin_pct": "0.25", "light": "green"},
+    {"name": "buyer", "price": "120.00", "profit_per_piece": "18.62", "margin_pct": "0.155", "light": "amber"}
+  ],
+  "walk_away": "119.27",
+  "light_at_buyer_price": "amber",
+  "reasons": ["Steel is volatile and the rate is not firm-written: 3% buffer applied", "Margin at Rs 120 is 15.5%, inside the 2-point cushion"],
+  "options": ["Quote Rs 126 (suggested) for green", "Ask Sharma Steel for a firm written rate to remove the 3% buffer"],
+  "stale_rate_ids": ["rate_3"],
+  "warnings": ["Gupta Metals rate expired on 27 Nov and was not used"],
+  "_note": "MOCK numbers for UI work only. Real numbers come from engine/ on Day 3."
+}

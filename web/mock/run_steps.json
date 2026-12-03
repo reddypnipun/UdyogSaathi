@@ -1,0 +1,11 @@
+[
+  {"run_id": "run_3", "idx": 0, "type": "llm", "name": null, "summary": "calls ['transcribe_voice']", "at": "2026-12-08T10:14:02"},
+  {"run_id": "run_3", "idx": 1, "type": "tool_call", "name": "transcribe_voice", "summary": "transcribe_voice({\"raw_input_id\": \"raw_5\"})", "at": "2026-12-08T10:14:02"},
+  {"run_id": "run_3", "idx": 2, "type": "tool_result", "name": "transcribe_voice", "summary": "{\"transcript\": \"MS angle aaj 84 rupaye 20 paise kilo, GST alag, delivered, Friday tak\"}", "at": "2026-12-08T10:14:04"},
+  {"run_id": "run_3", "idx": 3, "type": "tool_call", "name": "extract_quote", "summary": "extract_quote(...)", "at": "2026-12-08T10:14:05"},
+  {"run_id": "run_3", "idx": 4, "type": "tool_result", "name": "extract_quote", "summary": "{\"material\": \"MS angle\", \"rate\": \"84.20\", \"unit\": \"kg\", \"gst_mode\": \"excluded\", \"basis\": \"delivered\"}", "at": "2026-12-08T10:14:07"},
+  {"run_id": "run_3", "idx": 5, "type": "tool_call", "name": "stage_rate", "summary": "stage_rate(...)", "at": "2026-12-08T10:14:07"},
+  {"run_id": "run_3", "idx": 6, "type": "tool_result", "name": "stage_rate", "summary": "{\"rate_id\": \"rate_9\", \"status\": \"awaiting_owner_confirmation\"}", "at": "2026-12-08T10:14:07"},
+  {"run_id": "run_3", "idx": 7, "type": "tool_call", "name": "notify_owner", "summary": "notify_owner(Sharma Steel: MS angle Rs 84.20/kg + GST, delivered, valid till Fri. Confirm?)", "at": "2026-12-08T10:14:09"},
+  {"run_id": "run_3", "idx": 8, "type": "final", "name": null, "summary": "Filed Sharma Steel's rate and asked the owner to confirm.", "at": "2026-12-08T10:14:10"}
+]

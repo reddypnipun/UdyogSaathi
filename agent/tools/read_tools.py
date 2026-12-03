@@ -1,0 +1,72 @@
+"""Read tools: turn messy input into strict JSON. OWNER: Pallavi.
+
+The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryDraft, never a computed number.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from agent.registry import ToolContext, ToolSpec
+from shared.models import EnquiryDraft, QuoteDraft, ToolResult
+
+PROMPTS = Path(__file__).parent.parent / "prompts"
+
+
+class TranscribeIn(BaseModel):
+    raw_input_id: str = Field(description="id of the voice-note RawInput")
+
+
+class ExtractIn(BaseModel):
+    text: str = Field(description="the message text or voice transcript, exactly as received")
+    party_kind: str = Field(description="'supplier' or 'transporter' (from the FROM line)")
+
+
+class ExtractEnquiryIn(BaseModel):
+    text: str
+
+
+def transcribe_voice(args: TranscribeIn, ctx: ToolContext) -> ToolResult:
+    """TODO(Pallavi, P2.1): look up RawInput.media_id, download via api.whatsapp.download_media,
+    call agent.stt.transcribe(bytes, mime), save transcript on RawInput.text, return it."""
+    raw = ctx.store.get_raw_input(args.raw_input_id)
+    if raw and raw.text:
+        return ToolResult(ok=True, data={"transcript": raw.text, "language": "auto"})
+    from agent.stt import transcribe_raw_input
+    return ToolResult(ok=True, data=transcribe_raw_input(raw, ctx))
+
+
+def extract_quote(args: ExtractIn, ctx: ToolContext) -> ToolResult:
+    system = (PROMPTS / "extract_quote.md").read_text(encoding="utf-8")
+    draft: QuoteDraft = ctx.llm.extract(QuoteDraft, system, f"party_kind: {args.party_kind}\n\n{args.text}")
+    draft.raw_input_id = ctx.event.raw_input_id
+    # Deterministic completeness check (never trust the model to list what it missed)
+    required = ["material", "rate", "unit", "basis"] if draft.party_kind == "supplier" else ["rate", "route_to"]
+    missing = sorted(set(draft.missing_fields) | {f for f in required if getattr(draft, f) in (None, "")})
+    if draft.party_kind == "supplier" and draft.gst_mode.value == "unknown":
+        missing = sorted(set(missing) | {"gst_mode"})
+    draft.missing_fields = missing
+    return ToolResult(ok=True, data=draft.model_dump(mode="json"),
+                      ask_owner=("Missing: " + ", ".join(missing)) if missing else None)
+
+
+def extract_enquiry(args: ExtractEnquiryIn, ctx: ToolContext) -> ToolResult:
+    system = (PROMPTS / "extract_enquiry.md").read_text(encoding="utf-8")
+    d: EnquiryDraft = ctx.llm.extract(EnquiryDraft, system, args.text)
+    missing = sorted(set(d.missing_fields) | {f for f in ("product", "qty", "place") if getattr(d, f) in (None, "")})
+    d.missing_fields = missing
+    return ToolResult(ok=True, data=d.model_dump(mode="json"))
+
+
+def register(reg) -> None:
+    reg.register(ToolSpec("transcribe_voice",
+        "Turn a WhatsApp voice note (Hindi, Hinglish or English) into text. Use it first when the event is a voice note "
+        "with no text. Returns {transcript, language}.", TranscribeIn, transcribe_voice, owner="Pallavi"))
+    reg.register(ToolSpec("extract_quote",
+        "Read a supplier or transporter message and return a QuoteDraft: material, rate, unit, GST, basis, validity, "
+        "freight details. Fields that were not said are null and listed in missing_fields. It never guesses and does no maths.",
+        ExtractIn, extract_quote, owner="Pallavi"))
+    reg.register(ToolSpec("extract_enquiry",
+        "Read a buyer enquiry and return an EnquiryDraft: product, qty, spec, deadline, place, freight payer, buyer price. "
+        "Missing fields are listed, never guessed.", ExtractEnquiryIn, extract_enquiry, owner="Pallavi"))

@@ -1,0 +1,22 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  agent-and-api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r requirements.txt
+      - run: pytest -q agent api
+        env: { USE_FAKE_LLM: "1", WHATSAPP_DRY_RUN: "1" }
+  engine:
+    runs-on: ubuntu-latest
+    # Red until the engine is built. Nipun deletes this line on Day 3 when the worked example is green (N3.3).
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r requirements.txt
+      - run: pytest -q engine
