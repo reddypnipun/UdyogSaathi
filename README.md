@@ -34,11 +34,11 @@ Set `USE_FAKE_LLM=1` to work with no API calls at all.
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every push and PR. `agent-and-api` must pass to merge into `main`; `engine` is allowed to fail until Day 3.
+`.github/workflows/ci.yml` runs on every push and PR. Both `agent-and-api` and `engine` must pass to merge into `main`.
 
 ## Branch workflow (everyone)
 
-1. `main` is always demo-able. Nobody pushes to `main` directly: branch protection is on (PR, 1 approval, `agent-and-api` green).
+1. `main` is always demo-able. Nobody pushes to `main` directly: branch protection is on (PR, 1 approval, `agent-and-api` and `engine` green).
 2. One branch per task: `<name>/<task-id>-<short>` e.g. `pallavi/P2.3-extract-quote`, `tarang/T2.1-webhook-audio`.
 3. Start of every session: `git checkout main && git pull && git checkout -b <branch>` (or `git rebase main` on your branch).
 4. Small PRs (under ~300 lines). Title starts with the task id. `pytest -q agent api engine` must pass.
@@ -70,6 +70,7 @@ Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/N
 | N4.3 Red-team | DONE (tests) | `agent/tests/test_red_team.py`; live run with Pallavi on Day 4. |
 | N4.4 Deck v1 | DRAFT | `docs/deck/DECK_v1.md`; `[FILL]` items from teammates. |
 | N3.3, N3.5, N4.1, N4.5, Day 5 | READY | People-only steps: `docs/RUNBOOK_NIPUN.md`. |
+| CI engine job required | DONE | `continue-on-error` removed from the engine job; `engine` is a required check on `main`. |
 | N1.5 Day 1 gate | BLOCKED | Nipun's part (tests green) passes; WhatsApp run needs Tarang, dashboard shell needs Priyanshu. |
 
 Test state: `pytest -q agent api engine` -> 144 passed, 0 failed.

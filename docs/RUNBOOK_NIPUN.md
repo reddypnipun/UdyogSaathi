@@ -28,11 +28,8 @@ Agenda and checklist: `docs/KICKOFF.md`.
       `cost_enquiry` tool screens suspiciously low rates automatically (`engine.cost.screen_suspicious`).
 - [ ] Compare one enquiry's numbers from the API with `engine/tests/test_cost.py::test_demo_sharma_voice_note_is_amber_at_120`.
       Must match to the paisa: W 101.38, walk-away 119.27, suggested 126.73, amber at 120.
-- [ ] CI: remove `continue-on-error: true` from the `engine` job in `.github/workflows/ci.yml` (Tarang's file:
-      ask him) and add `engine` as a required check on `main`:
-      ```powershell
-      & "C:\Program Files\GitHub CLI\gh.exe" api -X PATCH repos/reddypnipun/UdyogSaathi/branches/main/protection/required_status_checks -f "contexts[]=agent-and-api" -f "contexts[]=engine"
-      ```
+- [x] CI: `continue-on-error` removed from the `engine` job (in PR #2; tell Tarang, it is his `.github/` file) and
+      `engine` added as a required check on `main` (done on GitHub).
 
 ## N3.5 Integration run, Day 3 15:00-18:00
 - [ ] Full demo flow from MASTER_PLAN section 8 on real WhatsApp.

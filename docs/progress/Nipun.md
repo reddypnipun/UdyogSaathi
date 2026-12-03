@@ -12,7 +12,7 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - **N1.2 mostly DONE (session 3, Nipun approved each GitHub step):** first commit `fbc54c4` pushed to `main` on
   github.com/reddypnipun/UdyogSaathi (no `.env`/`.venv`); CI ran green. Remote URL carries the `reddypnipun@` username
   so this repo uses that login only. Branch protection on `main`: PR required, 1 approval, `agent-and-api` check
-  required (admins can bypass). `gh` CLI installed and logged in as reddypnipun. Board created:
+  required (admins can bypass); `engine` added as required in session 4. `gh` CLI installed and logged in as reddypnipun. Board created:
   https://github.com/users/reddypnipun/projects/1 (To do, Doing, Review, Done; 68 cards, one per task id).
 - **N2.2 Freight DONE (early):** `engine/freight.py` all_in_trip, per_kg (actual load; zero, negative or over-capacity
   load raises ValueError), rank_transporters (optional `reliability` dict as tie-break, unknown last).
@@ -45,6 +45,11 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
   real loop and real engine. The live run through `/simulate/message` is in the runbook.
 - **N4.4 Deck v1 drafted:** `docs/deck/DECK_v1.md` (8 slides + 4 backups + speaker notes). `[FILL]` marks teammates'
   lines, the eval number and screenshots.
+- **CI engine job required DONE (plan N3.2 gate / D3 12:00 handoff):** `continue-on-error` removed from the engine
+  job in `.github/workflows/ci.yml` and `docs/setup/ci.yml` (Tarang's folder: tell him), and branch protection on
+  `main` now requires both `agent-and-api` and `engine`.
+- **Re-verification (session 4):** every task in `docs/plan/Nipun.md` checked against code and tests; pyflakes clean
+  on Nipun's files (one unused import removed from `engine/normalise.py`).
 - **N1.1 prep DONE:** agenda and checklist in `docs/KICKOFF.md`.
 - **N1.3 freeze prep DONE:** `docs/contracts/CHANGELOG.md` (freeze steps, request log, the `contracts-v1` tag commands)
   and `docs/contracts/REQUEST_TEMPLATE.md`.
@@ -77,7 +82,6 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - Adding Pallavi's 5 real QuoteDrafts - needs her live Claude run (P1.2); slot ready in `engine/tests/real_quote_drafts.json`.
 - **N3.3, N3.5, N4.1, N4.5, Day 5** - pairing, integration, cut call, freeze, rehearsals, submission: people only.
   Checklists in `docs/RUNBOOK_NIPUN.md`.
-- **CI `engine` job required** - remove `continue-on-error` (Tarang's `.github/`) and add the check (command in the runbook).
 
 ## Known gaps (decide later)
 - Supplier `loading_charge` is ignored (unit ambiguous). Transporter extras not said are taken as 0.
