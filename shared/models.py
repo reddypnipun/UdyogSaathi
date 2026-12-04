@@ -16,7 +16,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ---------------------------------------------------------------- enums
@@ -197,6 +197,25 @@ class Settings(BaseModel):
     draft_wastage: Decimal = Decimal("0.05")
     cost_of_money: Decimal = Decimal("0.18")  # per year; terms cost is 0 in the hackathon
     owner_phone: str = ""
+
+    @model_validator(mode="after")
+    def _check_ranges(self) -> "Settings":
+        """N3.4: PUT /settings returns 422 with this message when a value is out of range."""
+        def within(name: str, hi: str) -> None:
+            v = getattr(self, name)
+            if not Decimal("0") <= v <= Decimal(hi):
+                raise ValueError(f"{name} must be between 0 and {Decimal(hi) * 100:.0f}% (0 to {hi}), got {v}")
+        within("floor_pct", "0.60")
+        within("cushion_pct", "0.10")
+        for b in ("buffer_volatile", "buffer_verbal_freight", "draft_wastage"):
+            within(b, "0.20")
+        if self.target_pct <= self.floor_pct:
+            raise ValueError(f"target_pct ({self.target_pct}) must be above floor_pct ({self.floor_pct})")
+        if self.stretch_pct <= self.target_pct:
+            raise ValueError(f"stretch_pct ({self.stretch_pct}) must be above target_pct ({self.target_pct})")
+        if self.stretch_pct >= Decimal("1"):
+            raise ValueError(f"stretch_pct must be below 1, got {self.stretch_pct}")
+        return self
 
 
 # ---------------------------------------------------------------- enquiries and pricing

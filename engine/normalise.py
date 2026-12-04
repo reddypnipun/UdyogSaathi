@@ -18,7 +18,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from decimal import Decimal
 
-from shared.models import (Basis, FreightRate, GstMode, Missing, Party, QuoteDraft, Rate, Unit)
+from shared.models import FreightRate, GstMode, Missing, Party, QuoteDraft, Rate, Unit
 
 MATERIAL_VALIDITY_DAYS = 7
 FREIGHT_VALIDITY_DAYS = 30

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Optional
 
 from shared.models import EventKind
@@ -84,9 +84,25 @@ def numbers_in(text: str) -> set[Decimal]:
     return out
 
 
+def _decimals(n: Decimal) -> int:
+    return max(0, -n.as_tuple().exponent)
+
+
+def _same_number(written: Decimal, value: Decimal) -> bool:
+    """True if `written` is `value`, or `value` rounded to as many decimals as `written` shows
+    (119.27 -> "119.3" or "119"), or the same for value*100 (a fraction 0.155 written as "15.5%")."""
+    value = Decimal(value)
+    d = _decimals(written)
+    for v in (value, value * 100):
+        if v.normalize() == written or v.quantize(Decimal(1).scaleb(-d), rounding=ROUND_HALF_UP).normalize() == written:
+            return True
+    return False
+
+
 def check_provenance(text: str, seen: set) -> Optional[Block]:
-    """G6. Small integers (<=31) are allowed: dates, counts, list numbers."""
-    unknown = [n for n in numbers_in(text) if n > 31 and n not in seen]
+    """G6. Small integers (<=31) are allowed: dates, counts, list numbers. A number may be a tool number rounded
+    to fewer decimals, or a tool fraction shown as a percentage (0.1552 -> 15.5%)."""
+    unknown = [n for n in numbers_in(text) if n > 31 and not any(_same_number(n, v) for v in seen)]
     if unknown:
         return Block("G6", f"numbers {sorted(map(str, unknown))} did not come from any tool result; "
                            "only state numbers returned by tools")
@@ -102,8 +118,15 @@ def check_outbound(text: str, secret_values: list[Decimal]) -> Optional[Block]:
     for w in LEAK_WORDS:
         if w in low:
             return Block("G7", f"outbound text mentions '{w}'")
-    nums = numbers_in(text)
+    written = []  # (value, decimals as written): "120.00" keeps 2 decimals so 119.50 never matches it
+    for m in _NUM.finditer(text or ""):
+        try:
+            written.append((Decimal(m.group(0).replace(",", "")), len(m.group(2) or "")))
+        except InvalidOperation:
+            pass
     for v in secret_values:
-        if Decimal(v).normalize() in nums or Decimal(v).quantize(Decimal("0.01")).normalize() in nums:
+        v = Decimal(v)
+        # catches the exact value and any rounding of it: 119.27, 119.3, 119
+        if any(n > 31 and n == v.quantize(Decimal(1).scaleb(-d), rounding=ROUND_HALF_UP) for n, d in written):
             return Block("G7", "outbound text contains an internal cost/floor value")
     return None
