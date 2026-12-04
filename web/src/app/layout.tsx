@@ -1,0 +1,19 @@
+import type { Metadata } from "next";
+import { Sidebar } from "@/components/sidebar";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "UdyogSaathi: owner dashboard",
+  description: "AI deal desk for small factories",
+};
+
+export default function RootLayout({ children }: LayoutProps<"/">) {
+  return (
+    <html lang="en" className="h-full antialiased">
+      <body className="min-h-full flex">
+        <Sidebar />
+        <main className="flex-1 min-w-0 p-6">{children}</main>
+      </body>
+    </html>
+  );
+}

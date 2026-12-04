@@ -1,0 +1,66 @@
+"use client";
+import { useEffect, useState } from "react";
+import { RunList } from "@/components/activity/run-list";
+import { StepTimeline } from "@/components/activity/step-timeline";
+import { OwnerChatPanel } from "@/components/owner-chat-panel";
+import { Empty, ErrorNote, Loading } from "@/components/state";
+import { api } from "@/lib/api";
+import type { AgentRun, AgentStep } from "@/lib/types";
+import { usePoll } from "@/lib/use-poll";
+
+export default function ActivityPage() {
+  const runs = usePoll(() => api.get<AgentRun[]>("/runs"));
+  // null = follow the newest run automatically; a click pins a run.
+  const [pinned, setPinned] = useState<string | null>(null);
+  const selectedId = pinned ?? runs.data?.[0]?.id ?? null;
+
+  const steps = usePoll(
+    () => (selectedId ? api.get<AgentStep[]>(`/runs/${encodeURIComponent(selectedId)}/steps`) : Promise.resolve([])),
+    2000,
+    true
+  );
+  const refreshSteps = steps.refresh;
+  useEffect(() => {
+    refreshSteps(); // load the newly selected run at once instead of waiting for the next poll
+  }, [selectedId, refreshSteps]);
+  const shownSteps = (steps.data ?? []).filter((s) => s.run_id === selectedId);
+
+  return (
+    <div className="flex flex-col gap-4 h-full">
+      <h1 className="text-3xl font-bold">Agent activity</h1>
+      <div className="grid gap-6 grid-cols-1 xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
+        <section>
+          <div className="flex items-center justify-between mb-2">
+            <h2 className="font-semibold text-muted-foreground">Runs</h2>
+            {pinned && (
+              <button className="text-sm underline" onClick={() => setPinned(null)}>
+                Follow newest
+              </button>
+            )}
+          </div>
+          {runs.loading && <Loading />}
+          {runs.error && <ErrorNote message={runs.error} />}
+          {runs.data?.length === 0 && <Empty>No runs yet. Send a WhatsApp message or use Simulate.</Empty>}
+          {runs.data && runs.data.length > 0 && (
+            <RunList runs={runs.data} selectedId={selectedId} onSelect={setPinned} />
+          )}
+        </section>
+
+        <section className="min-w-0">
+          <h2 className="font-semibold text-muted-foreground mb-2">
+            What the agent did {selectedId ? `(${selectedId})` : ""}
+          </h2>
+          {steps.error && <ErrorNote message={steps.error} />}
+          {selectedId && steps.loading && <Loading />}
+          {!steps.loading && selectedId && shownSteps.length === 0 && <Empty>No steps yet.</Empty>}
+          {shownSteps.length > 0 && <StepTimeline steps={shownSteps} />}
+        </section>
+
+        <section>
+          <h2 className="font-semibold text-muted-foreground mb-2">Owner&apos;s phone</h2>
+          <OwnerChatPanel />
+        </section>
+      </div>
+    </div>
+  );
+}
