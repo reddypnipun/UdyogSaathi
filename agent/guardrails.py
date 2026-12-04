@@ -29,6 +29,7 @@ READ = ["transcribe_voice", "extract_quote", "extract_enquiry"]
 BOOK = ["stage_rate", "lookup_rates", "get_party_profile", "remember_note", "create_enquiry"]
 MATH = ["cost_enquiry", "price_check"]
 ACT = ["notify_owner", "draft_quote", "request_rates"]
+MARKET = ["market_price"]  # read-only benchmark; not offered on supplier/transporter/buyer messages
 
 ALLOWLIST: dict[str, list[str]] = {
     # supplier/transporter/buyer messages: read and file, tell the owner. Buyers may get a DRAFT quote.
@@ -36,10 +37,10 @@ ALLOWLIST: dict[str, list[str]] = {
     "inbound_message:transporter": READ[:2] + ["stage_rate", "lookup_rates", "get_party_profile", "remember_note", "notify_owner"],
     "inbound_message:buyer": ["transcribe_voice", "extract_enquiry", "create_enquiry", "get_party_profile"] + MATH + ["notify_owner", "draft_quote"],
     "inbound_message:unknown": ["notify_owner"],
-    EventKind.owner_message.value: READ + BOOK + MATH + ACT,
-    EventKind.enquiry_created.value: ["lookup_rates", "get_party_profile"] + MATH + ["notify_owner", "draft_quote", "request_rates"],
+    EventKind.owner_message.value: READ + BOOK + MATH + MARKET + ACT,
+    EventKind.enquiry_created.value: ["lookup_rates", "get_party_profile"] + MATH + MARKET + ["notify_owner", "draft_quote", "request_rates"],
     EventKind.approval_decided.value: ["notify_owner", "remember_note"],
-    EventKind.schedule_tick.value: ["lookup_rates", "notify_owner", "request_rates"],
+    EventKind.schedule_tick.value: ["lookup_rates"] + MARKET + ["notify_owner", "request_rates"],
 }
 
 

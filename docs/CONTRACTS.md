@@ -41,6 +41,7 @@ approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementa
 | create_enquiry | Tarang | internal | no |
 | cost_enquiry | Nipun | internal (saves result) | no |
 | price_check | Nipun | none | no |
+| market_price | Tarang (+Nipun `engine/market.py`) | none (read-only benchmark) | no; not offered on supplier/transporter/buyer messages |
 | notify_owner | Tarang | owner message | no (G4, G6) |
 | draft_quote | Tarang | external | YES (G3, G5, G7, G8) |
 | request_rates | Tarang | external | YES (G3) |
@@ -61,6 +62,7 @@ approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementa
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
 | GET/PUT /settings | Settings | Day 3 |
+| GET /market?symbol= | {symbol, rate, unit, currency, as_of, rs_per_kg or null, note} (503 if not configured) | Day 2 |
 | POST /simulate/message {from_phone, text?, media_id?} | {raw_input_id, run_id, status} | Day 2 |
 | GET/POST /webhook/whatsapp | Meta webhook | Day 1-2 |
 

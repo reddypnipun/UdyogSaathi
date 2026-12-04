@@ -15,11 +15,13 @@
 | Owner messages | outbox to WhatsApp | Agent's `notify_owner` reaches the owner phone |
 | Infra | `.env`, CI, deploy, tunnel | Demo server up; everyone can run locally |
 | Fallback | `/simulate/message` | Demo can run with Meta down |
+| Market prices | `agent/market.py`, `agent/tools/market_tools.py`, `GET /market` | Live steel benchmark from CommodityPriceAPI reaches the owner and the Rate book screen |
 
 ## 2. Before 09:30 on Day 1
 1. Clone, venv, `pip install -r requirements.txt`, `.env` from `.env.example`.
 2. `pytest -q agent api`, then `uvicorn api.main:app --reload --port 8000`, open `http://localhost:8000/docs`.
 3. Create a Meta developer account if you don't have one (this can take time; start before the kickoff).
+4. Sign up for a CommodityPriceAPI trial (https://commoditypriceapi.com; no free plan, trial only) and put the key in `.env` as `COMMODITY_PRICE_API_KEY`.
 
 ## 3. Day 1: environments, WhatsApp, first inbound run
 **Goal: 18:00 gate: a real WhatsApp message to the test number creates an AgentRun visible at `/runs`.**
@@ -92,6 +94,16 @@ if you need a new method, stop and tell me first.
 
 ### T2.4 Live routes for the dashboard (17:00-18:00)
 Check `/approvals`, `/approvals/{id}/decide`, `/runs`, `/runs/{id}/steps`, `/owner/outbox`, `/rates`, `/parties` against `web/mock/*.json` shapes. **Handoff 17:00:** tell Priyanshu they are live.
+
+### T2.5 Live market prices (already coded; 30 minutes to switch on)
+The client (`agent/market.py`), the `market_price` tool and `GET /market` are written and tested offline.
+1. Put `COMMODITY_PRICE_API_KEY` in `.env`. Check `GET https://api.commoditypriceapi.com/v3/usage` with header `x-api-key`.
+2. Call `GET /market` locally. Default symbol `HRC-STEEL` (USD per short ton). Check `/v3/symbols` for a better
+   India-relevant symbol and set `MARKET_STEEL_SYMBOL` if one exists.
+3. Rs/kg: `quote=INR` needs the Standard plan. On Basic, agree an exchange rate with Nipun and set
+   `MARKET_FX_INR_PER_USD`, or leave it empty and the tool shows USD with "not converted".
+4. Tell Priyanshu `GET /market` is live (Rate book benchmark card). Every successful call costs quota; results are
+   cached for `MARKET_CACHE_SECONDS` (600).
 
 ## 5. Day 3: integration
 **Gate 18:00: voice note to approved quote on the buyer's phone, no hand edits.**

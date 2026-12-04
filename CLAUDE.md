@@ -18,15 +18,21 @@ Each folder has its own CLAUDE.md with that owner's rules; follow it when workin
 ## Ownership - do not edit another person's files without them saying yes
 - Nipun: `shared/`, `engine/`, `agent/guardrails.py`, `agent/tools/math_tools.py`, `docs/`
 - Pallavi: `agent/` loop, llm, registry, memory, prompts, read tools, stt, evals, `scripts/offline_demo.py`
-- Tarang: `api/`, `agent/store.py`, `agent/tools/book_tools.py`, `agent/tools/action_tools.py`, `agent/templates.py`, `.github/`
+- Tarang: `api/`, `agent/store.py`, `agent/tools/book_tools.py`, `agent/tools/action_tools.py`, `agent/templates.py`,
+  `agent/market.py`, `agent/tools/market_tools.py`, `.github/`
 - Priyanshu: `web/`
 
 ## How to work
 - Python 3.11+. Money and weights: `Decimal` only, round with `engine.money.r2` at the very end.
 - Tests: `pytest -q agent api engine`. Tests run with no API key (FakeLLM, WHATSAPP_DRY_RUN=1). Keep it that way.
 - Add or update a test with every change. Don't skip, xfail or delete a failing test to get green.
-- Use the Claude API through `agent/llm.py` only. Model ids come from env (`AGENT_MODEL`, default `claude-opus-5-5`).
-  Do not use forced `tool_choice` (`any`/`tool`): it is rejected on current models; steer with the prompt.
+- The agent's runtime LLM is the **Gemini API** (`google-genai` SDK), used through `agent/llm.py` only (`GeminiLLM`).
+  Model ids come from env (`GEMINI_MODEL_CHAT`, `GEMINI_MODEL_EXTRACT`, default `gemini-3.8-flash`); key in `GEMINI_API_KEY`.
+  Function calling mode stays `AUTO`: the model chooses tools, code decides whether it may. Don't force `ANY`;
+  steer with the prompt and tool descriptions. Pass the model's turn back unchanged (Gemini thought signatures).
+- Live market prices come from **CommodityPriceAPI** through `agent/market.py` only (key in `COMMODITY_PRICE_API_KEY`).
+  A market price is a benchmark for the owner; it never replaces a confirmed supplier rate in costing.
+  Unit and currency maths for it lives in `engine/market.py` (pure, tested).
 - Never commit `.env`, API keys, tokens or real phone numbers. Never print secrets in logs.
 - Git: work on a branch named `<name>/<task-id>-<short>`. Do not push to `main`, do not force-push shared branches,
   and do not run `git push` unless the human asks you to.

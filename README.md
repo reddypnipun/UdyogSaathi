@@ -29,7 +29,9 @@ python -m scripts.offline_demo  # the demo story with no API key
 uvicorn api.main:app --reload --port 8000   # http://localhost:8000/docs
 ```
 
-Claude API auth on your laptop: run `ant auth login` once (browser sign-in), or put `ANTHROPIC_API_KEY` in `.env`.
+Gemini API: get a key at https://aistudio.google.com/apikey and put it in `.env` as `GEMINI_API_KEY`.
+Live steel prices (optional): put a CommodityPriceAPI key in `.env` as `COMMODITY_PRICE_API_KEY`
+(https://commoditypriceapi.com, trial or paid plan). Without it the `market_price` tool and `GET /market` say "not configured".
 Set `USE_FAKE_LLM=1` to work with no API calls at all.
 
 ## CI

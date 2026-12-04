@@ -28,6 +28,8 @@ gets a line here in the same `contract` PR. Newest first.
 |---|---|---|
 | 2026-12-04 | `Settings` gets a validator (N3.4): floor 0-60%, cushion 0-10%, buffers 0-20%, target > floor, stretch > target | No field changed. `PUT /settings` now returns 422 for bad values. |
 | 2026-12-04 | `W` also includes outbound freight when the seller pays (it is in `C`, so `W >= C` always) | Formula note in `docs/CONTRACTS.md` section 2. No signature change. |
+| 2026-12-04 | LLM switched from the Claude API to the Gemini API (`agent/llm.py` `GeminiLLM`) | `LLMTurn` and `FakeLLM` unchanged, so every test and caller works as before. |
+| 2026-12-04 | New tool `market_price` and route `GET /market` (CommodityPriceAPI live benchmark) | Additions only; tools table and REST table updated. |
 | 2026-12-04 | New engine helpers (not in the public API): `freight.rank_transporters(..., reliability=None)`, `cost.screen_suspicious`, `cost.price_moves`, `cost.green_price` | None: `cost_enquiry`, `price_check`, `normalise`, `is_price_allowed` signatures unchanged. |
 
 ## Versions

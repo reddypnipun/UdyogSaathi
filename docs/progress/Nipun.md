@@ -50,6 +50,12 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
   `main` now requires both `agent-and-api` and `engine`.
 - **Re-verification (session 4):** every task in `docs/plan/Nipun.md` checked against code and tests; pyflakes clean
   on Nipun's files (one unused import removed from `engine/normalise.py`).
+- **Gemini API + CommodityPriceAPI (team decision, 2026-12-04):** Pallavi switched `agent/llm.py` to `GeminiLLM`
+  (PR #5: google-genai, `GEMINI_API_KEY`, `GEMINI_MODEL_CHAT=gemini-3.8-flash`, Decimal sent as string). Nipun added
+  the live market benchmark: `agent/market.py` (CommodityPriceAPI client, cached, never raises), `market_price` tool
+  (owner-side events only, G1), `GET /market`, and `engine/market.py` (unit + currency to Rs/kg; Missing without an
+  INR rate); `.env.example` CommodityPriceAPI block; all plans, CLAUDE.md, architecture, contracts, README and deck
+  updated from Claude to Gemini. Tests: `agent/tests/test_market.py`, `engine/tests/test_market.py` (offline).
 - **N1.1 prep DONE:** agenda and checklist in `docs/KICKOFF.md`.
 - **N1.3 freeze prep DONE:** `docs/contracts/CHANGELOG.md` (freeze steps, request log, the `contracts-v1` tag commands)
   and `docs/contracts/REQUEST_TEMPLATE.md`.
@@ -97,5 +103,5 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 4. Follow `docs/RUNBOOK_NIPUN.md` day by day.
 
 ## How to check it works
-- `pytest -q agent api engine` -> 144 passed, 0 failed (session 4, Windows).
+- `pytest -q agent api engine` -> 173 passed, 0 failed (session 5, Windows).
 - `python -m scripts.offline_demo` runs end to end: costing, G1 block, approval request.

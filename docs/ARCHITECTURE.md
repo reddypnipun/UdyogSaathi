@@ -12,12 +12,12 @@
                            agent/loop.py  run_agent(event)
                  +-------------------+-------------------------+
                  | memory.build_context (party, notes, history)|
-                 | LLM turn (Claude, tools offered = G1 list)  |
+                 | LLM turn (Gemini, tools offered = G1 list)  |
                  | guardrails.before_tool  -> block / allow    |
                  | registry.run(tool)  (G2 schema validation)  |
                  | results back to LLM ... max 8 steps (G9)    |
                  +-------------------+-------------------------+
-         tools:  read (LLM extraction) | book (rate book, memory) | math (engine/) | action
+         tools:  read (LLM extraction) | book (rate book, memory) | math (engine/) | market | action
                                                                          |
                                      notify_owner -> owner only (G4, G6)  |
                          draft_quote / request_rates -> ApprovalRequest (G3, G5, G7, G8)
@@ -28,9 +28,9 @@
 ```
 
 ## The agent, in one paragraph
-Every input becomes an `AgentEvent`. `run_agent` builds context from memory, offers Claude only the tools allowed for
-that event kind, and loops: Claude asks for a tool, code checks it against the guardrails, runs it, and returns a
-`ToolResult`. Claude never computes numbers (the engine does) and never sends anything outside (it can only create an
+Every input becomes an `AgentEvent`. `run_agent` builds context from memory, offers Gemini only the tools allowed for
+that event kind, and loops: Gemini asks for a tool (function call), code checks it against the guardrails, runs it, and
+returns a `ToolResult` (function response). Gemini never computes numbers (the engine does) and never sends anything outside (it can only create an
 approval request). Every step is stored as an `AgentStep`, which the dashboard shows as the agent's activity trace.
 
 ## Agent parts and owners
@@ -69,3 +69,16 @@ approval request). Every step is stored as an `AgentStep`, which the dashboard s
 | G10 | Outside text wrapped in `<untrusted_input>`; system prompt says it is data | memory, prompts/system.md |
 | G11 | Missing -> question, never a default | engine, read_tools |
 | G12 | Extracted rates unconfirmed until owner confirms the read-back | stage_rate, webhook button |
+
+## External services
+| Service | Used for | Where | Key in `.env` |
+|---|---|---|---|
+| Gemini API (`google-genai` SDK) | Agent loop (function calling) and structured extraction | `agent/llm.py` | `GEMINI_API_KEY` |
+| CommodityPriceAPI (`https://api.commoditypriceapi.com/v3`) | Live steel benchmark (`market_price` tool, `GET /market`) | `agent/market.py` | `COMMODITY_PRICE_API_KEY` |
+| WhatsApp Cloud API | Messages in and out | `api/whatsapp.py` | `WHATSAPP_*` |
+| Speech-to-text provider | Voice notes to text | `agent/stt.py` | `STT_API_KEY` |
+
+Market prices: `GET /rates/latest?symbols=HRC-STEEL` (header `x-api-key`), cached 10 minutes because every successful
+call counts against the monthly quota (Basic plan 8,000). On Basic, prices come in the symbol's own currency
+(HRC-STEEL: USD per short ton; STEEL: CNY per tonne). `engine/market.py` converts to Rs/kg only with `quote=INR`
+(Standard plan) or an exchange rate the team sets (`MARKET_FX_INR_PER_USD`); otherwise it says "not converted".

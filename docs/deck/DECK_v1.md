@@ -28,7 +28,7 @@ Team: Nipun, Pallavi, Tarang, Priyanshu.
 ## Slide 3: The idea (0:30-0:50, Nipun)
 An agent on the owner's WhatsApp that:
 1. **Reads** supplier and transporter rates from text and voice notes, and reads them back to the owner to confirm.
-2. **Keeps** a live rate book: every rate on one basis (Rs/kg, ex GST, landed).
+2. **Keeps** a live rate book: every rate on one basis (Rs/kg, ex GST, landed), next to a live steel market benchmark.
 3. **Costs** every enquiry with tested code: expected and worst case, floor, suggested and stretch price, green / amber / red.
 4. **Drafts** the quote. The owner approves before anything leaves.
 
@@ -47,8 +47,8 @@ Backup: Simulate box (same code path), then the backup video.
 ---
 
 ## Slide 5: AI reads, code calculates (3:50-4:10, Pallavi)
-- Claude does two things only: **read** messy input into fixed JSON (QuoteDraft, EnquiryDraft) and **choose** the next tool.
-- Agent loop: event -> context -> Claude picks a tool -> guardrails check -> tool runs -> result back. Max 8 steps.
+- Gemini does two things only: **read** messy input into fixed JSON (QuoteDraft, EnquiryDraft) and **choose** the next tool.
+- Agent loop: event -> context -> Gemini picks a tool -> guardrails check -> tool runs -> result back. Max 8 steps.
 - 13 tools in 4 groups: read, book, math, action.
 - Extraction accuracy on our Hinglish test set: `[FILL: eval number from P3.1, e.g. "92% on 24 cases, 0 invented values"]`
 - `[FILL: Pallavi's 3 lines]`
@@ -56,7 +56,7 @@ Backup: Simulate box (same code path), then the backup video.
 ---
 
 ## Slide 6: Architecture and safety (4:10-4:30, Tarang)
-- WhatsApp Cloud API -> FastAPI webhook -> agent loop -> engine -> approvals -> WhatsApp.
+- WhatsApp Cloud API -> FastAPI webhook -> agent loop (Gemini API) -> engine -> approvals -> WhatsApp. Live steel prices from CommodityPriceAPI.
 - 12 guardrails in code, each with a test: allowlist per event (G1), schema (G2), approval gate (G3), owner-only messages (G4), never below walk-away (G5), every number from a tool (G6), leak check (G7), stale rates (G8), budgets (G9), untrusted input wrapped (G10), unknown stays unknown (G11), read-back before use (G12).
 - Every step is stored and shown in the Agent activity screen.
 - `[FILL: Tarang's 3 lines + architecture diagram screenshot]`
