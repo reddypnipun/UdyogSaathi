@@ -12,8 +12,6 @@ jobs:
         env: { USE_FAKE_LLM: "1", WHATSAPP_DRY_RUN: "1" }
   engine:
     runs-on: ubuntu-latest
-    # Red until the engine is built. Nipun deletes this line on Day 3 when the worked example is green (N3.3).
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

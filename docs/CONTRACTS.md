@@ -18,7 +18,7 @@ Formulas:
 freight_per_kg = (trip + loading + unloading + waiting) / actual_load_kg
 landed_per_kg  = rate_ex_gst + freight_per_kg (ex_works only) + loading_per_kg + terms(=0) (+GST if not claimable)
 C = kg_per_piece * best_landed + conversion + outbound_freight_per_piece
-W = material*(1+buf_mat) + freight*(1+buf_freight) + conversion      buf_mat = 3% unless firm & written
+W = material*(1+buf_mat) + freight*(1+buf_freight) + conversion + outbound   buf_mat = 3% unless firm & written
 floor = W/(1-floor_pct) = walk-away;  suggested = W/(1-target_pct);  stretch = W/(1-stretch_pct)
 green: W <= p*(1-floor-cushion)   amber: W <= p*(1-floor)   red: otherwise
 Worked example: p=120, floor 15%, cushion 2 -> green up to W=99.60, amber to 102.00, red above.

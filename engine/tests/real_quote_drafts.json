@@ -1,0 +1,4 @@
+{
+  "_comment": "N2.1: Pallavi's real QuoteDrafts (P1.2), one per real supplier/transporter message. Paste each draft as returned by extract_quote, plus what the normaliser must give. Empty until she sends them; test_real_quote_drafts in test_normalise_edge.py checks every case here.",
+  "cases": []
+}
