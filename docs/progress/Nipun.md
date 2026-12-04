@@ -51,7 +51,7 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - **Re-verification (session 4):** every task in `docs/plan/Nipun.md` checked against code and tests; pyflakes clean
   on Nipun's files (one unused import removed from `engine/normalise.py`).
 - **Gemini API + CommodityPriceAPI (team decision, 2026-12-04):** Pallavi switched `agent/llm.py` to `GeminiLLM`
-  (PR #5: google-genai, `GEMINI_API_KEY`, `GEMINI_MODEL_CHAT=gemini-3.8-flash`, Decimal sent as string). Nipun added
+  (PR #5: google-genai, `GEMINI_API_KEY`, `GEMINI_MODEL_CHAT`, Decimal sent as string). Default model set to `gemini-3.5-flash-lite` (3.8-flash timed out live). Nipun added
   the live market benchmark: `agent/market.py` (CommodityPriceAPI client, cached, never raises), `market_price` tool
   (owner-side events only, G1), `GET /market`, and `engine/market.py` (unit + currency to Rs/kg; Missing without an
   INR rate); `.env.example` CommodityPriceAPI block; all plans, CLAUDE.md, architecture, contracts, README and deck

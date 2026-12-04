@@ -16,7 +16,7 @@
 |---|---|---|---|
 | Events | Every input becomes an AgentEvent: WhatsApp message, dashboard enquiry, approval decision, schedule tick | `shared/models.py` | Nipun |
 | Agent loop | Context, then Gemini picks a tool, guardrails check it, the tool runs, the result goes back; max 8 steps | `agent/loop.py` | Pallavi |
-| LLM | Gemini API via the official `google-genai` SDK (default model `gemini-3.8-flash`): `chat` for the loop (function calling), `extract` (JSON schema output) for reading | `agent/llm.py` | Pallavi |
+| LLM | Gemini API via the official `google-genai` SDK (default model `gemini-3.5-flash-lite`): `chat` for the loop (function calling), `extract` (JSON schema output) for reading | `agent/llm.py` | Pallavi |
 | Market prices | Live steel benchmark from CommodityPriceAPI, converted to Rs/kg by the engine; shown to the owner only | `agent/market.py`, `engine/market.py` | Tarang, Nipun |
 | Tools | 14 tools in 5 groups: read, book, math, market, action | `agent/tools/` | Pallavi, Tarang, Nipun |
 | Memory | Run messages, recent chat with the party, rate book and history, owner-visible notes | `agent/memory.py`, `agent/store.py` | Pallavi, Tarang |

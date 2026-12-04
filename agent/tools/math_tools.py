@@ -20,13 +20,32 @@ class PriceIn(BaseModel):
     price_per_piece: Decimal
 
 
+def _product_names(product: str) -> list[str]:
+    """Names to try for a recipe: as written, then tidied, then singular ("Steel Brackets" -> "steel bracket").
+    Buyers write plurals and capitals; the recipe book has one name per product."""
+    tidy = " ".join(product.split()).lower()
+    names = [product, tidy]
+    if tidy.endswith("es"):
+        names.append(tidy[:-2])
+    if tidy.endswith("s"):
+        names.append(tidy[:-1])
+    return list(dict.fromkeys(names))
+
+
+def find_recipe(store, product: str):
+    for name in _product_names(product):
+        if recipe := store.recipe_for(name):
+            return recipe
+    return None
+
+
 def cost_enquiry_tool(args: CostIn, ctx: ToolContext) -> ToolResult:
     from engine import cost_enquiry
     s = ctx.store
     e = s.get_enquiry(args.enquiry_id)
     if not e:
         return ToolResult(ok=False, error="unknown enquiry")
-    recipe = s.recipe_for(e.product)
+    recipe = find_recipe(s, e.product)
     if not recipe:
         return ToolResult(ok=False, error=f"no recipe for {e.product}", ask_owner=f"How much material per {e.product}?")
     from engine.cost import screen_suspicious

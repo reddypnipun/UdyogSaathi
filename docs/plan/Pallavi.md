@@ -22,7 +22,7 @@
 - **Keep the model turn as it came:** Gemini 3+ attaches thought signatures to function calls; `llm.py` passes the model's `Content` back unchanged. Never rebuild it by hand.
 - **Do not force tools:** function calling mode stays `AUTO`, so the model decides and the guardrails check. Steer with the system prompt and tool descriptions, not mode `ANY`.
 - **Untrusted text:** anything a supplier or buyer wrote is wrapped in `<untrusted_input>`; the system prompt says it is data.
-- **Model and thinking come from `.env`:** `GEMINI_MODEL_CHAT=gemini-3.8-flash`, `GEMINI_THINKING_CHAT=medium`, `GEMINI_THINKING_EXTRACT=low` (levels: low, medium, high). If the loop is slow, lower the thinking level, then try a Flash-Lite model.
+- **Model and thinking come from `.env`:** `GEMINI_MODEL_CHAT=gemini-3.5-flash-lite`, `GEMINI_THINKING_CHAT=medium`, `GEMINI_THINKING_EXTRACT=low` (levels: low, medium, high). If the loop is slow, lower the thinking level. If answers are weak, try `gemini-3.8-flash` (stronger, but it was overloaded on 2026-12-04).
 
 ## 3. Before 09:30 on Day 1
 1. Clone, make a venv, `pip install -r requirements.txt`, copy `.env.example` to `.env`.

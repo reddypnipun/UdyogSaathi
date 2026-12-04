@@ -24,9 +24,9 @@ from pydantic import BaseModel
 
 T = TypeVar("T", bound=BaseModel)
 
-# Model ids come from env. gemini-3.8-flash is the current GA Flash model (Gemini API, 2026-12).
-CHAT_MODEL = os.getenv("GEMINI_MODEL_CHAT", "gemini-3.8-flash")
-EXTRACT_MODEL = os.getenv("GEMINI_MODEL_EXTRACT", "gemini-3.8-flash")
+# Model ids come from env. Default gemini-3.5-flash-lite: fast, cheap, and up when the bigger Flash models are overloaded.
+CHAT_MODEL = os.getenv("GEMINI_MODEL_CHAT", "gemini-3.5-flash-lite")
+EXTRACT_MODEL = os.getenv("GEMINI_MODEL_EXTRACT", "gemini-3.5-flash-lite")
 # Thinking level: minimal | low | medium | high
 CHAT_THINKING = os.getenv("GEMINI_THINKING_CHAT", "medium")
 EXTRACT_THINKING = os.getenv("GEMINI_THINKING_EXTRACT", "low")

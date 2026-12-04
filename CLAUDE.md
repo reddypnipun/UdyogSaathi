@@ -27,7 +27,7 @@ Each folder has its own CLAUDE.md with that owner's rules; follow it when workin
 - Tests: `pytest -q agent api engine`. Tests run with no API key (FakeLLM, WHATSAPP_DRY_RUN=1). Keep it that way.
 - Add or update a test with every change. Don't skip, xfail or delete a failing test to get green.
 - The agent's runtime LLM is the **Gemini API** (`google-genai` SDK), used through `agent/llm.py` only (`GeminiLLM`).
-  Model ids come from env (`GEMINI_MODEL_CHAT`, `GEMINI_MODEL_EXTRACT`, default `gemini-3.8-flash`); key in `GEMINI_API_KEY`.
+  Model ids come from env (`GEMINI_MODEL_CHAT`, `GEMINI_MODEL_EXTRACT`, default `gemini-3.5-flash-lite`); key in `GEMINI_API_KEY`.
   Function calling mode stays `AUTO`: the model chooses tools, code decides whether it may. Don't force `ANY`;
   steer with the prompt and tool descriptions. Pass the model's turn back unchanged (Gemini thought signatures).
 - Live market prices come from **CommodityPriceAPI** through `agent/market.py` only (key in `COMMODITY_PRICE_API_KEY`).
