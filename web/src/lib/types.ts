@@ -1,0 +1,164 @@
+// Types for the dashboard. They mirror shared/models.py, docs/CONTRACTS.md and web/mock/*.json exactly.
+// Money and weights are strings (Decimal serialised as JSON string). Do not invent fields:
+// if a screen needs a new one, ask Nipun (contract change).
+
+export type Money = string; // e.g. "84.20"
+export type IsoDateTime = string; // e.g. "2026-12-08T10:14:02"
+export type IsoDate = string; // e.g. "2026-12-11"
+
+export type Light = "green" | "amber" | "red";
+export type PartyType = "supplier" | "transporter" | "buyer" | "owner";
+export type Basis = "ex_works" | "delivered";
+
+// GET /parties (phone is excluded by the API)
+export interface Party {
+  id: string;
+  name: string;
+  type: PartyType;
+  city?: string | null;
+  distance_km?: Money | null;
+  is_new: boolean;
+  reliability?: Money | null; // 0-100, null = "new, no data"
+}
+
+// ---------------- agent trace
+export type StepType =
+  | "llm"
+  | "tool_call"
+  | "tool_result"
+  | "guardrail_block"
+  | "approval_requested"
+  | "final"
+  | "error";
+
+// GET /runs/{id}/steps  (mock: web/mock/run_steps.json)
+export interface AgentStep {
+  run_id: string;
+  idx: number;
+  type: StepType;
+  name: string | null; // tool name or guardrail id (e.g. "G1")
+  summary: string;
+  payload?: Record<string, unknown>;
+  at: IsoDateTime;
+}
+
+export type RunStatus = "running" | "done" | "waiting_approval" | "blocked" | "error" | "budget_exceeded";
+
+// GET /runs (newest first)
+export interface AgentRun {
+  id: string;
+  event_id: string;
+  status: RunStatus;
+  steps: number;
+  input_tokens: number;
+  output_tokens: number;
+  started_at: IsoDateTime;
+  ended_at?: IsoDateTime | null;
+  final_text?: string | null;
+}
+
+// ---------------- approvals
+export type ApprovalAction = "send_quote" | "send_message" | "request_rates" | "award_order";
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
+
+// GET /approvals?status=pending  (mock: web/mock/approvals.json)
+export interface ApprovalRequest {
+  id: string;
+  run_id: string;
+  action: ApprovalAction;
+  args: Record<string, unknown>;
+  preview_text: string; // exactly what will be sent
+  to_party_id?: string | null;
+  status: ApprovalStatus;
+  created_at: IsoDateTime;
+  decided_at?: IsoDateTime | null;
+  decided_by?: string | null;
+  owner_note?: string | null;
+}
+
+// POST /approvals/{id}/decide
+export interface DecideIn {
+  approved: boolean;
+  note?: string | null;
+}
+export interface DecideOut {
+  ok: boolean;
+  status: ApprovalStatus;
+  sent: unknown;
+}
+
+// ---------------- rate book  (mock: web/mock/rates.json)
+export interface RateRow {
+  id: string;
+  party_id: string;
+  party_name: string;
+  material: string;
+  rate_per_kg_ex_gst: Money;
+  basis: Basis;
+  landed_per_kg: Money;
+  valid_until: IsoDate;
+  confirmed_by_owner: boolean;
+  reliability: Money | null;
+  stale: boolean;
+}
+
+// ---------------- enquiry costing  (mock: web/mock/enquiry_result.json)
+export interface CostLine {
+  label: string;
+  per_piece: Money;
+  buffer_pct: Money;
+}
+
+export interface PricePoint {
+  name: "floor" | "suggested" | "stretch" | "buyer";
+  price: Money;
+  profit_per_piece: Money;
+  margin_pct: Money;
+  light: Light;
+}
+
+export interface EnquiryResult {
+  enquiry_id: string;
+  expected_cost: Money;
+  worst_cost: Money;
+  breakdown: CostLine[];
+  best_supplier_id?: string | null;
+  best_transporter_id?: string | null;
+  price_points: PricePoint[];
+  walk_away: Money; // OWNER ONLY. Never on anything that looks like a quote.
+  light_at_buyer_price?: Light | null;
+  reasons: string[];
+  options: string[];
+  stale_rate_ids: string[];
+  warnings: string[];
+}
+
+// POST /enquiries
+export interface EnquiryIn {
+  buyer_id?: string | null;
+  product: string;
+  qty: number;
+  place: string;
+  freight_payer: "seller" | "buyer";
+  buyer_price?: Money | null;
+}
+export interface EnquiryCreated {
+  enquiry_id: string;
+  run_id: string | null;
+}
+
+// GET/PUT /settings
+export interface Settings {
+  floor_pct: Money;
+  cushion_pct: Money;
+  target_pct: Money;
+  stretch_pct: Money;
+  buffer_volatile: Money;
+  buffer_verbal_freight: Money;
+  draft_wastage: Money;
+  cost_of_money: Money;
+  owner_phone: string;
+}
+
+// GET /owner/outbox -> string[]
+export type OwnerOutbox = string[];
