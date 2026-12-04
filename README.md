@@ -24,7 +24,7 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate     macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 copy .env.example .env        # macOS/Linux: cp .env.example .env
-pytest -q agent api           # passes on Day 1 (engine tests go green on Day 3)
+pytest -q agent api engine    # all green
 python -m scripts.offline_demo  # the demo story with no API key
 uvicorn api.main:app --reload --port 8000   # http://localhost:8000/docs
 ```
@@ -34,11 +34,11 @@ Set `USE_FAKE_LLM=1` to work with no API calls at all.
 
 ## CI
 
-Before the first push, Nipun copies `docs/setup/ci.yml` to `.github/workflows/ci.yml` (the setup tool could not write into `.github/`).
+`.github/workflows/ci.yml` runs on every push and PR. Both `agent-and-api` and `engine` must pass to merge into `main`.
 
 ## Branch workflow (everyone)
 
-1. `main` is always demo-able. Nobody pushes to `main` directly; Nipun turns on branch protection on Day 1.
+1. `main` is always demo-able. Nobody pushes to `main` directly: branch protection is on (PR, 1 approval, `agent-and-api` and `engine` green).
 2. One branch per task: `<name>/<task-id>-<short>` e.g. `pallavi/P2.3-extract-quote`, `tarang/T2.1-webhook-audio`.
 3. Start of every session: `git checkout main && git pull && git checkout -b <branch>` (or `git rebase main` on your branch).
 4. Small PRs (under ~300 lines). Title starts with the task id. `pytest -q agent api engine` must pass.
@@ -50,18 +50,27 @@ Before the first push, Nipun copies `docs/setup/ci.yml` to `.github/workflows/ci
 
 See `docs/ARCHITECTURE.md` and `docs/CONTRACTS.md`, and your own plan in `docs/plan/`.
 
-## Where Nipun's Day 1 stopped (read this before continuing)
+## Where Nipun's work stands (read this before continuing)
 
 Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/Nipun.md).
 
 | Task | Status | Notes |
 |---|---|---|
-| Setup: `.env`, tests, offline demo | DONE | `.env` created; `pytest -q agent api` 11 pass; offline demo runs. Windows `.venv` still to be created by Nipun. |
-| N1.1 Kickoff | BLOCKED | Needs the whole team. |
-| N1.2 Repo and board | PARTIAL | `.github/workflows/ci.yml` copied locally. First commit, push, branch protection, board and adding teammates need Nipun on GitHub (Claude does not touch GitHub). |
-| N1.3 Contract freeze | PARTIAL | `engine/tests/test_contracts.py` proves docs, models, seed and engine API match. Freeze waits for teammates' field requests. |
-| N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py`. Pallavi's 5 real QuoteDrafts still to add (needs her P1.2 run). |
+| Setup: `.env`, `.venv`, tests, offline demo | DONE | Windows `.venv` built; `pytest -q agent api` 11 pass; offline demo runs. |
+| N1.1 Kickoff | READY | Agenda and checklist in `docs/KICKOFF.md`. The meeting needs the whole team. |
+| N1.2 Repo and board | PARTIAL | Pushed to `main`, CI green, branch protection on, [board](https://github.com/users/reddypnipun/projects/1) with 68 cards. Pallavi and Priyanshu still to accept their invites. |
+| N1.3 Contract freeze | READY | Changelog, request template and `contracts-v1` tag steps in `docs/contracts/`. Freeze waits for teammates' requests. |
+| N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py` (re-verified on Windows). Pallavi's 5 real QuoteDrafts still to add (P1.2). |
+| N2.2 Freight, N2.3 Landed cost | DONE (early) | `engine/freight.py`, `engine/landed.py`; 20 new tests; worked-example ranking tests green. |
+| N2.1 Normaliser edge cases | DONE | `engine/tests/test_normalise_edge.py`; real drafts go in `engine/tests/real_quote_drafts.json`. |
+| N2.4 Guardrail tests | DONE | G1-G12 each tested (`agent/tests/test_guardrails_all.py`); G6/G7 rounding fixed. |
+| N3.1, N3.2 Cost engine | DONE (early) | `engine/cost.py`; worked example fully green; demo numbers tested. |
+| N3.4 Settings validation | DONE | `PUT /settings` returns 422 with a readable message. |
+| N4.2 Engine edge cases | DONE | Suspicious rate, counter below floor, price moves. |
+| N4.3 Red-team | DONE (tests) | `agent/tests/test_red_team.py`; live run with Pallavi on Day 4. |
+| N4.4 Deck v1 | DRAFT | `docs/deck/DECK_v1.md`; `[FILL]` items from teammates. |
+| N3.3, N3.5, N4.1, N4.5, Day 5 | READY | People-only steps: `docs/RUNBOOK_NIPUN.md`. |
+| CI engine job required | DONE | `continue-on-error` removed from the engine job; `engine` is a required check on `main`. |
 | N1.5 Day 1 gate | BLOCKED | Nipun's part (tests green) passes; WhatsApp run needs Tarang, dashboard shell needs Priyanshu. |
 
-Test state: `pytest -q agent api engine` -> 43 passed, 2 failed. The 2 failures are
-`test_transporters_rank_a_first` and `test_delivered_supplier_beats_cheaper_ex_works`, expected until Day 2 (N2.2, N2.3).
+Test state: `pytest -q agent api engine` -> 144 passed, 0 failed.

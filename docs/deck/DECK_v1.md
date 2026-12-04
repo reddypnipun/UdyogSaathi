@@ -1,0 +1,106 @@
+# UdyogSaathi deck v1 (N4.4)
+
+Draft by Nipun. 8 slides + 4 backup. 5 minutes total (timings from MASTER_PLAN section 9).
+`[FILL: ...]` marks what a teammate or a real run must supply. Priyanshu does the design pass.
+
+---
+
+## Slide 1: Title (0:00-0:10, Nipun)
+**UdyogSaathi**
+AI deal desk for small factories, on WhatsApp.
+*AI reads. Code calculates. The owner decides.*
+Team: Nipun, Pallavi, Tarang, Priyanshu.
+
+> Speaker notes: "We built an AI agent that lives on a factory owner's WhatsApp and turns messy supplier rates into safe, profitable quotes."
+
+---
+
+## Slide 2: The problem (0:10-0:30, Nipun)
+- A small steel fabrication unit gets rates as Hinglish voice notes and texts: per tonne, per kg, with or without GST, ex-works or delivered.
+- Every buyer enquiry means redoing the maths by hand: freight, wastage, GST, margin.
+- Quotes take days. Steel moves every week, so a quote can lose money before it is accepted.
+- `[FILL: one line or number from the idea PDF about the size of the problem]`
+
+> Speaker notes: tell it as one owner's day. "Sharma sends a voice note, a buyer in Pune asks for 500 brackets, and the owner does it all in his head."
+
+---
+
+## Slide 3: The idea (0:30-0:50, Nipun)
+An agent on the owner's WhatsApp that:
+1. **Reads** supplier and transporter rates from text and voice notes, and reads them back to the owner to confirm.
+2. **Keeps** a live rate book: every rate on one basis (Rs/kg, ex GST, landed).
+3. **Costs** every enquiry with tested code: expected and worst case, floor, suggested and stretch price, green / amber / red.
+4. **Drafts** the quote. The owner approves before anything leaves.
+
+---
+
+## Slide 4: Live demo (0:50-3:50, Priyanshu drives, Nipun narrates)
+Three beats, from MASTER_PLAN section 8:
+1. **Rates in:** Sharma's Hinglish voice note -> read-back -> owner taps Confirm.
+2. **Enquiry to quote:** buyer asks 500 brackets at Rs 120 -> "amber, 15.5% margin; suggested Rs 126.73 is green" -> owner approves -> buyer phone gets the quote.
+3. **Safe by design:** injection attempt blocked (G1); "quote Rs 110" refused (G5, below walk-away).
+
+Backup: Simulate box (same code path), then the backup video.
+
+> Numbers above are what the engine returns for the demo data (tested in `agent/tests/test_red_team.py` and `engine/tests/test_cost.py`): W = Rs 101.38, walk-away Rs 119.27 (never shown outside), suggested Rs 126.73.
+
+---
+
+## Slide 5: AI reads, code calculates (3:50-4:10, Pallavi)
+- Claude does two things only: **read** messy input into fixed JSON (QuoteDraft, EnquiryDraft) and **choose** the next tool.
+- Agent loop: event -> context -> Claude picks a tool -> guardrails check -> tool runs -> result back. Max 8 steps.
+- 13 tools in 4 groups: read, book, math, action.
+- Extraction accuracy on our Hinglish test set: `[FILL: eval number from P3.1, e.g. "92% on 24 cases, 0 invented values"]`
+- `[FILL: Pallavi's 3 lines]`
+
+---
+
+## Slide 6: Architecture and safety (4:10-4:30, Tarang)
+- WhatsApp Cloud API -> FastAPI webhook -> agent loop -> engine -> approvals -> WhatsApp.
+- 12 guardrails in code, each with a test: allowlist per event (G1), schema (G2), approval gate (G3), owner-only messages (G4), never below walk-away (G5), every number from a tool (G6), leak check (G7), stale rates (G8), budgets (G9), untrusted input wrapped (G10), unknown stays unknown (G11), read-back before use (G12).
+- Every step is stored and shown in the Agent activity screen.
+- `[FILL: Tarang's 3 lines + architecture diagram screenshot]`
+
+---
+
+## Slide 7: Business and roadmap (4:30-4:50, Nipun)
+- **Customer:** small fabrication units in industrial clusters (Ludhiana, Mandi Gobindgarh, Pune...).
+- **Model:** monthly subscription per unit, sold through cluster associations. Later: a small fee on pooled buying, charged to units.
+- **Roadmap:** photo of a rate list; scheduled rate requests; payment-terms cost; group buying across units; more materials.
+
+---
+
+## Slide 8: Team and ask (4:50-5:00, Nipun)
+- Nipun: engine and guardrails. Pallavi: agent and extraction. Tarang: API and WhatsApp. Priyanshu: dashboard and demo.
+- **Ask:** `[FILL: what we want from judges: pilot units, mentorship, prize category]`
+
+---
+
+## Backup A: The worked example
+| Step | Value |
+|---|---|
+| Buyer price | Rs 120 / piece |
+| Floor 15% -> max cost | 120 x 0.85 = Rs 102.00 |
+| Conversion | Rs 32 -> max material Rs 70.00 |
+| 0.8 kg / piece -> max landed steel | Rs 87.50 / kg |
+| Light bands at Rs 120 | green up to W = 99.60, amber to 102.00, red above |
+| Transporter A vs B on 800 kg | A: 2000/800 = Rs 2.50/kg; B: 2200/800 = Rs 2.75/kg -> A |
+| Delivered vs ex-works | 84.20 delivered beats 80 ex-works + 5 freight = 85.00 |
+
+All of these are tests in `engine/tests/test_worked_example.py` (green).
+
+## Backup B: Built vs mocked (scope table, honest)
+| Built for real | Mocked or faked | Cut |
+|---|---|---|
+| `[FILL at Day 4 freeze from MASTER_PLAN section 1 scope table]` | | |
+
+## Backup C: Guardrail table
+G1-G12 with the test that proves each: see the coverage map at the top of `agent/tests/test_guardrails_all.py`.
+
+## Backup D: Agent trace screenshot
+`[FILL: screenshot of the Agent activity screen showing the G1 block and the approval request]`
+
+---
+
+## Q&A cheat sheet
+From MASTER_PLAN section 10: AI questions to Pallavi, system questions to Tarang, maths and business to Nipun.
