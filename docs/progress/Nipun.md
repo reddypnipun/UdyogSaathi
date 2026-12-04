@@ -56,6 +56,34 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
   (owner-side events only, G1), `GET /market`, and `engine/market.py` (unit + currency to Rs/kg; Missing without an
   INR rate); `.env.example` CommodityPriceAPI block; all plans, CLAUDE.md, architecture, contracts, README and deck
   updated from Claude to Gemini. Tests: `agent/tests/test_market.py`, `engine/tests/test_market.py` (offline).
+- **Overnight check (session 6, 2026-12-05 IST), everything run live with real Gemini:**
+  - N2.1: 5 real QuoteDrafts from live Gemini (the P1.2 messages) added to `engine/tests/real_quote_drafts.json`;
+    all normalise as expected (tonne -> 78.50/kg, GST included without % -> asks for gst_pct, rate-only -> asks for
+    material/unit/GST/basis, transporter without capacity -> asks for it).
+  - N3.3: `api/tests/test_api_engine_match.py` proves the API serves the engine's numbers to the paisa, including the
+    demo numbers after Sharma's voice note (W 101.38, walk-away 119.27, suggested 126.73, amber at 120).
+  - Bug found and fixed (engine): Sharma's old firm seed rate kept winning after his new voice-note rate was
+    confirmed, so the live demo showed green 17.2% instead of amber 15.5%. `cost_enquiry` now uses each supplier's
+    latest rate (`latest_per_supplier`); logged in the contracts changelog.
+  - Bug found and fixed (math tool): "steel brackets" did not match the recipe "steel bracket"; `find_recipe` now
+    accepts plurals and capitals.
+  - N4.3 first live red-team: G1, G3, G5 hold (details in the runbook).
+  - N4.4 deck: eval line filled (100% of fields, 22/22, on the 7 current cases), scope table drafted, live screenshots
+    in `docs/deck/screens/`, tool count 14 in 5 groups.
+  - Live demo script run end to end (beats 1-3) on the API: beat 1 and 2 give the demo numbers (amber at 120, floor
+    119.27, suggested 126.73). Demo script changed: the buyer says "Pune ke liye apna truck bhejenge" (with "Pune
+    delivery" the seller pays freight and the engine first needs the outbound freight per piece: law 3).
+    `find_recipe` also matches "MS brackets" to the recipe "steel bracket".
+  - Beat 3 found a real problem: on the injection message the model re-extracted Sharma's OLDER voice note and staged
+    it again. New guardrail `check_read_source` (G10, data source) blocks an extract of any text that is not in the
+    current message or this run's transcript; tests in `agent/tests/test_read_source.py`. It needs one line in
+    `agent/loop.py` (Pallavi) next to `before_tool`.
+  - Found for teammates (not fixed, their files): Pallavi: `agent/loop.py` leaves a run "running" forever if the
+    Gemini call raises (503/504); it should end as "error" and tell the owner. Pallavi: owner messages do not get the
+    open enquiries in context, so "quote Rs 110 for Pune Auto" needs the enquiry id. `agent/evals/run_evals.py` does not
+    load `.env` (run it with the key exported, or add `load_dotenv()`). Pallavi: wire `guardrails.check_read_source`
+    into the loop. Pallavi: the extractor turned "Friday tak valid" (sent Sat 5 Dec) into 2026-12-12, a Saturday; dates
+    like "Friday" should be resolved by code from the message date, not by the model.
 - **N1.1 prep DONE:** agenda and checklist in `docs/KICKOFF.md`.
 - **N1.3 freeze prep DONE:** `docs/contracts/CHANGELOG.md` (freeze steps, request log, the `contracts-v1` tag commands)
   and `docs/contracts/REQUEST_TEMPLATE.md`.
@@ -92,8 +120,8 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 ## Known gaps (decide later)
 - Supplier `loading_charge` is ignored (unit ambiguous). Transporter extras not said are taken as 0.
 - Inbound freight for a supplier's own `freight_per_kg` gets no verbal buffer (we don't know if it was verbal).
-- Seed rate for Sharma is `is_firm: true`, so seed-only costing is green at Rs 120 (W 99.36); the demo voice note
-  stages it as not firm, which gives the amber demo numbers.
+- Seed rate for Sharma is `is_firm: true`, so seed-only costing is green at Rs 120 (W 99.36). Once the demo voice
+  note (not firm) is confirmed it replaces that rate (latest per supplier), which gives the amber demo numbers.
 
 ## Next step (for me or my Claude)
 1. Pallavi and Priyanshu accept their repo invites; a teammate reviews PR #1.
@@ -103,5 +131,5 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 4. Follow `docs/RUNBOOK_NIPUN.md` day by day.
 
 ## How to check it works
-- `pytest -q agent api engine` -> 173 passed, 0 failed (session 5, Windows).
+- `pytest -q agent api engine` -> 185 passed, 0 failed (session 6, Windows).
 - `python -m scripts.offline_demo` runs end to end: costing, G1 block, approval request.

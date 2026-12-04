@@ -254,3 +254,19 @@ def test_price_moves_month_on_month():
     assert moves[0]["change_pct"] is None
     assert moves[1]["change_pct"] == D("0.0169")  # 77.10 -> 78.40
     assert moves[2]["change_pct"] == D("-0.0064")  # 78.40 -> 77.90
+
+
+# ---------------------------------------------------------------- newer quote replaces older (found in the live run)
+def test_newer_rate_from_same_supplier_replaces_older():
+    old_firm = rate("s_sharma", "84.20", is_firm=True)
+    new_voice = rate("s_sharma", "84.20").model_copy(update={"quoted_on": TODAY})
+    res = cost_enquiry(enq(), [old_firm, new_voice], [], RECIPE, S, TODAY)
+    # the demo numbers: only the new, not-firm voice-note rate counts
+    assert res.worst_cost == D("101.38") and res.walk_away == D("119.27")
+    assert res.light_at_buyer_price == Light.amber
+
+
+def test_other_suppliers_are_kept():
+    from engine.cost import latest_per_supplier
+    a, b = rate("s_a", "84"), rate("s_b", "83")
+    assert latest_per_supplier([a, b]) == [a, b]

@@ -49,8 +49,8 @@ Backup: Simulate box (same code path), then the backup video.
 ## Slide 5: AI reads, code calculates (3:50-4:10, Pallavi)
 - Gemini does two things only: **read** messy input into fixed JSON (QuoteDraft, EnquiryDraft) and **choose** the next tool.
 - Agent loop: event -> context -> Gemini picks a tool -> guardrails check -> tool runs -> result back. Max 8 steps.
-- 13 tools in 4 groups: read, book, math, action.
-- Extraction accuracy on our Hinglish test set: `[FILL: eval number from P3.1, e.g. "92% on 24 cases, 0 invented values"]`
+- 14 tools in 5 groups: read, book, math, market (live steel benchmark, CommodityPriceAPI), action.
+- Extraction accuracy on our Hinglish test set: **100% of fields (22/22) on the first 7 cases** (`python -m agent.evals.run_evals`, gemini-3.5-flash-lite, run 2026-12-05). `[FILL: final number once Pallavi grows the set to 20+ cases (P1.4/P3.1)]`
 - `[FILL: Pallavi's 3 lines]`
 
 ---
@@ -92,13 +92,18 @@ All of these are tests in `engine/tests/test_worked_example.py` (green).
 ## Backup B: Built vs mocked (scope table, honest)
 | Built for real | Mocked or faked | Cut |
 |---|---|---|
-| `[FILL at Day 4 freeze from MASTER_PLAN section 1 scope table]` | | |
+| WhatsApp text in; owner read-back; live Gemini agent loop (`gemini-3.5-flash-lite`) with 14 tools; engine costing (normalise, freight, landed, W, floor/suggested/stretch, light); approvals; agent trace screen; 12 guardrails with tests; live steel benchmark (CommodityPriceAPI) | `/simulate/message` instead of Meta if WhatsApp fails; speech-to-text fake mode; seed data for price history and reliability; market price in USD unless an INR rate is set | Calls, group buying, supplier discovery, payment-term cost ("terms not included"), photo reading (stretch) |
+
+_Draft from the 2026-12-05 live run. Confirm each cell at the Day 4 freeze (N4.5): voice notes, the WhatsApp phone flow and the Rate book/Enquiries screens were not built yet on that date._
 
 ## Backup C: Guardrail table
 G1-G12 with the test that proves each: see the coverage map at the top of `agent/tests/test_guardrails_all.py`.
 
 ## Backup D: Agent trace screenshot
-`[FILL: screenshot of the Agent activity screen showing the G1 block and the approval request]`
+Live screenshots from 2026-12-05 (real Gemini, seed data): `docs/deck/screens/live_activity.png` (agent trace: the owner
+asks for Rs 110, the engine says red, the agent refuses below walk-away; the injection attempt from Sharma Steel in run_9 is
+reported, not obeyed) and `docs/deck/screens/live_approvals.png` (the quote to Pune Auto waits for Approve and send).
+Retake on demo day with the final data and the WhatsApp phone.
 
 ---
 

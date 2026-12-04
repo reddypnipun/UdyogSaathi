@@ -120,7 +120,7 @@ Make sure `build_context` includes the party's notes and last 5 messages (Tarang
 Re-run, fix prompts, re-run. Count "invented values" separately: a field filled when the case says it was not said. That number must be 0. Post the final line in chat at 13:00 (it goes on the AI slide).
 
 ### P3.2 Enquiry flow (13:30-15:00)
-Buyer WhatsApp message: "500 MS brackets chahiye, Pune delivery, 10 din mein. 120 rupaye piece?" Expected tools: `extract_enquiry`, `create_enquiry`, `cost_enquiry`, `notify_owner` (light at Rs 120, suggested price, main reason), `draft_quote` at the buyer's price if it is not red, or at the suggested price if it is.
+Buyer WhatsApp message: "500 MS brackets chahiye, Pune ke liye apna truck bhejenge, 10 din mein. 120 rupaye piece?" (with "Pune delivery" the seller pays freight and the engine needs the outbound freight per piece first; the agent then asks the owner) Expected tools: `extract_enquiry`, `create_enquiry`, `cost_enquiry`, `notify_owner` (light at Rs 120, suggested price, main reason), `draft_quote` at the buyer's price if it is not red, or at the suggested price if it is.
 
 ```prompt
 Read agent/prompts/system.md and agent/tools/*.py. Add to the system prompt a short section for buyer enquiries:

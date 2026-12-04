@@ -73,4 +73,5 @@ def test_real_quote_drafts():
         assert not isinstance(out, Missing), (c["name"], out)
         for field, want in c["expect"].items():
             got = getattr(out, field)
+            got = getattr(got, "value", got)  # enums compare by value ("delivered")
             assert (r2(got) == D(want)) if isinstance(got, D) else (str(got) == str(want)), (c["name"], field, got)

@@ -24,11 +24,17 @@ def _product_names(product: str) -> list[str]:
     """Names to try for a recipe: as written, then tidied, then singular ("Steel Brackets" -> "steel bracket").
     Buyers write plurals and capitals; the recipe book has one name per product."""
     tidy = " ".join(product.split()).lower()
-    names = [product, tidy]
-    if tidy.endswith("es"):
-        names.append(tidy[:-2])
-    if tidy.endswith("s"):
-        names.append(tidy[:-1])
+    bases = [tidy]
+    for short in ("ms ", "mild steel "):  # "MS bracket" = mild steel bracket = the recipe "steel bracket"
+        if tidy.startswith(short):
+            bases.append("steel " + tidy[len(short):])
+    names = [product]
+    for base in bases:
+        names.append(base)
+        if base.endswith("es"):
+            names.append(base[:-2])
+        if base.endswith("s"):
+            names.append(base[:-1])
     return list(dict.fromkeys(names))
 
 

@@ -11,9 +11,11 @@ def _store():
 
 def test_plural_and_case_find_the_recipe():
     s = _store()
-    for name in ["steel bracket", "steel brackets", "Steel Brackets", "  steel   bracket "]:
+    for name in ["steel bracket", "steel brackets", "Steel Brackets", "  steel   bracket ", "MS brackets",
+                 "mild steel bracket"]:
         assert find_recipe(s, name).product == "steel bracket"
 
 
 def test_unknown_product_still_unknown():
     assert find_recipe(_store(), "steel gate") is None
+    assert find_recipe(_store(), "MS gate") is None
