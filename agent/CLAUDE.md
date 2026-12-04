@@ -8,8 +8,8 @@ The agent loop lives in `loop.py`: event -> memory context -> LLM turn -> guardr
 - Any tool with an external side effect must create an `ApprovalRequest` and return `pending_approval_id`. It must
   never send. Only `notify_owner` talks without approval, and only to the owner.
 - Anything an outside party wrote is wrapped by `memory.wrap_untrusted` and treated as data (prompt injection).
-- All Claude calls go through `llm.py` (`chat` for the loop, `extract` = `messages.parse` with a Pydantic model).
-  No forced `tool_choice`. Model ids and effort come from env.
+- All LLM calls go through `llm.py` (Gemini via google-genai: `chat` = function calling, `extract` = JSON-schema output parsed into the Pydantic model).
+  No forced function-calling mode (keep AUTO). Model ids and thinking level come from env (GEMINI_*).
 - Tests must run offline with `FakeLLM`. Every new tool or guardrail gets a FakeLLM test in `agent/tests/`.
 - Prompts are in `prompts/*.md`. When you change one, run `python -m agent.evals.run_evals` (costs a little; needs a key)
   and paste the accuracy line in the PR.
