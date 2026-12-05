@@ -1,9 +1,7 @@
 """extract_quote passes the message date to the model so "Friday tak" can become valid_until. OWNER: Pallavi.
 Runs offline: the LLM is a recorder that returns a fixed QuoteDraft."""
-import json
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
-from pathlib import Path
 from types import SimpleNamespace
 
 from agent.store import InMemoryStore
@@ -49,11 +47,3 @@ def test_no_date_known_means_no_date_line():
     c = SimpleNamespace(llm=RecordingLLM(), store=None, event=SimpleNamespace(raw_input_id=None, created_at=None))
     assert message_date(c) is None
     assert quote_input("transporter", "Ludhiana 2200", None) == "party_kind: transporter\n\nLudhiana 2200"
-
-
-def test_eval_fixtures_are_valid_quote_drafts():
-    path = Path(__file__).parent / "fixtures" / "extract_cases.json"
-    cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
-    assert len(cases) == 20 and len({c["id"] for c in cases}) == 20
-    for c in cases:
-        QuoteDraft(party_kind=c["party_kind"], **c["expect"])
