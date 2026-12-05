@@ -5,8 +5,8 @@ import approvalsMock from "../../mock/approvals.json";
 import enquiryResultMock from "../../mock/enquiry_result.json";
 import ratesMock from "../../mock/rates.json";
 import runStepsMock from "../../mock/run_steps.json";
-import { mockExtraSteps, mockOutbox, mockParties, mockRuns } from "./mock-extra";
-import type { AgentStep, ApprovalRequest, DecideOut } from "./types";
+import { mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
+import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, RateRow } from "./types";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "1";
@@ -54,6 +54,8 @@ export const api = {
 // ---------------- mock mode
 // Approvals live in memory so Approve / Reject visibly removes the card until the page reloads.
 let mockApprovals: ApprovalRequest[] = structuredClone(approvalsMock) as ApprovalRequest[];
+// Rates too, so Confirm visibly flips the status pill.
+let mockRates: RateRow[] = [...(structuredClone(ratesMock) as RateRow[]), ...structuredClone(mockUnconfirmedRates)];
 const allMockSteps: AgentStep[] = [...(runStepsMock as AgentStep[]), ...mockExtraSteps];
 
 function delay(ms: number) {
@@ -75,7 +77,14 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
       return mockApprovals.filter((a) => a.status === status) as T;
     }
     if (p === "/owner/outbox") return mockOutbox as T;
-    if (p === "/rates") return ratesMock as T;
+    if (p === "/rates") {
+      const withUnconfirmed = url.searchParams.get("include_unconfirmed") !== "false";
+      return mockRates.filter((r) => withUnconfirmed || r.confirmed_by_owner) as T;
+    }
+    if (p === "/market") {
+      if (process.env.NEXT_PUBLIC_MOCK_MARKET_DOWN === "1") throw new ApiError(503, "market benchmark unavailable");
+      return mockMarket as T;
+    }
     if (p === "/parties") return mockParties as T;
     if (/^\/enquiries\/[^/]+\/result$/.test(p)) return enquiryResultMock as T;
   }
@@ -89,6 +98,13 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
       x.id === a.id ? { ...x, status, owner_note: note ?? null, decided_by: "owner_dashboard" } : x
     );
     return { ok: true, status, sent: approved ? { mock: true } : null } satisfies DecideOut as T;
+  }
+
+  if (method === "POST" && (m = p.match(/^\/rates\/([^/]+)\/confirm$/))) {
+    const r = mockRates.find((x) => x.id === m![1]);
+    if (!r) throw new ApiError(404, "Not Found");
+    mockRates = mockRates.map((x) => (x.id === r.id ? { ...x, confirmed_by_owner: true } : x));
+    return { ok: true } satisfies ConfirmOut as T;
   }
 
   throw new ApiError(501, `No mock for ${method} ${p}. Turn mocks off (NEXT_PUBLIC_USE_MOCKS=0) to use the API.`);

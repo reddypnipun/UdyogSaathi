@@ -112,6 +112,17 @@ def owner_outbox():
     return get_store().owner_outbox[-50:]
 
 
+# ---------------- live market benchmark (CommodityPriceAPI)
+@app.get("/market")
+def market(symbol: str | None = None):
+    """Owner-only benchmark for the Rate book screen. 503 with the reason when not configured or unavailable."""
+    from agent.tools.market_tools import MarketIn, market_price
+    res = market_price(MarketIn(symbol=symbol), None)
+    if not res.ok:
+        raise HTTPException(503, res.error)
+    return res.data
+
+
 # ---------------- settings
 @app.get("/settings")
 def get_settings():
