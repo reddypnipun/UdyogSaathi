@@ -135,10 +135,42 @@ def test_staged_rate_is_unconfirmed_and_not_used_G12():
     s = store()
     draft = QuoteDraft(party_kind="supplier", material="MS angle", rate=D("84.20"), unit="kg", gst_mode="excluded",
                        basis="delivered", valid_until=date(2026, 12, 11), is_written=True)
-    llm = FakeLLM([{"tool": "stage_rate", "input": {"draft": draft.model_dump(mode="json")}}, {"text": "ok"}])
+    # stage_rate only files a draft extract_quote returned in this run (loop check), so extract first.
+    llm = FakeLLM([{"tool": "extract_quote", "input": {"text": "84.20 delivered", "party_kind": "supplier"}},
+                   {"tool": "stage_rate", "input": {"draft": draft.model_dump(mode="json")}}, {"text": "ok"}],
+                  extractions={"QuoteDraft": [draft]})
     run_agent(ev(EventKind.inbound_message, "s1", text="84.20 delivered"), s, llm, build_registry())
+    assert not blocks(s, "G12")
     assert len(s.rates) == 1 and s.rates[0].confirmed_by_owner is False
     assert s.rates_for("MS angle") == []  # the costing never sees it until the owner confirms
+
+
+def test_stage_rate_blocked_when_draft_not_from_extract_quote_G12():
+    """Found live: extract_quote hit a 429 and the model wrote its own draft for stage_rate (law 1)."""
+    draft = QuoteDraft(party_kind="supplier", material="MS angle", rate=D("84.20"), unit="kg", gst_mode="excluded",
+                       basis="delivered", is_written=True)
+    hand_written = draft.model_dump(mode="json")
+    # 1) no extract_quote at all in the run
+    s = store()
+    llm = FakeLLM([{"tool": "stage_rate", "input": {"draft": hand_written}}, {"text": "ok"}])
+    run_agent(ev(EventKind.inbound_message, "s1", text="MS angle 84.20 kilo"), s, llm, build_registry())
+    assert blocks(s, "G12") and s.rates == []
+    # 2) extract_quote ran, but the model changed the rate before staging
+    s = store()
+    edited = {**hand_written, "rate": "82.00"}
+    llm = FakeLLM([{"tool": "extract_quote", "input": {"text": "MS angle 84.20 kilo", "party_kind": "supplier"}},
+                   {"tool": "stage_rate", "input": {"draft": edited}}, {"text": "ok"}],
+                  extractions={"QuoteDraft": [draft]})
+    run_agent(ev(EventKind.inbound_message, "s1", text="MS angle 84.20 kilo"), s, llm, build_registry())
+    assert blocks(s, "G12") and s.rates == []
+    # 3) the same draft with the same values in another form (84.2, key order) is still accepted
+    s = store()
+    same = {k: hand_written[k] for k in reversed(list(hand_written))} | {"rate": "84.2"}
+    llm = FakeLLM([{"tool": "extract_quote", "input": {"text": "MS angle 84.20 kilo", "party_kind": "supplier"}},
+                   {"tool": "stage_rate", "input": {"draft": same}}, {"text": "ok"}],
+                  extractions={"QuoteDraft": [draft.model_copy()]})
+    run_agent(ev(EventKind.inbound_message, "s1", text="MS angle 84.20 kilo"), s, llm, build_registry())
+    assert not blocks(s, "G12") and len(s.rates) == 1
 
 
 def test_confirmed_rate_is_used():
