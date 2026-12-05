@@ -1,0 +1,82 @@
+stage_rate may only file a draft that extract_quote returned in the same run, unchanged (law 1).
+Found live on 2026-12-05: extract_quote hit a 429, the model wrote its own QuoteDraft from the message
+and called stage_rate with it (it also made up raw_input_id).
+
+Not applied yet: it makes agent/tests/test_guardrails_all.py::test_staged_rate_is_unconfirmed_and_not_used_G12
+fail, because that test (OWNER: Nipun) calls stage_rate with no extract_quote first. Before applying, that test
+needs one FakeLLM extract_quote turn ahead of stage_rate (same assertions). Then add a FakeLLM loop test that
+a hand-written draft is blocked.
+
+Apply from the repo root:  git apply docs/patches/stage_rate_draft_check.patch
+
+diff --git a/agent/loop.py b/agent/loop.py
+index 77b3aa4..6edc7fd 100644
+--- a/agent/loop.py
++++ b/agent/loop.py
+@@ -39,6 +39,39 @@ def _collect_numbers(obj, out: set) -> None:
+         out |= guardrails.numbers_in(obj)
+ 
+ 
++def _norm(v):
++    """Compare drafts by value: 9000 == 9000.0 == "9000", list order ignored."""
++    from decimal import Decimal, InvalidOperation
++    if isinstance(v, bool) or v is None:
++        return v
++    if isinstance(v, (int, float, Decimal, str)):
++        try:
++            return Decimal(str(v)).normalize()
++        except InvalidOperation:
++            return v
++    if isinstance(v, list):
++        return sorted((_norm(x) for x in v), key=str)
++    return v
++
++
++def _same_draft(a: dict, b) -> bool:
++    if not isinstance(b, dict):
++        return False
++    return all(_norm(a.get(k)) == _norm(b.get(k)) for k in set(a) | set(b))
++
++
++def check_staged_draft(name: str, args: dict, extracted: list[dict]) -> guardrails.Block | None:
++    """stage_rate may only file a draft that extract_quote returned in this run, unchanged (law 1: the model
++    never writes rate fields itself). Found live: extract_quote hit a 429, and the model built its own draft
++    from the message and passed it to stage_rate."""
++    if name != "stage_rate":
++        return None
++    if any(_same_draft(d, args.get("draft")) for d in extracted):
++        return None
++    return guardrails.Block("G12", "stage only the draft extract_quote returned in this run, unchanged; "
++                                   "if extract_quote failed, tell the owner instead")
++
++
+ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun:
+     run = AgentRun(id=store.new_id("run"), event_id=event.id, status="running", started_at=now())
+     store.save_run(run)
+@@ -61,6 +94,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
+     messages: list[dict] = [{"role": "user", "content": build_context(event, store)}]
+ 
+     transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
++    extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
+ 
+     for _ in range(guardrails.MAX_STEPS):
+         try:
+@@ -94,7 +128,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
+             step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
+                  name=use["name"], payload={"input": use["input"]})
+             block = (guardrails.before_tool(use["name"], use["input"], allowed)
+-                     or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts)))
++                     or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts))
++                     or check_staged_draft(use["name"], use["input"], extracted))
+             if block:
+                 res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
+                 step(StepType.guardrail_block, block.reason, name=block.guardrail)
+@@ -102,6 +137,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
+                 res = registry.run(use["name"], use["input"], ctx)
+                 if res.ok:
+                     _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
++                    if use["name"] == "extract_quote" and isinstance(res.data, dict):
++                        extracted.append(res.data)
+                     if use["name"] == "transcribe_voice" and isinstance(res.data, dict) and res.data.get("transcript"):
+                         transcripts.append(res.data["transcript"])
+                 if res.error and res.error.startswith("[G"):
