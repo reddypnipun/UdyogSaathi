@@ -88,18 +88,41 @@ export interface DecideOut {
 }
 
 // ---------------- rate book  (mock: web/mock/rates.json)
+// The mock rows carry party_name, landed_per_kg, reliability and stale. The live GET /rates returns the plain
+// shared/models.py Rate, which does not have them yet (asked Tarang), so the screen treats them as optional
+// and falls back to GET /parties for the name and reliability. It never computes them in the browser.
 export interface RateRow {
   id: string;
   party_id: string;
-  party_name: string;
+  party_name?: string;
   material: string;
   rate_per_kg_ex_gst: Money;
   basis: Basis;
-  landed_per_kg: Money;
+  landed_per_kg?: Money | null;
   valid_until: IsoDate;
   confirmed_by_owner: boolean;
-  reliability: Money | null;
-  stale: boolean;
+  reliability?: Money | null;
+  stale?: boolean;
+}
+
+// POST /rates/{id}/confirm
+export interface ConfirmOut {
+  ok: boolean;
+}
+
+// GET /market?symbol=  (docs/CONTRACTS.md on nipun/market-prices-gemini-docs; api/main.py + agent/tools/market_tools.py)
+// Owner-only international benchmark from CommodityPriceAPI. 503 (with the reason) when not configured or
+// unavailable; the screen then hides the card. No web/mock file exists for it yet; the mock is in mock-extra.ts.
+export interface MarketQuote {
+  symbol: string; // e.g. "HRC-STEEL"
+  rate: Money; // price per `unit` in `currency`
+  unit: string; // CommodityPriceAPI unit code: "t" short ton, "T"/"MT" tonne, "kg", "lb"/"Lbs"
+  currency: string; // e.g. "USD", "CNY", "INR"
+  as_of: IsoDateTime;
+  source: string; // "CommodityPriceAPI"
+  rs_per_kg: Money | null; // null = not converted (no INR exchange rate configured)
+  note: string;
+  not_converted?: string; // reason, only when rs_per_kg is null
 }
 
 // ---------------- enquiry costing  (mock: web/mock/enquiry_result.json)

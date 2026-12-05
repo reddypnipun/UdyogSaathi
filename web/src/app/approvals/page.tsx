@@ -1,13 +1,13 @@
 "use client";
 import { useEffect, useState } from "react";
-import { CheckCircle2, XCircle } from "lucide-react";
+import { CheckCircle2, Loader2, XCircle } from "lucide-react";
 import { ApprovalCard } from "@/components/approvals/approval-card";
 import { Empty, ErrorNote, Loading } from "@/components/state";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { ApprovalRequest, DecideOut, Party } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 
-type Outcome = { kind: "ok" | "error"; text: string };
+type Outcome = { kind: "ok" | "error" | "pending"; text: string };
 
 export default function ApprovalsPage() {
   const list = usePoll(() => api.get<ApprovalRequest[]>("/approvals?status=pending"));
@@ -25,29 +25,48 @@ export default function ApprovalsPage() {
 
   const nameOf = (id?: string | null) => (id ? parties[id] ?? id : "the owner");
 
+  // Optimistic: the card disappears at once; it comes back with the error if the API refuses.
+  // (The API also runs the agent on the decision, so the reply can take a few seconds.)
   async function decide(a: ApprovalRequest, approved: boolean, note: string) {
+    const who = nameOf(a.to_party_id);
     setBusy((s) => new Set(s).add(a.id));
-    setOutcome(null);
+    setHidden((s) => new Set(s).add(a.id));
+    setOutcome({ kind: "pending", text: approved ? `Sending to ${who}...` : "Rejecting..." });
     try {
       const res = await api.post<DecideOut>(`/approvals/${encodeURIComponent(a.id)}/decide`, {
         approved,
         note: note.trim() || null,
       });
-      setHidden((s) => new Set(s).add(a.id));
-      setOutcome(
-        res.status === "approved"
-          ? { kind: "ok", text: `Sent to ${nameOf(a.to_party_id)}` }
-          : { kind: "ok", text: `Rejected. Nothing was sent to ${nameOf(a.to_party_id)}.` }
-      );
-      list.refresh();
+      if (res.status === "approved") {
+        setOutcome(
+          res.sent != null
+            ? { kind: "ok", text: `Sent to ${who}` }
+            : { kind: "ok", text: `Approved. Nothing was sent: no recipient on file for ${who}.` }
+        );
+      } else {
+        setOutcome({ kind: "ok", text: `Rejected. Nothing was sent to ${who}.` });
+      }
     } catch (e) {
-      setOutcome({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+      const msg = e instanceof Error ? e.message : String(e);
+      const text =
+        e instanceof ApiError && e.status === 409
+          ? `Already decided (maybe on WhatsApp). Nothing more was sent to ${who}.`
+          : e instanceof ApiError && e.status === 422
+            ? `Not sent to ${who}: ${msg}`
+            : `Could not ${approved ? "approve" : "reject"}: ${msg}`;
+      setOutcome({ kind: "error", text });
+      setHidden((s) => {
+        const n = new Set(s);
+        n.delete(a.id); // show the card again; the next poll drops it if it is no longer pending
+        return n;
+      });
     } finally {
       setBusy((s) => {
         const n = new Set(s);
         n.delete(a.id);
         return n;
       });
+      list.refresh();
     }
   }
 
@@ -66,10 +85,18 @@ export default function ApprovalsPage() {
           className={
             outcome.kind === "ok"
               ? "flex items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-3 text-lg text-emerald-900"
-              : "flex items-center gap-2 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-lg text-red-900"
+              : outcome.kind === "pending"
+                ? "flex items-center gap-2 rounded-md border border-sky-300 bg-sky-50 px-4 py-3 text-lg text-sky-900"
+                : "flex items-center gap-2 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-lg text-red-900"
           }
         >
-          {outcome.kind === "ok" ? <CheckCircle2 className="size-6" /> : <XCircle className="size-6" />}
+          {outcome.kind === "ok" ? (
+            <CheckCircle2 className="size-6" />
+          ) : outcome.kind === "pending" ? (
+            <Loader2 className="size-6 animate-spin" />
+          ) : (
+            <XCircle className="size-6" />
+          )}
           {outcome.text}
         </div>
       )}
