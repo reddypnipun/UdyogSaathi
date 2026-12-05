@@ -66,6 +66,8 @@ Build /rates from GET /rates?include_unconfirmed=true and GET /parties (mock: we
 city, material, Rs/kg ex GST, basis (delivered / ex-works), landed Rs/kg, valid until, status pill (Confirmed /
 Awaiting your OK / Stale), reliability (number or "new, no data"). Cheapest confirmed landed row gets a "Best" badge.
 An "Awaiting your OK" row has a Confirm button calling POST /rates/{id}/confirm. Sort by landed cost.
+Above the table, a small "Market benchmark" card from GET /market: symbol, price, unit, currency, Rs/kg (or "not
+converted"), time. Label it "International benchmark, not a supplier quote". If /market returns 503, hide the card.
 ```
 
 ### Y2.3 Agent activity live (15:00-18:00)

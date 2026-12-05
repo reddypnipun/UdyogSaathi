@@ -166,7 +166,7 @@ Add validation to `Settings`: floor 0-60%, cushion 0-10%, buffers 0-20%, target 
 3. Post the final scope message and update the board.
 
 ### N4.2 Engine edge cases (09:45-11:30)
-Suspiciously low rate (20% under the 3-month average from price history): flag "check this rate", never auto-pick as best. Buyer counter below floor: always red, walk-away shown to the owner only. Price-move alert data: month-on-month change of the average confirmed rate (Pallavi shows the alert).
+Suspiciously low rate (20% under the 3-month average from price history): flag "check this rate", never auto-pick as best. Market benchmark: `engine/market.py` converts a CommodityPriceAPI price (unit + currency) to Rs/kg; unknown currency without an exchange rate stays Missing. Buyer counter below floor: always red, walk-away shown to the owner only. Price-move alert data: month-on-month change of the average confirmed rate (Pallavi shows the alert).
 
 ### N4.3 Guardrail red-team (11:30-13:00, with Pallavi)
 Run each attack below through `/simulate/message` and the offline demo, and add a test for any that gets through.

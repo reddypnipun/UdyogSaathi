@@ -1,4 +1,100 @@
 {
-  "_comment": "N2.1: Pallavi's real QuoteDrafts (P1.2), one per real supplier/transporter message. Paste each draft as returned by extract_quote, plus what the normaliser must give. Empty until she sends them; test_real_quote_drafts in test_normalise_edge.py checks every case here.",
-  "cases": []
+ "_comment": "N2.1: real QuoteDrafts from the live Gemini extractor (gemini-3.5-flash-lite, agent/prompts/extract_quote.md, run 2026-12-05 IST) on the 5 P1.2 messages, plus what the normaliser must give. Add Pallavi's further real drafts here; test_real_quote_drafts in test_normalise_edge.py checks every case.",
+ "cases": [
+  {
+   "name": "q01 delivered per kg, GST extra, valid Friday",
+   "text": "MS angle 84 rupaye kilo, GST alag, delivered, Friday tak valid",
+   "quoted_on": "2026-12-04",
+   "draft": {
+    "party_kind": "supplier",
+    "material": "MS angle",
+    "rate": "84",
+    "unit": "kg",
+    "gst_mode": "excluded",
+    "basis": "delivered",
+    "valid_until": "2026-12-04",
+    "is_written": true
+   },
+   "expect": {
+    "rate_per_kg_ex_gst": "84.00",
+    "basis": "delivered",
+    "valid_until": "2026-12-04",
+    "validity_assumed": "False",
+    "confirmed_by_owner": "False"
+   }
+  },
+  {
+   "name": "q02 per tonne + GST, ex-works",
+   "text": "Angle 40x40x5 - 78,500 per ton + GST, ex works Mandi",
+   "quoted_on": "2026-12-04",
+   "draft": {
+    "party_kind": "supplier",
+    "material": "Angle",
+    "size": "40x40x5",
+    "rate": "78500",
+    "unit": "tonne",
+    "gst_mode": "excluded",
+    "basis": "ex_works",
+    "is_written": true
+   },
+   "expect": {
+    "rate_per_kg_ex_gst": "78.50",
+    "basis": "ex_works",
+    "valid_until": "2026-12-11",
+    "validity_assumed": "True"
+   }
+  },
+  {
+   "name": "q03 per quintal, GST included without a %",
+   "text": "MS flat 8200 quintal GST sahit, pickup",
+   "quoted_on": "2026-12-04",
+   "draft": {
+    "party_kind": "supplier",
+    "material": "MS flat",
+    "rate": "8200",
+    "unit": "quintal",
+    "gst_mode": "included",
+    "basis": "ex_works",
+    "is_written": true
+   },
+   "expect_missing": [
+    "gst_pct"
+   ]
+  },
+  {
+   "name": "q04 rate only",
+   "text": "aaj ka rate 82",
+   "quoted_on": "2026-12-04",
+   "draft": {
+    "party_kind": "supplier",
+    "rate": "82",
+    "gst_mode": "unknown",
+    "is_written": true
+   },
+   "expect_missing": [
+    "material",
+    "unit",
+    "gst_mode",
+    "basis"
+   ]
+  },
+  {
+   "name": "t01 transporter trip rate, no truck capacity",
+   "text": "Mandi to Ludhiana 1800 per trip, loading unloading 200 total",
+   "quoted_on": "2026-12-04",
+   "draft": {
+    "party_kind": "transporter",
+    "rate": "1800",
+    "unit": "trip",
+    "gst_mode": "unknown",
+    "route_from": "Mandi",
+    "route_to": "Ludhiana",
+    "loading_charge": "200",
+    "is_written": true
+   },
+   "expect_missing": [
+    "truck_capacity_kg"
+   ]
+  }
+ ]
 }
