@@ -1,6 +1,7 @@
 // Typed fetch helper. Reads NEXT_PUBLIC_API_URL (default http://localhost:8000).
 // With NEXT_PUBLIC_USE_MOCKS=1 it answers from web/mock/*.json (+ mock-extra.ts) instead.
 // No business maths here or anywhere in the browser.
+import { mockCosting } from "./mock-costing";
 import approvalsMock from "../../mock/approvals.json";
 import enquiryResultMock from "../../mock/enquiry_result.json";
 import ratesMock from "../../mock/rates.json";
@@ -65,6 +66,12 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
   const url = new URL(path, "http://mock");
   const p = url.pathname;
   let m: RegExpMatchArray | null;
+
+  const costing = mockCosting(method, url, body); // Day 3: enquiries, price, settings
+  if (costing) {
+    if ("error" in costing) throw new ApiError(costing.error.status, costing.error.message);
+    return costing.value as T;
+  }
 
   if (method === "GET") {
     if (p === "/health") return { ok: true, time: new Date().toISOString() } as T;

@@ -1,6 +1,7 @@
 # Priyanshu: progress
 
-Plan: `docs/plan/Priyanshu.md`. Last updated: Day 1 (Y1.1-Y1.3).
+Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 (Y3.1-Y3.3 built and checked against the local API; Day 2 is on branch
+`priyanshu/Y2-live-approvals`, PR #6).
 
 ## Done
 - DONE Day 1 merged into `main` (PR #3).
@@ -11,15 +12,71 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 1 (Y1.1-Y1.3).
   owner chat panel) and Approvals (exact preview bubble, Approve / Reject with note) on mocks.
   Verified: `npm run lint` and `npm run build` pass; both pages checked in a browser with mocks on.
 
+- DONE Y2.1 Approvals: GET /approvals?status=pending (polled every 2 s), POST /approvals/{id}/decide with an
+  optimistic update (card disappears at once, comes back on error) and a plain result line ("Sent to Pune Auto
+  Components", "Rejected...", "Already decided (maybe on WhatsApp)", or the guardrail 422 reason).
+- DONE Y2.2 Rate book `/rates`: GET /rates?include_unconfirmed=true + GET /parties; supplier, city, material,
+  Rs/kg ex GST, basis, landed Rs/kg, valid until, status pill (Confirmed / Awaiting your OK / Stale, colour + icon +
+  word), reliability (or "new, no data"); sorted by landed cost; "Best" badge on the cheapest confirmed fresh row;
+  Confirm button calls POST /rates/{id}/confirm (optimistic). Market benchmark card from GET /market above the table,
+  labelled "International benchmark, not a supplier quote", hidden on 503 (and 404 until the route exists).
+- DONE Y2.3 Agent activity: /runs and /runs/{id}/steps polled every 2 s, follows the newest run unless you click
+  one, new steps slide in, "Live" indicator; owner chat panel from GET /owner/outbox. `market_price` step label
+  "Checked market price" added.
+  Verified: `npm run lint` and `npm run build` pass; screens checked in a browser with mocks on, and with mocks off
+  against the local API (USE_FAKE_LLM=1): runs, steps, outbox, rates and parties load from the real routes.
+
+- DONE Y3.1 Enquiries `/enquiries`: New enquiry form (buyer from GET /parties type buyer or "Not known yet", product
+  default "steel bracket", qty, place, who pays freight, optional buyer price) -> POST /enquiries -> opens
+  `/enquiries/[id]`.
+- DONE Y3.1 Costing `/enquiries/[id]` from GET /enquiries/{id}/result: big light (colour + icon + word: Go / Go with
+  care / Do not quote) with price, profit per piece and margin; expected and worst-case cost; breakdown as a stacked
+  bar plus lines (buffer shown); Floor (labelled "Owner only", dashed) / Suggested / Stretch chips with profit and
+  light (click moves the slider); reasons and options; stale-rate warnings in amber. Slider from floor - 10% to
+  stretch + 10%, step Rs 0.50, calls GET /enquiries/{id}/price?p= debounced 200 ms; the big light, profit and
+  margin all come from that call (out-of-order answers ignored). No maths in the browser.
+  While the enquiry is not costed yet the page says so and checks again every 2 s.
+- DONE Y3.2 (checked locally, Day 3 morning) against `main` with USE_FAKE_LLM=1: seed enquiry (b_auto, 500, Pune,
+  buyer pays, Rs 120) shows W = C = Rs 99.36, floor 116.89, suggested 124.20, stretch 132.48, green at 120 (17.2%),
+  red at 110 (9.7%), the same numbers as `api/tests/test_api_engine_match.py` and inside the worked-example bands
+  (green up to W 99.60 at Rs 120). `pytest -q engine api`: 126 passed.
+- DONE Y3.3 Settings `/settings`: floor and cushion only, typed in percent, PUT /settings with the rest of the GET
+  body unchanged; the API's 422 message is shown as is. Checked: floor 70% -> "floor_pct must be between 0 and 60%";
+  floor 18% -> the costing light at Rs 120 turns red (Do not quote).
+  Verified: `npm run lint` and `npm run build` pass; all three screens checked in a browser with mocks on and off.
+
 ## In progress
 
 ## Blocked (needs a person, data or an account)
 - No mock file exists for /runs, /owner/outbox, /parties. Temporary mocks are in `web/src/lib/mock-extra.ts`
   (shapes from shared/models.py). Nipun: OK to add them to web/mock as a `contract` PR?
-- Tarang: live GET /rates is missing party_name, landed_per_kg, reliability and stale, which the Rate book needs.
+- Tarang: live GET /rates is still the plain Rate (no party_name, landed_per_kg, reliability, stale). The Rate book
+  falls back to /parties for name/city/reliability, shows "not given" for landed cost, and cannot show Stale or the
+  Best badge until these come from the API. (No maths in the browser, so it does not compute them.)
+- GET /market: the card now uses the real shape from Nipun's `nipun/market-prices-gemini-docs` branch
+  (`{symbol, rate, unit, currency, as_of, source, rs_per_kg | null, note, not_converted?}`). That branch is not on
+  `main` yet, so until it merges the live API answers 404 and the card stays hidden (same as 503). It needs Tarang's
+  COMMODITY_PRICE_API_KEY (T2.5) to show real numbers. Its mock is in `web/src/lib/mock-extra.ts`.
+- Temporary mocks in mock-extra.ts (no web/mock file yet): one unconfirmed rate (rate_9, Bharat Steel Udyog) so the Confirm
+  button can be shown, and the /rates/{id}/confirm mock.
+- Temporary Day 3 mocks in `web/src/lib/mock-costing.ts` (no web/mock file yet): POST /enquiries, GET
+  /enquiries/{id}/price (a table generated once by engine.price_check on web/mock/enquiry_result.json, saved as
+  `web/src/lib/mock-price-table.json`) and GET/PUT /settings. Nipun: OK to add price_point.json and settings.json
+  to web/mock as a `contract` PR?
+- Tarang: GET /enquiries/{id}/result still answers with web/mock/enquiry_result.json (enquiry_id "enq_demo") when
+  an enquiry has no result yet. The page copes (it waits until enquiry_id matches), but a 404 or 202 "not costed
+  yet" would be clearer and could never show mock numbers as real.
+- Tarang/Pallavi: with USE_FAKE_LLM=1, POST /enquiries starts a run but the fake LLM has no script, so it never
+  calls cost_enquiry and the page waits forever. Locally I costed it the way the test does (cost_enquiry_tool).
+  With Gemini the agent should call it; a scripted FakeLLM turn for enquiry_created would make the offline demo work.
+- Nipun/Tarang: changing Settings changes the light from /price at once, but the stored result's floor /
+  suggested / stretch chips keep the old prices until the enquiry is costed again. Re-cost on PUT /settings?
+- No GET /enquiries list route, so the Enquiries page shows only the New enquiry form.
 
 ## Next step (for me or my Claude)
-- Y2.1: set NEXT_PUBLIC_USE_MOCKS=0 and wire Approvals to the live API once Tarang's routes are up (D2 17:00).
+- Y3.4 integration run: drive the screen in the full run, note confusing labels and slow updates, fix the top 3.
+- When the agent costs enquiries live (Gemini or a scripted FakeLLM), recheck the demo numbers after Sharma's voice
+  note: W 101.38, walk-away 119.27, suggested 126.73, amber at Rs 120.
 
 ## How to check it works
 - `cd web && npm install && cp .env.example .env.local && npm run dev`, open http://localhost:3000
