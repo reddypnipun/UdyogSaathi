@@ -31,6 +31,37 @@ def transcribe_raw_input(raw, ctx) -> dict:
     raise NotImplementedError(f"STT provider '{provider}' is not wired (use fake or groq)")
 
 
+# WhatsApp sends voice notes as "audio/ogg; codecs=opus". Groq picks the decoder from the file name.
+MIME_EXT = {
+    "audio/ogg": "ogg", "audio/opus": "opus", "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a",
+    "audio/m4a": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/amr": "amr", "audio/wav": "wav",
+    "audio/x-wav": "wav", "audio/wave": "wav", "audio/webm": "webm", "audio/flac": "flac", "audio/x-flac": "flac",
+}
+
+
+def ext_for_mime(mime: str | None) -> str:
+    """File extension for an audio mime type. Parameters (; codecs=opus) and case are ignored.
+    Unknown or missing mime -> 'ogg', the format of a WhatsApp voice note."""
+    base = (mime or "").split(";")[0].strip().lower()
+    return MIME_EXT.get(base, "ogg")
+
+
+def transcribe_bytes(audio: bytes, mime: str | None, *, media_id: str | None = None,
+                     client: httpx.Client | None = None) -> dict:
+    """Transcribe downloaded audio with the provider in STT_PROVIDER. Returns {"transcript", "language"}.
+
+    'fake' never reads the audio: it returns the canned transcript for media_id ("" if there is none).
+    'groq' sends the bytes to Groq Whisper as voice.<ext>, ext from the mime type. Raises on failure.
+    """
+    provider = os.getenv("STT_PROVIDER", "fake")
+    if provider == "fake":
+        from agent.evals.fixtures import FAKE_TRANSCRIPTS
+        return {"transcript": FAKE_TRANSCRIPTS.get(media_id or "", ""), "language": "hi-en"}
+    if provider == "groq":
+        return transcribe_groq(audio, f"voice.{ext_for_mime(mime)}", client=client)
+    raise NotImplementedError(f"STT provider '{provider}' is not wired (use fake or groq)")
+
+
 def transcribe_groq(audio: bytes, filename: str = "voice.ogg", *, language: str | None = GROQ_LANGUAGE,
                     prompt: str | None = GROQ_PROMPT, client: httpx.Client | None = None, timeout: float = 60.0) -> dict:
     """Transcribe one audio file with Groq Whisper. Returns {"transcript", "language"}.

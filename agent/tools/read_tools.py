@@ -4,6 +4,7 @@ The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryDraft, never a
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
@@ -12,8 +13,9 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
 from agent.registry import ToolContext, ToolSpec
-from shared.models import EnquiryDraft, QuoteDraft, ToolResult
+from shared.models import EnquiryDraft, QuoteDraft, RawInput, ToolResult
 
+log = logging.getLogger(__name__)
 PROMPTS = Path(__file__).parent.parent / "prompts"
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -31,14 +33,50 @@ class ExtractEnquiryIn(BaseModel):
     text: str
 
 
+def _download_media(media_id: str) -> tuple[bytes, str]:
+    """api.whatsapp.download_media(media_id) -> (bytes, mime). Tarang owns it; looked up at call time."""
+    from api import whatsapp
+    download = getattr(whatsapp, "download_media", None)
+    if download is None:
+        raise RuntimeError("api.whatsapp.download_media is not wired yet")
+    return download(media_id)
+
+
+def _save_transcript(store, raw: RawInput, transcript: str) -> None:
+    """Put the transcript on the RawInput. get_raw_input returns the stored object in InMemoryStore, so setting
+    the field is enough there; a store with save_raw_input (not yet in the AgentStore contract) persists it."""
+    raw.text = transcript
+    save = getattr(store, "save_raw_input", None)
+    if callable(save):
+        save(raw)
+
+
 def transcribe_voice(args: TranscribeIn, ctx: ToolContext) -> ToolResult:
-    """TODO(Pallavi, P2.1): look up RawInput.media_id, download via api.whatsapp.download_media,
-    call agent.stt.transcribe(bytes, mime), save transcript on RawInput.text, return it."""
+    """Voice note -> text: download the WhatsApp audio, run STT, keep the transcript on the RawInput.
+    Every failure is a short ok=False error so the agent tells the owner; it never raises into the loop."""
+    from agent import stt
     raw = ctx.store.get_raw_input(args.raw_input_id)
-    if raw and raw.text:
+    if raw is None:
+        return ToolResult(ok=False, error=f"voice note {args.raw_input_id} not found")
+    if raw.text:
         return ToolResult(ok=True, data={"transcript": raw.text, "language": "auto"})
-    from agent.stt import transcribe_raw_input
-    return ToolResult(ok=True, data=transcribe_raw_input(raw, ctx))
+    if not raw.media_id:
+        return ToolResult(ok=False, error="this message has no text and no audio to transcribe")
+    try:
+        audio, mime = _download_media(raw.media_id)
+    except Exception as e:  # network, expired media id, not wired
+        log.warning("voice download failed for %s: %s", raw.id, type(e).__name__)
+        return ToolResult(ok=False, error="could not download the voice note from WhatsApp; ask the owner to listen to it")
+    try:
+        out = stt.transcribe_bytes(audio, mime, media_id=raw.media_id)
+    except Exception as e:  # provider error, missing key; messages never carry the key
+        log.warning("speech-to-text failed for %s: %s", raw.id, type(e).__name__)
+        return ToolResult(ok=False, error="speech-to-text failed; ask the owner to listen to the voice note")
+    transcript = (out.get("transcript") or "").strip()
+    if not transcript:
+        return ToolResult(ok=False, error="no speech found in the voice note; ask the owner to listen to it")
+    _save_transcript(ctx.store, raw, transcript)
+    return ToolResult(ok=True, data={"transcript": transcript, "language": out.get("language", "auto")})
 
 
 def message_date(ctx: ToolContext) -> Optional[date]:
@@ -90,7 +128,8 @@ def extract_enquiry(args: ExtractEnquiryIn, ctx: ToolContext) -> ToolResult:
 def register(reg) -> None:
     reg.register(ToolSpec("transcribe_voice",
         "Turn a WhatsApp voice note (Hindi, Hinglish or English) into text. Use it first when the event is a voice note "
-        "with no text. Returns {transcript, language}.", TranscribeIn, transcribe_voice, owner="Pallavi"))
+        "with no text. Returns {transcript, language} and keeps the transcript on the message. If the audio cannot be "
+        "downloaded or understood it returns ok=false with a short error: then tell the owner, never guess what was said.", TranscribeIn, transcribe_voice, owner="Pallavi"))
     reg.register(ToolSpec("extract_quote",
         "Read a supplier or transporter message and return a QuoteDraft: material, rate, unit, GST, basis, validity, "
         "freight details. Fields that were not said are null and listed in missing_fields. It never guesses and does no maths.",
