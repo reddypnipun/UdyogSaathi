@@ -1,0 +1,136 @@
+{
+  "about": "Hand-labelled extraction cases for scripts/eval_extract.py (not pytest). OWNER: Pallavi. Each 'expect' lists only non-default QuoteDraft fields; every other field is expected null / 'unknown'. 'missing_must_include' must be a subset of the returned missing_fields. message_date becomes the event time, and extract_quote puts it at the top of the input so relative dates (Friday tak) can be resolved; 2026-12-02 is a Wednesday.",
+  "cases": [
+    {
+      "id": "s01", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "MS angle 50x50x6 ka rate 84 rupaye kilo, GST alag, aapke gate tak delivered. Friday tak valid.",
+      "tags": ["kg", "gst_alag", "delivered", "validity"],
+      "expect": {"material": "MS angle", "size": "50x50x6", "rate": "84", "unit": "kg", "gst_mode": "excluded", "basis": "delivered", "valid_until": "2026-12-04"}
+    },
+    {
+      "id": "s02", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "Angle 40x40x5 - 78,500 per ton + GST, ex works Mandi",
+      "tags": ["tonne", "plus_gst", "ex_works", "comma_number"],
+      "expect": {"material": "angle", "size": "40x40x5", "rate": "78500", "unit": "tonne", "gst_mode": "excluded", "basis": "ex_works"}
+    },
+    {
+      "id": "s03", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "MS flat 8200 quintal GST sahit, godown se uthao",
+      "tags": ["quintal", "gst_sahit", "ex_works"],
+      "expect": {"material": "MS flat", "rate": "8200", "unit": "quintal", "gst_mode": "included", "basis": "ex_works"}
+    },
+    {
+      "id": "s04", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "aaj ka rate 82",
+      "tags": ["missing_info", "gst_unknown"],
+      "expect": {"rate": "82"},
+      "missing_must_include": ["material", "unit", "basis", "gst_mode"]
+    },
+    {
+      "id": "s05", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "HR sheet 2mm 82.5/kg +18% GST, free delivery, 30 din credit",
+      "tags": ["kg", "decimal_number", "gst_pct", "delivered", "terms"],
+      "expect": {"material": "HR sheet", "size": "2mm", "rate": "82.5", "unit": "kg", "gst_mode": "excluded", "gst_pct": "18", "basis": "delivered", "payment_terms_days": 30}
+    },
+    {
+      "id": "s06", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "Bhaiya MS channel 75x40 ka 79,200 PMT incl GST, delivery free. Rate fix hai, Saturday tak.",
+      "tags": ["tonne", "gst_sahit", "delivered", "firm", "validity", "comma_number"],
+      "expect": {"material": "MS channel", "size": "75x40", "rate": "79200", "unit": "tonne", "gst_mode": "included", "basis": "delivered", "valid_until": "2026-12-05"},
+      "note": "Firm rate: QuoteDraft has no is_firm field, so firmness cannot be scored."
+    },
+    {
+      "id": "s07", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "ms angal 83 rupay kilo gst extra pikup from godown",
+      "tags": ["typos", "kg", "gst_alag", "ex_works"],
+      "expect": {"material": "MS angle", "rate": "83", "unit": "kg", "gst_mode": "excluded", "basis": "ex_works"}
+    },
+    {
+      "id": "s08", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "TMT 12mm Fe500D 64,800/MT GST alag",
+      "tags": ["tonne", "gst_alag", "missing_info", "comma_number"],
+      "expect": {"material": "TMT", "grade": "Fe500D", "size": "12mm", "rate": "64800", "unit": "tonne", "gst_mode": "excluded"},
+      "missing_must_include": ["basis"]
+    },
+    {
+      "id": "s09", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "GI pipe 1.5 inch 96 rs/kg delivered, kal tak valid",
+      "tags": ["kg", "gst_unknown", "delivered", "validity"],
+      "expect": {"material": "GI pipe", "size": "1.5 inch", "rate": "96", "unit": "kg", "basis": "delivered", "valid_until": "2026-12-03"},
+      "missing_must_include": ["gst_mode"]
+    },
+    {
+      "id": "s10", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "Dear Sir, MS plate 10mm IS 2062 E250 rate Rs. 76,900 per tonne including GST, ex-works our Mandi Gobindgarh yard. Valid till 10th Dec.",
+      "tags": ["english", "tonne", "gst_sahit", "ex_works", "validity", "comma_number"],
+      "expect": {"material": "MS plate", "grade": "E250", "size": "10mm", "rate": "76900", "unit": "tonne", "gst_mode": "included", "basis": "ex_works", "valid_until": "2026-12-10"}
+    },
+    {
+      "id": "s11", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "Patti 6200 kuintal + GST, gate tak pahuncha denge",
+      "tags": ["quintal", "typos", "plus_gst", "delivered"],
+      "expect": {"material": "patti", "rate": "6200", "unit": "quintal", "gst_mode": "excluded", "basis": "delivered"}
+    },
+    {
+      "id": "s12", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "MS square pipe 25x25 - 410 rs per piece (6 m length), GST sahit, uthana aapko hai",
+      "tags": ["piece", "gst_sahit", "ex_works"],
+      "expect": {"material": "MS square pipe", "size": "25x25", "rate": "410", "unit": "piece", "gst_mode": "included", "basis": "ex_works"}
+    },
+    {
+      "id": "s13", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "Sharma Steel: angle 84.20 kilo, GST 18% alag, delivered. Rate fix hai, Monday tak koi change nahi",
+      "tags": ["kg", "decimal_number", "gst_pct", "delivered", "firm", "validity"],
+      "expect": {"material": "angle", "rate": "84.20", "unit": "kg", "gst_mode": "excluded", "gst_pct": "18", "basis": "delivered", "valid_until": "2026-12-07"},
+      "note": "Firm rate: QuoteDraft has no is_firm field, so firmness cannot be scored."
+    },
+    {
+      "id": "s14", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "Channel ka 81 chal raha hai, GST alag",
+      "tags": ["missing_info", "gst_alag"],
+      "expect": {"material": "channel", "rate": "81", "gst_mode": "excluded"},
+      "missing_must_include": ["unit", "basis"]
+    },
+    {
+      "id": "s15", "party_kind": "supplier", "message_date": "2026-12-02",
+      "text": "SS 304 sheet ₹1,98,500/ton + GST, delivered",
+      "tags": ["tonne", "plus_gst", "delivered", "comma_number"],
+      "expect": {"material": "SS sheet", "grade": "304", "rate": "198500", "unit": "tonne", "gst_mode": "excluded", "basis": "delivered"}
+    },
+    {
+      "id": "t01", "party_kind": "transporter", "message_date": "2026-12-02",
+      "text": "Mandi Gobindgarh se Ludhiana 1800 per trip, loading 200, unloading 150. 9 ton gaadi",
+      "tags": ["trip", "route", "loading"],
+      "expect": {"route_from": "Mandi Gobindgarh", "route_to": "Ludhiana", "rate": "1800", "unit": "trip", "loading_charge": "200", "unloading_charge": "150", "truck_capacity_kg": "9000"},
+      "note": "truck_capacity_kg is in kg: the prompt allows '9 ton' -> 9000 for this field only."
+    },
+    {
+      "id": "t02", "party_kind": "transporter", "message_date": "2026-12-02",
+      "text": "Raipur to Nagpur 14,500 trip, 10 MT truck, loading charge 500 extra, waiting 1000 per day",
+      "tags": ["trip", "route", "loading", "comma_number", "english"],
+      "expect": {"route_from": "Raipur", "route_to": "Nagpur", "rate": "14500", "unit": "trip", "truck_capacity_kg": "10000", "loading_charge": "500", "waiting_charge": "1000"}
+    },
+    {
+      "id": "t03", "party_kind": "transporter", "message_date": "2026-12-02",
+      "text": "Bhai Ludhiana ka bhada 2200 lagega",
+      "tags": ["missing_info", "route"],
+      "expect": {"route_to": "Ludhiana", "rate": "2200"},
+      "missing_must_include": ["route_from", "unit"],
+      "note": "Not said whether 2200 is per trip; unit stays unknown (law 3)."
+    },
+    {
+      "id": "t04", "party_kind": "transporter", "message_date": "2026-12-02",
+      "text": "Freight Mandi to Jalandhar Rs 1.20/kg, min 6 ton, loading unloading free",
+      "tags": ["kg", "route", "loading", "decimal_number"],
+      "expect": {"route_from": "Mandi", "route_to": "Jalandhar", "rate": "1.20", "unit": "kg", "loading_charge": "0", "unloading_charge": "0"},
+      "note": "'min 6 ton' is a minimum load, not truck capacity."
+    },
+    {
+      "id": "t05", "party_kind": "transporter", "message_date": "2026-12-02",
+      "text": "Pune se Chakan tempo 3500 per chakkar, 2.5 ton capacity, loading aapki taraf se",
+      "tags": ["trip", "route", "loading"],
+      "expect": {"route_from": "Pune", "route_to": "Chakan", "rate": "3500", "unit": "trip", "truck_capacity_kg": "2500"},
+      "note": "Loading is the buyer's job; no loading charge was named, so it stays null."
+    }
+  ]
+}

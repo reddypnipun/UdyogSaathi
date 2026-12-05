@@ -4,7 +4,10 @@ The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryDraft, never a
 """
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
@@ -12,6 +15,7 @@ from agent.registry import ToolContext, ToolSpec
 from shared.models import EnquiryDraft, QuoteDraft, ToolResult
 
 PROMPTS = Path(__file__).parent.parent / "prompts"
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class TranscribeIn(BaseModel):
@@ -37,9 +41,33 @@ def transcribe_voice(args: TranscribeIn, ctx: ToolContext) -> ToolResult:
     return ToolResult(ok=True, data=transcribe_raw_input(raw, ctx))
 
 
+def message_date(ctx: ToolContext) -> Optional[date]:
+    """The day the message arrived (India time), so the prompt can turn "Friday tak" into a date.
+    RawInput.received_at if the event has one, else the event's created_at. None if neither is known."""
+    when: Optional[datetime] = None
+    raw_id = getattr(ctx.event, "raw_input_id", None)
+    store = getattr(ctx, "store", None)
+    if raw_id and store is not None:
+        raw = store.get_raw_input(raw_id)
+        when = raw.received_at if raw else None
+    when = when or getattr(ctx.event, "created_at", None)
+    if when is None:
+        return None
+    return (when.astimezone(IST) if when.tzinfo else when).date()
+
+
+def quote_input(party_kind: str, text: str, msg_date: Optional[date]) -> str:
+    """The exact text given to the extract model: header lines, a blank line, then the message."""
+    head = f"party_kind: {party_kind}"
+    if msg_date:
+        head += f"\nmessage date: {msg_date.isoformat()} ({msg_date.strftime('%A')})"
+    return f"{head}\n\n{text}"
+
+
 def extract_quote(args: ExtractIn, ctx: ToolContext) -> ToolResult:
     system = (PROMPTS / "extract_quote.md").read_text(encoding="utf-8")
-    draft: QuoteDraft = ctx.llm.extract(QuoteDraft, system, f"party_kind: {args.party_kind}\n\n{args.text}")
+    draft: QuoteDraft = ctx.llm.extract(QuoteDraft, system,
+                                        quote_input(args.party_kind, args.text, message_date(ctx)))
     draft.raw_input_id = ctx.event.raw_input_id
     # Deterministic completeness check (never trust the model to list what it missed)
     required = ["material", "rate", "unit", "basis"] if draft.party_kind == "supplier" else ["rate", "route_to"]
