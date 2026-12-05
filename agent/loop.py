@@ -60,8 +60,18 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                       settings=store.settings(), seen_numbers=seen)
     messages: list[dict] = [{"role": "user", "content": build_context(event, store)}]
 
+    transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
+
     for _ in range(guardrails.MAX_STEPS):
-        turn = llm.chat(SYSTEM_PROMPT, messages, tools)
+        try:
+            turn = llm.chat(SYSTEM_PROMPT, messages, tools)
+        except Exception as e:  # noqa: BLE001 - quota (429), overload, network: end the run, tell the owner
+            # Found live: a 429 escaped run_agent, the run stayed "running" and the owner heard nothing.
+            run.status = "error"
+            step(StepType.error, f"LLM call failed: {type(e).__name__}"[:300], name="llm")
+            store.outbox_owner("I could not process the last message (AI service busy). "
+                               "Please look at it on the dashboard.", run.id)
+            break
         run.steps += 1
         run.input_tokens += turn.input_tokens
         run.output_tokens += turn.output_tokens
@@ -83,7 +93,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         for use in turn.tool_uses:  # parallel calls: run all, return all results in ONE user message
             step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
                  name=use["name"], payload={"input": use["input"]})
-            block = guardrails.before_tool(use["name"], use["input"], allowed)
+            block = (guardrails.before_tool(use["name"], use["input"], allowed)
+                     or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts)))
             if block:
                 res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
                 step(StepType.guardrail_block, block.reason, name=block.guardrail)
@@ -91,6 +102,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                 res = registry.run(use["name"], use["input"], ctx)
                 if res.ok:
                     _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
+                    if use["name"] == "transcribe_voice" and isinstance(res.data, dict) and res.data.get("transcript"):
+                        transcripts.append(res.data["transcript"])
                 if res.error and res.error.startswith("[G"):
                     step(StepType.guardrail_block, res.error, name=res.error[1:4].strip("]"))
                 if res.pending_approval_id:
