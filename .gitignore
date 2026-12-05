@@ -12,3 +12,10 @@ web/.next/
 web/.env.local
 .DS_Store
 ~$*.docx
+
+# real voice notes stay local; truth.json is shared
+samples/voice/*.m4a
+samples/voice/*.opus
+samples/voice/*.ogg
+samples/voice/*.mp3
+samples/voice/*.wav

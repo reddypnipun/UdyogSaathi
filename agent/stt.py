@@ -1,11 +1,22 @@
 """Speech-to-text for Hindi / Hinglish / English voice notes. OWNER: Pallavi.
 
-Pluggable: STT_PROVIDER=fake|<provider>. Choose the provider on Day 1 (P1.3) after testing
-5 real Hinglish voice notes; keep 'fake' working for tests and the offline demo.
+Pluggable: STT_PROVIDER=fake|groq. 'fake' (default) reads canned transcripts and is what tests and the
+offline demo use. 'groq' sends the audio to Groq's hosted Whisper (whisper-large-v3, language=hi);
+the key comes from STT_API_KEY and is never logged.
 """
 from __future__ import annotations
 
 import os
+from pathlib import Path
+
+import httpx
+
+GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_MODEL = "whisper-large-v3"
+GROQ_LANGUAGE = "hi"
+# Whisper initial prompt: steers spelling toward Hinglish steel-trade words. It must never contain digits:
+# Whisper copies prompt text, so a number in the prompt can turn up in a transcript as if it was said.
+GROQ_PROMPT = "Hinglish steel rate message: MS sheet rupaye per ton, truck bhada, GST alag"
 
 
 def transcribe_raw_input(raw, ctx) -> dict:
@@ -14,4 +25,59 @@ def transcribe_raw_input(raw, ctx) -> dict:
         # Offline demo: transcripts live next to the fixtures, keyed by media_id
         from agent.evals.fixtures import FAKE_TRANSCRIPTS
         return {"transcript": FAKE_TRANSCRIPTS.get(getattr(raw, "media_id", ""), ""), "language": "hi-en"}
-    raise NotImplementedError(f"P2.1: STT provider '{provider}' not wired yet")
+    if provider == "groq":
+        audio, filename = _load_audio(raw)
+        return transcribe_groq(audio, filename)
+    raise NotImplementedError(f"STT provider '{provider}' is not wired (use fake or groq)")
+
+
+def transcribe_groq(audio: bytes, filename: str = "voice.ogg", *, language: str | None = GROQ_LANGUAGE,
+                    prompt: str | None = GROQ_PROMPT, client: httpx.Client | None = None, timeout: float = 60.0) -> dict:
+    """Transcribe one audio file with Groq Whisper. Returns {"transcript", "language"}.
+
+    Defaults are the bake-off winner (language=hi + GROQ_PROMPT). language=None lets Whisper detect it;
+    prompt=None sends no prompt; `prompt` biases spelling/script (Whisper's initial prompt).
+    `client` is injectable so tests can use httpx.MockTransport (no network, no key needed then).
+    """
+    key = os.getenv("STT_API_KEY")
+    if not key:
+        raise RuntimeError("STT_PROVIDER=groq needs STT_API_KEY")
+    own = client is None
+    client = client or httpx.Client(timeout=timeout)
+    try:
+        r = client.post(
+            GROQ_URL,
+            headers={"Authorization": f"Bearer {key}"},
+            data=_form(language, prompt),
+            files={"file": (filename, audio)},
+        )
+    finally:
+        if own:
+            client.close()
+    if r.status_code != 200:
+        # Body only, never the request headers (they carry the key)
+        raise RuntimeError(f"Groq STT failed: HTTP {r.status_code}: {r.text[:300]}")
+    return {"transcript": (r.json().get("text") or "").strip(), "language": language or "auto"}
+
+
+def _form(language: str | None, prompt: str | None) -> dict:
+    form = {"model": GROQ_MODEL, "temperature": "0", "response_format": "json"}
+    if language:
+        form["language"] = language
+    if prompt:
+        form["prompt"] = prompt
+    return form
+
+
+def _load_audio(raw) -> tuple[bytes, str]:
+    """Audio bytes for a voice-note RawInput: a local file in media_url, or WhatsApp media by media_id."""
+    url = getattr(raw, "media_url", None)
+    if url and Path(url).is_file():
+        p = Path(url)
+        return p.read_bytes(), p.name
+    media_id = getattr(raw, "media_id", None)
+    from api import whatsapp
+    download = getattr(whatsapp, "download_media", None)
+    if media_id and download:
+        return download(media_id), f"{media_id}.ogg"
+    raise NotImplementedError("No audio to transcribe: api.whatsapp.download_media is not wired yet (Tarang)")
