@@ -110,16 +110,19 @@ export interface ConfirmOut {
   ok: boolean;
 }
 
-// GET /market  -- TEMPORARY SHAPE. Not in docs/CONTRACTS.md or web/mock yet. Fields follow the plan's Y2.2 prompt
-// (symbol, price, unit, currency, Rs/kg or "not converted", time). Nipun/Tarang: confirm or correct before go-live.
-// The API answers 503 when the benchmark is unavailable; the screen then hides the card.
+// GET /market?symbol=  (docs/CONTRACTS.md on nipun/market-prices-gemini-docs; api/main.py + agent/tools/market_tools.py)
+// Owner-only international benchmark from CommodityPriceAPI. 503 (with the reason) when not configured or
+// unavailable; the screen then hides the card. No web/mock file exists for it yet; the mock is in mock-extra.ts.
 export interface MarketQuote {
-  symbol: string;
-  price: Money;
-  unit: string;
-  currency: string;
-  rs_per_kg: Money | null; // null = could not convert (no FX rate)
-  at: IsoDateTime;
+  symbol: string; // e.g. "HRC-STEEL"
+  rate: Money; // price per `unit` in `currency`
+  unit: string; // CommodityPriceAPI unit code: "t" short ton, "T"/"MT" tonne, "kg", "lb"/"Lbs"
+  currency: string; // e.g. "USD", "CNY", "INR"
+  as_of: IsoDateTime;
+  source: string; // "CommodityPriceAPI"
+  rs_per_kg: Money | null; // null = not converted (no INR exchange rate configured)
+  note: string;
+  not_converted?: string; // reason, only when rs_per_kg is null
 }
 
 // ---------------- enquiry costing  (mock: web/mock/enquiry_result.json)

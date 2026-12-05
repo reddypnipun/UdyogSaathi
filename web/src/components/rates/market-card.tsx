@@ -6,6 +6,16 @@ import { ApiError, api } from "@/lib/api";
 import { dateTimeOf } from "@/lib/format";
 import type { MarketQuote } from "@/lib/types";
 
+// CommodityPriceAPI unit codes, in words (display only).
+const UNIT_WORD: Record<string, string> = {
+  t: "short ton",
+  T: "tonne",
+  MT: "tonne",
+  kg: "kg",
+  lb: "lb",
+  Lbs: "lb",
+};
+
 // "Market benchmark" card (GET /market). Owner-side only: an international benchmark, never a supplier quote.
 // Hidden when the API says the benchmark is unavailable (503), or the route is not there yet (404).
 export function MarketCard() {
@@ -48,21 +58,23 @@ export function MarketCard() {
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className="text-lg font-semibold">{quote.symbol}</span>
           <span className="text-2xl font-bold tabular-nums">
-            {quote.currency} {quote.price}
+            {quote.currency} {quote.rate}
           </span>
-          <span className="text-muted-foreground">per {quote.unit}</span>
+          <span className="text-muted-foreground">per {UNIT_WORD[quote.unit] ?? quote.unit}</span>
           <span className="text-lg tabular-nums">
             {quote.rs_per_kg != null ? (
               <>
                 = <b>Rs {quote.rs_per_kg}/kg</b>
               </>
             ) : (
-              <span className="text-muted-foreground">(not converted to Rs/kg)</span>
+              <span className="text-base text-muted-foreground" title={quote.not_converted}>
+                (not converted to Rs/kg)
+              </span>
             )}
           </span>
         </div>
         <div className="text-sm text-muted-foreground">
-          International benchmark, not a supplier quote · {dateTimeOf(quote.at)}
+          International benchmark, not a supplier quote · {quote.source} · {dateTimeOf(quote.as_of)}
         </div>
       </CardContent>
     </Card>

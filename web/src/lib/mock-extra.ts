@@ -90,12 +90,15 @@ export const mockUnconfirmedRates: RateRow[] = [
   },
 ];
 
-// GET /market. TEMPORARY: no contract or web/mock file yet (see MarketQuote in types.ts). Numbers are made up.
+// GET /market, same shape as the API on nipun/market-prices-gemini-docs. Numbers are made up
+// (rs_per_kg as if MARKET_FX_INR_PER_USD=84.10 were set).
 export const mockMarket: MarketQuote = {
-  symbol: "HRC steel (LME)",
-  price: "545.00",
-  unit: "tonne",
+  symbol: "HRC-STEEL",
+  rate: "905.00",
+  unit: "t",
   currency: "USD",
-  rs_per_kg: "45.78",
-  at: "2026-12-08T09:30:00",
+  as_of: "2026-12-08T04:00:00+00:00",
+  source: "CommodityPriceAPI",
+  rs_per_kg: "83.90",
+  note: "international benchmark, not a supplier quote; never use it as a rate in costing",
 };

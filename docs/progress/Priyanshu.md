@@ -33,10 +33,11 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 2 (Y2.1-Y2.3 on mocks, wired t
 - Tarang: live GET /rates is still the plain Rate (no party_name, landed_per_kg, reliability, stale). The Rate book
   falls back to /parties for name/city/reliability, shows "not given" for landed cost, and cannot show Stale or the
   Best badge until these come from the API. (No maths in the browser, so it does not compute them.)
-- Nipun/Tarang: GET /market is not in docs/CONTRACTS.md or web/mock yet. I used a TEMPORARY shape
-  `{symbol, price, unit, currency, rs_per_kg (null = not converted), at}` in `web/src/lib/types.ts` (MarketQuote)
-  and a mock in `web/src/lib/mock-extra.ts`. Please confirm or correct the field names.
-- Temporary mocks also added in mock-extra.ts: one unconfirmed rate (rate_9, Bharat Steel Udyog) so the Confirm
+- GET /market: the card now uses the real shape from Nipun's `nipun/market-prices-gemini-docs` branch
+  (`{symbol, rate, unit, currency, as_of, source, rs_per_kg | null, note, not_converted?}`). That branch is not on
+  `main` yet, so until it merges the live API answers 404 and the card stays hidden (same as 503). It needs Tarang's
+  COMMODITY_PRICE_API_KEY (T2.5) to show real numbers. Its mock is in `web/src/lib/mock-extra.ts`.
+- Temporary mocks in mock-extra.ts (no web/mock file yet): one unconfirmed rate (rate_9, Bharat Steel Udyog) so the Confirm
   button can be shown, and the /rates/{id}/confirm mock.
 
 ## Next step (for me or my Claude)
