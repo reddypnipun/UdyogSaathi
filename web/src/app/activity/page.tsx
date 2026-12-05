@@ -27,7 +27,10 @@ export default function ActivityPage() {
 
   return (
     <div className="flex flex-col gap-4 h-full">
-      <h1 className="text-3xl font-bold">Agent activity</h1>
+      <div className="flex items-center gap-3">
+        <h1 className="text-3xl font-bold">Agent activity</h1>
+        <LiveDot ok={!runs.error && !steps.error} />
+      </div>
       <div className="grid gap-6 grid-cols-1 xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
         <section>
           <div className="flex items-center justify-between mb-2">
@@ -62,5 +65,15 @@ export default function ActivityPage() {
         </section>
       </div>
     </div>
+  );
+}
+
+// Shows the screen is polling (every 2 s). Colour + word, never colour alone.
+function LiveDot({ ok }: { ok: boolean }) {
+  return (
+    <span className={ok ? "flex items-center gap-1.5 text-sm text-emerald-700" : "flex items-center gap-1.5 text-sm text-red-700"}>
+      <span className={ok ? "size-2.5 rounded-full bg-emerald-500 animate-pulse" : "size-2.5 rounded-full bg-red-500"} />
+      {ok ? "Live" : "Reconnecting"}
+    </span>
   );
 }

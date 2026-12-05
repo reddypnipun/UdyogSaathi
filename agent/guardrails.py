@@ -9,7 +9,8 @@ G6  number provenance: every number in owner text came from a tool result or the
 G7  leak check: outbound text to a non-owner never contains floor/walk-away/cost/margin
 G8  stale rates block a quote                          (here)
 G9  budgets: max steps and tokens per run              (loop.py reads these)
-G10 untrusted input is wrapped and treated as data     (memory.py + system prompt)
+G10 untrusted input is wrapped and treated as data     (memory.py + system prompt);
+    extract tools read only the current message          (here: check_read_source)
 G11 unknown stays unknown: Missing -> ask the owner    (engine + tools)
 G12 every extracted rate is unconfirmed until the owner confirms the read-back (api webhook)
 """
@@ -29,6 +30,7 @@ READ = ["transcribe_voice", "extract_quote", "extract_enquiry"]
 BOOK = ["stage_rate", "lookup_rates", "get_party_profile", "remember_note", "create_enquiry"]
 MATH = ["cost_enquiry", "price_check"]
 ACT = ["notify_owner", "draft_quote", "request_rates"]
+MARKET = ["market_price"]  # read-only benchmark; not offered on supplier/transporter/buyer messages
 
 ALLOWLIST: dict[str, list[str]] = {
     # supplier/transporter/buyer messages: read and file, tell the owner. Buyers may get a DRAFT quote.
@@ -36,10 +38,10 @@ ALLOWLIST: dict[str, list[str]] = {
     "inbound_message:transporter": READ[:2] + ["stage_rate", "lookup_rates", "get_party_profile", "remember_note", "notify_owner"],
     "inbound_message:buyer": ["transcribe_voice", "extract_enquiry", "create_enquiry", "get_party_profile"] + MATH + ["notify_owner", "draft_quote"],
     "inbound_message:unknown": ["notify_owner"],
-    EventKind.owner_message.value: READ + BOOK + MATH + ACT,
-    EventKind.enquiry_created.value: ["lookup_rates", "get_party_profile"] + MATH + ["notify_owner", "draft_quote", "request_rates"],
+    EventKind.owner_message.value: READ + BOOK + MATH + MARKET + ACT,
+    EventKind.enquiry_created.value: ["lookup_rates", "get_party_profile"] + MATH + MARKET + ["notify_owner", "draft_quote", "request_rates"],
     EventKind.approval_decided.value: ["notify_owner", "remember_note"],
-    EventKind.schedule_tick.value: ["lookup_rates", "notify_owner", "request_rates"],
+    EventKind.schedule_tick.value: ["lookup_rates"] + MARKET + ["notify_owner", "request_rates"],
 }
 
 
@@ -58,6 +60,30 @@ def before_tool(name: str, args: dict, allowed: list[str]) -> Optional[Block]:
     if name not in allowed:
         return Block("G1", f"tool '{name}' is not allowed for this kind of event")
     return None
+
+
+READ_TEXT_TOOLS = ("extract_quote", "extract_enquiry")
+
+
+def _squash(text: str) -> str:
+    return " ".join((text or "").lower().split())
+
+
+def check_read_source(name: str, args: dict, event_text: Optional[str], transcripts: tuple = ()) -> Optional[Block]:
+    """G10 (data source): an extract tool may only read the message being handled (its text or a voice transcript
+    from this run), not an older message from the context. Found live: on an injection message with no rate in it,
+    the model re-extracted Sharma's previous voice note and staged it again as a new rate.
+    Loop wiring (Pallavi, agent/loop.py): call this next to before_tool with ctx.event.text and the transcripts
+    returned by transcribe_voice in this run."""
+    if name not in READ_TEXT_TOOLS:
+        return None
+    sources = [_squash(t) for t in (event_text, *transcripts) if t]
+    if not sources:
+        return None  # nothing to compare with (e.g. a dashboard event); the allowlist still applies
+    wanted = _squash(args.get("text", ""))
+    if wanted and any(wanted in src for src in sources):
+        return None
+    return Block("G10", "extract only the message being handled now; this text is not in it")
 
 
 def check_quote(result, price: Decimal) -> Optional[Block]:

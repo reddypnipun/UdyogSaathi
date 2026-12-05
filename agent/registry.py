@@ -74,8 +74,8 @@ class ToolRegistry:
 
 
 def build_registry() -> ToolRegistry:
-    from agent.tools import action_tools, book_tools, math_tools, read_tools
+    from agent.tools import action_tools, book_tools, market_tools, math_tools, read_tools
     reg = ToolRegistry()
-    for mod in (read_tools, book_tools, math_tools, action_tools):
+    for mod in (read_tools, book_tools, math_tools, market_tools, action_tools):
         mod.register(reg)
     return reg

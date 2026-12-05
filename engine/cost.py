@@ -104,6 +104,17 @@ def price_moves(history: list[dict], material: str) -> list[dict]:
     return out
 
 
+def latest_per_supplier(rates: list[Rate]) -> list[Rate]:
+    """A supplier's newer quote replaces their older one (same material): latest quoted_on wins, a later entry wins
+    a tie. Without this, Sharma's old firm rate would still be costed after his new voice-note rate is confirmed."""
+    keep: dict[tuple[str, str], Rate] = {}
+    for r in rates:
+        k = (r.party_id, r.material.lower())
+        if k not in keep or r.quoted_on >= keep[k].quoted_on:
+            keep[k] = r
+    return [r for r in rates if keep[(r.party_id, r.material.lower())] is r]
+
+
 def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[FreightRate],
                  recipe: Recipe, settings: Settings, today: date) -> EnquiryResult | Missing:
     """Cost one enquiry from the rate book. Returns Missing instead of guessing.
@@ -117,6 +128,7 @@ def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[Freigh
     if enquiry.qty <= 0:
         return Missing(missing=["qty"], reason="quantity must be above 0")
     warnings: list[str] = []
+    rates = latest_per_supplier(rates)
 
     # --- recipe: kg per piece (a draft recipe gets extra wastage)
     kg = recipe.kg_per_piece

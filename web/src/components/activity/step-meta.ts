@@ -22,6 +22,7 @@ export const TOOL_LABELS: Record<string, string> = {
   create_enquiry: "Opened an enquiry",
   cost_enquiry: "Costed the order",
   price_check: "Checked a price",
+  market_price: "Checked market price",
   draft_quote: "Drafted a quote",
   request_rates: "Asked for rates",
   notify_owner: "Messaged the owner",

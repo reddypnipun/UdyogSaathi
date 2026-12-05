@@ -10,7 +10,7 @@ G6  test_loop_guardrails: test_owner_message_with_invented_number_is_blocked_G6;
 G7  test_loop_guardrails: test_outbound_leak_check_G7; here: rounded secrets
 G8  here: test_stale_rate_blocks_quote_G8; test_red_team (stale best rate)
 G9  test_loop_guardrails: test_step_budget_G9
-G10 test_loop_guardrails: test_untrusted_text_is_wrapped_G10
+G10 test_loop_guardrails: test_untrusted_text_is_wrapped_G10; test_read_source.py (extract tools read only the current message)
 G11 here: test_missing_data_becomes_a_question_G11
 G12 here: test_staged_rate_is_unconfirmed_and_not_used_G12
 """
