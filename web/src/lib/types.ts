@@ -88,18 +88,38 @@ export interface DecideOut {
 }
 
 // ---------------- rate book  (mock: web/mock/rates.json)
+// The mock rows carry party_name, landed_per_kg, reliability and stale. The live GET /rates returns the plain
+// shared/models.py Rate, which does not have them yet (asked Tarang), so the screen treats them as optional
+// and falls back to GET /parties for the name and reliability. It never computes them in the browser.
 export interface RateRow {
   id: string;
   party_id: string;
-  party_name: string;
+  party_name?: string;
   material: string;
   rate_per_kg_ex_gst: Money;
   basis: Basis;
-  landed_per_kg: Money;
+  landed_per_kg?: Money | null;
   valid_until: IsoDate;
   confirmed_by_owner: boolean;
-  reliability: Money | null;
-  stale: boolean;
+  reliability?: Money | null;
+  stale?: boolean;
+}
+
+// POST /rates/{id}/confirm
+export interface ConfirmOut {
+  ok: boolean;
+}
+
+// GET /market  -- TEMPORARY SHAPE. Not in docs/CONTRACTS.md or web/mock yet. Fields follow the plan's Y2.2 prompt
+// (symbol, price, unit, currency, Rs/kg or "not converted", time). Nipun/Tarang: confirm or correct before go-live.
+// The API answers 503 when the benchmark is unavailable; the screen then hides the card.
+export interface MarketQuote {
+  symbol: string;
+  price: Money;
+  unit: string;
+  currency: string;
+  rs_per_kg: Money | null; // null = could not convert (no FX rate)
+  at: IsoDateTime;
 }
 
 // ---------------- enquiry costing  (mock: web/mock/enquiry_result.json)

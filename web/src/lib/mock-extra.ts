@@ -1,8 +1,8 @@
-// Extra mock data for screens that have no file in web/mock yet (/runs, /owner/outbox, /parties,
-// and a second run that shows a guardrail block). Shapes follow shared/models.py exactly.
+// Extra mock data for screens that have no file in web/mock yet (/runs, /owner/outbox, /parties, /market,
+// one unconfirmed rate for the Confirm button, and a second run that shows a guardrail block). Shapes follow shared/models.py exactly.
 // Used ONLY when NEXT_PUBLIC_USE_MOCKS=1. If the team wants these as shared contract mocks,
 // move them to web/mock/*.json through a `contract` PR (Nipun approves).
-import type { AgentRun, AgentStep, Party } from "./types";
+import type { AgentRun, AgentStep, MarketQuote, Party, RateRow } from "./types";
 
 export const mockRuns: AgentRun[] = [
   {
@@ -65,8 +65,37 @@ export const mockOutbox: string[] = [
 // Subset of engine/seed/steel_brackets.json parties (phone removed, as the API does).
 export const mockParties: Party[] = [
   { id: "s_sharma", name: "Sharma Steel", type: "supplier", city: "Ludhiana", is_new: false },
+  { id: "s_new", name: "Bharat Steel Udyog", type: "supplier", city: "Pune", is_new: true, reliability: null },
   { id: "s_far", name: "Raipur Ispat", type: "supplier", city: "Raipur", is_new: false },
   { id: "s_gupta", name: "Gupta Metals", type: "supplier", city: "Ludhiana", is_new: false },
   { id: "s_jindal", name: "Jindal Traders", type: "supplier", city: "Mandi Gobindgarh", is_new: false },
   { id: "b_auto", name: "Pune Auto Components", type: "buyer", city: "Pune", is_new: false },
 ];
+
+// A freshly staged rate the owner has not confirmed yet, so the Rate book shows "Awaiting your OK" + Confirm.
+// Same shape as the rows in web/mock/rates.json.
+export const mockUnconfirmedRates: RateRow[] = [
+  {
+    id: "rate_9",
+    party_id: "s_new",
+    party_name: "Bharat Steel Udyog",
+    material: "MS angle",
+    rate_per_kg_ex_gst: "83.50",
+    basis: "delivered",
+    landed_per_kg: "83.50",
+    valid_until: "2026-12-12",
+    confirmed_by_owner: false,
+    reliability: null,
+    stale: false,
+  },
+];
+
+// GET /market. TEMPORARY: no contract or web/mock file yet (see MarketQuote in types.ts). Numbers are made up.
+export const mockMarket: MarketQuote = {
+  symbol: "HRC steel (LME)",
+  price: "545.00",
+  unit: "tonne",
+  currency: "USD",
+  rs_per_kg: "45.78",
+  at: "2026-12-08T09:30:00",
+};
