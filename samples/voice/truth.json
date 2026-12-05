@@ -1,0 +1,10 @@
+{
+  "VoiceSample1.m4a": {
+    "party_kind": "supplier",
+    "text": "SS 304 sheet 1 lakh 98 hazaar 500 per ton, plus GST, delivered"
+  },
+  "VoiceSample2.m4a": {
+    "party_kind": "transporter",
+    "text": "Raipur se Nagpur 14 hazaar 500 per trip, 10 ton truck, loading 500 extra, waiting 1000 per din"
+  }
+}
