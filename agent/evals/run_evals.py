@@ -27,7 +27,7 @@ def main():
             total += 1
             if k == "missing_includes":
                 good = set(v) <= set(d.get("missing_fields", [])) | {f for f in v if d.get(f) in (None, "unknown")}
-            elif isinstance(v, str) and d.get(k) is not None and k in ("rate", "buyer_price"):
+            elif isinstance(v, str) and d.get(k) is not None and k in ("rate", "buyer_price", "loading_charge", "unloading_charge"):
                 good = Decimal(str(d[k])) == Decimal(v)
             else:
                 good = d.get(k) == v
