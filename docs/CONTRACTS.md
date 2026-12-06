@@ -51,7 +51,7 @@ approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementa
 | Method + path | Returns | Ready |
 |---|---|---|
 | GET /health | {ok, time} | Day 1 |
-| GET /rates?material=&include_unconfirmed= | Rate[] | Day 1 (seed) |
+| GET /rates?material=&include_unconfirmed= | Rate[] + `party_name`, `landed_per_kg` (engine, null if Missing), `reliability`, `stale` (T2.4) | Day 1 (seed) |
 | POST /rates/{id}/confirm | {ok} | Day 2 |
 | GET /parties | Party[] (no phone) | Day 1 |
 | POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id} | Day 2 |

@@ -1,0 +1,83 @@
+[
+ {
+  "id": "s_sharma",
+  "name": "Sharma Steel",
+  "type": "supplier",
+  "city": "Ludhiana",
+  "distance_km": "12",
+  "is_new": false,
+  "reliability": null
+ },
+ {
+  "id": "s_far",
+  "name": "Raipur Ispat",
+  "type": "supplier",
+  "city": "Raipur",
+  "distance_km": "1100",
+  "is_new": false,
+  "reliability": null
+ },
+ {
+  "id": "s_gupta",
+  "name": "Gupta Metals",
+  "type": "supplier",
+  "city": "Ludhiana",
+  "distance_km": "8",
+  "is_new": false,
+  "reliability": null
+ },
+ {
+  "id": "s_jindal",
+  "name": "Jindal Traders",
+  "type": "supplier",
+  "city": "Mandi Gobindgarh",
+  "distance_km": "60",
+  "is_new": false,
+  "reliability": null
+ },
+ {
+  "id": "s_new",
+  "name": "Navkar Steel",
+  "type": "supplier",
+  "city": "Khanna",
+  "distance_km": "45",
+  "is_new": true,
+  "reliability": null
+ },
+ {
+  "id": "t_a",
+  "name": "Transporter A (Singh Roadways)",
+  "type": "transporter",
+  "city": "Ludhiana",
+  "distance_km": null,
+  "is_new": false,
+  "reliability": null
+ },
+ {
+  "id": "t_b",
+  "name": "Transporter B (Bharat Carriers)",
+  "type": "transporter",
+  "city": "Ludhiana",
+  "distance_km": null,
+  "is_new": false,
+  "reliability": null
+ },
+ {
+  "id": "t_c",
+  "name": "Transporter C (new)",
+  "type": "transporter",
+  "city": "Ludhiana",
+  "distance_km": null,
+  "is_new": true,
+  "reliability": null
+ },
+ {
+  "id": "b_auto",
+  "name": "Pune Auto Components",
+  "type": "buyer",
+  "city": "Pune",
+  "distance_km": null,
+  "is_new": false,
+  "reliability": null
+ }
+]

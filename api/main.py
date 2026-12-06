@@ -7,7 +7,7 @@ Routes marked TODO return mock data until the day noted.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -36,9 +36,33 @@ def health():
 
 
 # ---------------- rate book
+def _today() -> date:
+    """Server date for the stale flag (tests pin it)."""
+    return date.today()
+
+
+def _rate_row(rate, store, today: date) -> dict:
+    """A stored Rate plus the four Rate book fields of web/mock/rates.json (T2.4). Nothing is guessed:
+    landed_per_kg is engine.landed.landed_per_kg rounded with r2, or null when the engine says it is Missing
+    (e.g. ex-works with no freight on the rate: freight depends on the order). reliability is the party's stored
+    value, null = new / no data. stale = valid_until before today, the same rule as the engine and lookup_rates."""
+    from engine.landed import landed_per_kg
+    from engine.money import r2
+    from shared.models import Missing
+    party = store.get_party(rate.party_id)
+    landed = landed_per_kg(rate, None)
+    return rate.model_dump(mode="json") | {
+        "party_name": party.name if party else None,
+        "landed_per_kg": None if isinstance(landed, Missing) else str(r2(landed[0])),
+        "reliability": party.model_dump(mode="json")["reliability"] if party else None,
+        "stale": rate.valid_until < today,
+    }
+
+
 @app.get("/rates")
 def list_rates(material: str = "MS angle", include_unconfirmed: bool = True):
-    return [r.model_dump(mode="json") for r in get_store().rates_for(material, include_unconfirmed)]
+    s, today = get_store(), _today()
+    return [_rate_row(r, s, today) for r in s.rates_for(material, include_unconfirmed)]
 
 
 @app.post("/rates/{rate_id}/confirm")

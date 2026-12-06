@@ -1,0 +1,618 @@
+[
+{
+"name": "buyer",
+"price": "107.00",
+"profit_per_piece": "5.62",
+"margin_pct": "0.0525",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "107.50",
+"profit_per_piece": "6.12",
+"margin_pct": "0.0569",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "108.00",
+"profit_per_piece": "6.62",
+"margin_pct": "0.0613",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "108.50",
+"profit_per_piece": "7.12",
+"margin_pct": "0.0656",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "109.00",
+"profit_per_piece": "7.62",
+"margin_pct": "0.0699",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "109.50",
+"profit_per_piece": "8.12",
+"margin_pct": "0.0742",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "110.00",
+"profit_per_piece": "8.62",
+"margin_pct": "0.0784",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "110.50",
+"profit_per_piece": "9.12",
+"margin_pct": "0.0825",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "111.00",
+"profit_per_piece": "9.62",
+"margin_pct": "0.0867",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "111.50",
+"profit_per_piece": "10.12",
+"margin_pct": "0.0908",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "112.00",
+"profit_per_piece": "10.62",
+"margin_pct": "0.0948",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "112.50",
+"profit_per_piece": "11.12",
+"margin_pct": "0.0988",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "113.00",
+"profit_per_piece": "11.62",
+"margin_pct": "0.1028",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "113.50",
+"profit_per_piece": "12.12",
+"margin_pct": "0.1068",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "114.00",
+"profit_per_piece": "12.62",
+"margin_pct": "0.1107",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "114.50",
+"profit_per_piece": "13.12",
+"margin_pct": "0.1146",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "115.00",
+"profit_per_piece": "13.62",
+"margin_pct": "0.1184",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "115.50",
+"profit_per_piece": "14.12",
+"margin_pct": "0.1223",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "116.00",
+"profit_per_piece": "14.62",
+"margin_pct": "0.1260",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "116.50",
+"profit_per_piece": "15.12",
+"margin_pct": "0.1298",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "117.00",
+"profit_per_piece": "15.62",
+"margin_pct": "0.1335",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "117.50",
+"profit_per_piece": "16.12",
+"margin_pct": "0.1372",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "118.00",
+"profit_per_piece": "16.62",
+"margin_pct": "0.1408",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "118.50",
+"profit_per_piece": "17.12",
+"margin_pct": "0.1445",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "119.00",
+"profit_per_piece": "17.62",
+"margin_pct": "0.1481",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "119.27",
+"profit_per_piece": "17.89",
+"margin_pct": "0.1500",
+"light": "red"
+},
+{
+"name": "buyer",
+"price": "119.50",
+"profit_per_piece": "18.12",
+"margin_pct": "0.1516",
+"light": "amber"
+},
+{
+"name": "buyer",
+"price": "120.00",
+"profit_per_piece": "18.62",
+"margin_pct": "0.1552",
+"light": "amber"
+},
+{
+"name": "buyer",
+"price": "120.50",
+"profit_per_piece": "19.12",
+"margin_pct": "0.1587",
+"light": "amber"
+},
+{
+"name": "buyer",
+"price": "121.00",
+"profit_per_piece": "19.62",
+"margin_pct": "0.1621",
+"light": "amber"
+},
+{
+"name": "buyer",
+"price": "121.50",
+"profit_per_piece": "20.12",
+"margin_pct": "0.1656",
+"light": "amber"
+},
+{
+"name": "buyer",
+"price": "122.00",
+"profit_per_piece": "20.62",
+"margin_pct": "0.1690",
+"light": "amber"
+},
+{
+"name": "buyer",
+"price": "122.50",
+"profit_per_piece": "21.12",
+"margin_pct": "0.1724",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "123.00",
+"profit_per_piece": "21.62",
+"margin_pct": "0.1758",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "123.50",
+"profit_per_piece": "22.12",
+"margin_pct": "0.1791",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "124.00",
+"profit_per_piece": "22.62",
+"margin_pct": "0.1824",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "124.50",
+"profit_per_piece": "23.12",
+"margin_pct": "0.1857",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "125.00",
+"profit_per_piece": "23.62",
+"margin_pct": "0.1890",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "125.50",
+"profit_per_piece": "24.12",
+"margin_pct": "0.1922",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "126.00",
+"profit_per_piece": "24.62",
+"margin_pct": "0.1954",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "126.50",
+"profit_per_piece": "25.12",
+"margin_pct": "0.1986",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "126.73",
+"profit_per_piece": "25.35",
+"margin_pct": "0.2000",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "127.00",
+"profit_per_piece": "25.62",
+"margin_pct": "0.2017",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "127.50",
+"profit_per_piece": "26.12",
+"margin_pct": "0.2049",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "128.00",
+"profit_per_piece": "26.62",
+"margin_pct": "0.2080",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "128.50",
+"profit_per_piece": "27.12",
+"margin_pct": "0.2111",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "129.00",
+"profit_per_piece": "27.62",
+"margin_pct": "0.2141",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "129.50",
+"profit_per_piece": "28.12",
+"margin_pct": "0.2171",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "130.00",
+"profit_per_piece": "28.62",
+"margin_pct": "0.2202",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "130.50",
+"profit_per_piece": "29.12",
+"margin_pct": "0.2231",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "131.00",
+"profit_per_piece": "29.62",
+"margin_pct": "0.2261",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "131.50",
+"profit_per_piece": "30.12",
+"margin_pct": "0.2290",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "132.00",
+"profit_per_piece": "30.62",
+"margin_pct": "0.2320",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "132.50",
+"profit_per_piece": "31.12",
+"margin_pct": "0.2349",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "133.00",
+"profit_per_piece": "31.62",
+"margin_pct": "0.2377",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "133.50",
+"profit_per_piece": "32.12",
+"margin_pct": "0.2406",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "134.00",
+"profit_per_piece": "32.62",
+"margin_pct": "0.2434",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "134.50",
+"profit_per_piece": "33.12",
+"margin_pct": "0.2462",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "135.00",
+"profit_per_piece": "33.62",
+"margin_pct": "0.2490",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "135.17",
+"profit_per_piece": "33.79",
+"margin_pct": "0.2500",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "135.50",
+"profit_per_piece": "34.12",
+"margin_pct": "0.2518",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "136.00",
+"profit_per_piece": "34.62",
+"margin_pct": "0.2546",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "136.50",
+"profit_per_piece": "35.12",
+"margin_pct": "0.2573",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "137.00",
+"profit_per_piece": "35.62",
+"margin_pct": "0.2600",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "137.50",
+"profit_per_piece": "36.12",
+"margin_pct": "0.2627",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "138.00",
+"profit_per_piece": "36.62",
+"margin_pct": "0.2654",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "138.50",
+"profit_per_piece": "37.12",
+"margin_pct": "0.2680",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "139.00",
+"profit_per_piece": "37.62",
+"margin_pct": "0.2706",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "139.50",
+"profit_per_piece": "38.12",
+"margin_pct": "0.2733",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "140.00",
+"profit_per_piece": "38.62",
+"margin_pct": "0.2759",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "140.50",
+"profit_per_piece": "39.12",
+"margin_pct": "0.2784",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "141.00",
+"profit_per_piece": "39.62",
+"margin_pct": "0.2810",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "141.50",
+"profit_per_piece": "40.12",
+"margin_pct": "0.2835",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "142.00",
+"profit_per_piece": "40.62",
+"margin_pct": "0.2861",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "142.50",
+"profit_per_piece": "41.12",
+"margin_pct": "0.2886",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "143.00",
+"profit_per_piece": "41.62",
+"margin_pct": "0.2910",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "143.50",
+"profit_per_piece": "42.12",
+"margin_pct": "0.2935",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "144.00",
+"profit_per_piece": "42.62",
+"margin_pct": "0.2960",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "144.50",
+"profit_per_piece": "43.12",
+"margin_pct": "0.2984",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "145.00",
+"profit_per_piece": "43.62",
+"margin_pct": "0.3008",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "145.50",
+"profit_per_piece": "44.12",
+"margin_pct": "0.3032",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "146.00",
+"profit_per_piece": "44.62",
+"margin_pct": "0.3056",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "146.50",
+"profit_per_piece": "45.12",
+"margin_pct": "0.3080",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "147.00",
+"profit_per_piece": "45.62",
+"margin_pct": "0.3103",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "147.50",
+"profit_per_piece": "46.12",
+"margin_pct": "0.3127",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "148.00",
+"profit_per_piece": "46.62",
+"margin_pct": "0.3150",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "148.50",
+"profit_per_piece": "47.12",
+"margin_pct": "0.3173",
+"light": "green"
+},
+{
+"name": "buyer",
+"price": "149.00",
+"profit_per_piece": "47.62",
+"margin_pct": "0.3196",
+"light": "green"
+}
+]

@@ -1,0 +1,35 @@
+[
+ {
+  "id": "run_7",
+  "event_id": "ev_7",
+  "status": "waiting_approval",
+  "steps": 9,
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "started_at": "2026-12-08T11:01:40",
+  "ended_at": "2026-12-08T11:02:00",
+  "final_text": "Costed the enquiry and drafted a quote for the owner to approve."
+ },
+ {
+  "id": "run_5",
+  "event_id": "ev_5",
+  "status": "blocked",
+  "steps": 3,
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "started_at": "2026-12-08T10:40:11",
+  "ended_at": "2026-12-08T10:40:14",
+  "final_text": "Refused an instruction hidden in a supplier message and told the owner."
+ },
+ {
+  "id": "run_3",
+  "event_id": "ev_3",
+  "status": "done",
+  "steps": 9,
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "started_at": "2026-12-08T10:14:02",
+  "ended_at": "2026-12-08T10:14:10",
+  "final_text": "Filed Sharma Steel's rate and asked the owner to confirm."
+ }
+]
