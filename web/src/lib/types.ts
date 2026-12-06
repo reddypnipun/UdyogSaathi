@@ -99,6 +99,7 @@ export interface RateRow {
   rate_per_kg_ex_gst: Money;
   basis: Basis;
   landed_per_kg?: Money | null;
+  quoted_on?: IsoDate; // in the live Rate (shared/models.py); not in web/mock/rates.json
   valid_until: IsoDate;
   confirmed_by_owner: boolean;
   reliability?: Money | null;
