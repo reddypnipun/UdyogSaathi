@@ -5,7 +5,7 @@
 
 Target by Day 3 12:00: >= 90% of fields right on 20+ cases, 0 invented values.
 One Gemini request per case, EVAL_PACE_S seconds apart (default 13: under the free tier's 5 requests/minute).
-No HTTP retries: the first 429 stops the run and the table covers the cases done so far.
+No HTTP retries: the first 429 or API_KEY_INVALID stops the run and the table covers the cases done so far.
 
 Case format (one JSON object per line):
   expect       field -> value. "missing_includes": names that must be empty or in missing_fields.
@@ -136,6 +136,16 @@ def _is_quota(e: Exception) -> bool:
     return getattr(e, "code", None) == 429 or "429" in str(e)[:40]
 
 
+def stop_reason(e: Exception) -> str | None:
+    """Why this error should stop the whole run (every later case would fail the same way), or None."""
+    if _is_quota(e):
+        m = re.search(r"quotaId': '([^']+)'", str(e))
+        return f"rate limit (429, {m.group(1) if m else 'quota not named'})"
+    if "API_KEY_INVALID" in str(e):
+        return "API key not valid (API_KEY_INVALID): check GEMINI_API_KEY in .env"
+    return None
+
+
 def quote_text(case: dict) -> str:
     """The extract model's input, built exactly like agent/tools/read_tools.extract_quote builds it live."""
     from agent.tools.read_tools import quote_input
@@ -168,10 +178,9 @@ def main(argv: list[str]) -> int:
                 out = llm.extract(EnquiryDraft, (PROMPTS / "extract_enquiry.md").read_text(encoding="utf-8"),
                                   case["text"])
         except Exception as e:  # noqa: BLE001
-            if _is_quota(e):
-                m = re.search(r"quotaId': '([^']+)'", str(e))
-                print(f"STOP at {case['id']}: rate limit (429, {m.group(1) if m else 'quota not named'}). "
-                      "Results below cover the cases before it.")
+            reason = stop_reason(e)
+            if reason:
+                print(f"STOP at {case['id']}: {reason}. Results below cover the cases before it.")
                 break
             r = {"id": case["id"], "right": 0, "total": len(case["expect"]) + len(case.get("expect_null", [])),
                  "invented": [], "passed": False,

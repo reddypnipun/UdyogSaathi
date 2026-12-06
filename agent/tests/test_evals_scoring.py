@@ -1,5 +1,5 @@
 """Offline tests for the eval scoring (agent/evals/run_evals.py). No API key. OWNER: Pallavi."""
-from agent.evals.run_evals import score_case, summary, written_numbers
+from agent.evals.run_evals import score_case, stop_reason, summary, written_numbers
 
 T01 = {"id": "t01", "text": "Mandi to Ludhiana 1800 per trip, loading unloading 200 total",
        "expect": {"rate": "1800", "unit": "trip", "loading_charge": "200", "unloading_charge": "0"}}
@@ -77,3 +77,18 @@ def test_cases_file_is_valid_and_has_no_duplicates():
             EnquiryDraft(**exp)
         assert set(c.get("expect_null", [])) <= set(fields)
         assert not set(c.get("expect_null", [])) & set(exp)
+
+
+class _ApiError(Exception):
+    def __init__(self, code: int, msg: str):
+        super().__init__(f"{code} {msg}")
+        self.code = code
+
+
+def test_stop_reason_stops_on_quota_and_bad_key_only():
+    quota = _ApiError(429, "RESOURCE_EXHAUSTED. {'quotaId': 'GenerateRequestsPerMinute'}")
+    bad_key = _ApiError(400, "INVALID_ARGUMENT. {'reason': 'API_KEY_INVALID'}")
+    other = _ApiError(400, "INVALID_ARGUMENT. {'message': 'schema too deep'}")
+    assert "GenerateRequestsPerMinute" in stop_reason(quota)
+    assert "API_KEY_INVALID" in stop_reason(bad_key)
+    assert stop_reason(other) is None
