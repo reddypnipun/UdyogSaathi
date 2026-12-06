@@ -120,7 +120,15 @@ def test_every_mock_file_matches_the_models():
     m.EnquiryResult(**_mock("enquiry_result.json"))
     assert all(isinstance(t, str) and t for t in _mock("owner_outbox.json"))
     for row in _mock("rates.json"):
-        assert {"party_name", "landed_per_kg", "reliability", "stale"} <= set(row)
+        assert {"party_name", "landed_per_kg", "reliability", "stale", "rejected_by_owner"} <= set(row)
+        assert not (row["confirmed_by_owner"] and row["rejected_by_owner"])  # one owner decision at most
+    assert m.Settings(**_mock("settings.json")).owner_phone == ""  # never a real number in a mock
+
+
+def test_rate_decision_fields_are_in_the_models():
+    for model in (m.Rate, m.FreightRate):
+        assert model.model_fields["rejected_by_owner"].default is False
+        assert model.model_fields["confirmed_by_owner"].default is False
 
 
 def test_price_point_mock_is_what_the_engine_says():

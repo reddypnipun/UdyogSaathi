@@ -7,6 +7,7 @@ Routes marked TODO return mock data until the day noted.
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -60,20 +61,32 @@ def _rate_row(rate, store, today: date) -> dict:
 
 
 @app.get("/rates")
-def list_rates(material: str = "MS angle", include_unconfirmed: bool = True):
+def list_rates(material: str = "MS angle", include_unconfirmed: bool = True, include_rejected: bool = False):
     s, today = get_store(), _today()
-    return [_rate_row(r, s, today) for r in s.rates_for(material, include_unconfirmed)]
+    return [_rate_row(r, s, today) for r in s.rates_for(material, include_unconfirmed, include_rejected)]
+
+
+def _rate_decision(rate_id: str, confirm: bool) -> dict:
+    """200 when decided now or already decided the same way; 409 for the opposite decision; 404 unknown id."""
+    outcome = whatsapp.decide_rate(rate_id, confirm)
+    if outcome == "not_found":
+        raise HTTPException(404)
+    if outcome == "conflict":
+        raise HTTPException(409, "already rejected" if confirm else "already confirmed")
+    return {"ok": True}
 
 
 @app.post("/rates/{rate_id}/confirm")
 def confirm_rate(rate_id: str):
-    """Owner confirms the read-back (G12). Also triggered by the WhatsApp 'Confirm' button."""
-    s = get_store()
-    for r in s.rates + s.freight:
-        if r.id == rate_id:
-            r.confirmed_by_owner = True
-            return {"ok": True}
-    raise HTTPException(404)
+    """Owner confirms the read-back (G12). The WhatsApp 'Confirm' button does the same."""
+    return _rate_decision(rate_id, True)
+
+
+@app.post("/rates/{rate_id}/reject")
+def reject_rate(rate_id: str):
+    """Owner says the read-back is wrong: the rate is kept but never used. The WhatsApp 'Wrong' button does the same.
+    A new rejection asks the agent to find out what was wrong."""
+    return _rate_decision(rate_id, False)
 
 
 @app.get("/parties")
@@ -148,18 +161,27 @@ def market(symbol: str | None = None):
 
 
 # ---------------- settings
+def _settings_out(settings: Settings) -> dict:
+    """Settings for the dashboard: owner_phone masked (last 4 digits), "" when no owner is set."""
+    out = settings.model_dump(mode="json")
+    out["owner_phone"] = whatsapp.mask_phone(settings.owner_phone) if settings.owner_phone else ""
+    return out
+
+
 @app.get("/settings")
 def get_settings():
-    return get_store().settings().model_dump(mode="json")
+    return _settings_out(get_store().settings())
 
 
 @app.put("/settings")
 def put_settings(body: Settings):
+    """Updates the pricing settings. owner_phone is never taken from the request: the stored number is kept (so the
+    masked value from GET can be sent back). Not authentication: the API is local-only."""
     s = get_store()
     if not (Decimal("0") < body.floor_pct < Decimal("0.6")):
         raise HTTPException(422, "floor must be between 0 and 60%")
-    s._settings = body
-    return body.model_dump(mode="json")
+    s._settings = body.model_copy(update={"owner_phone": s.settings().owner_phone})
+    return _settings_out(s._settings)
 
 
 # ---------------- demo fallback (T4.1)
@@ -173,3 +195,13 @@ class SimIn(BaseModel):
 def simulate(body: SimIn):
     """Same path as a real WhatsApp message, minus Meta. The demo's safety net."""
     return whatsapp.handle_inbound(body.from_phone, body.text, body.media_id, channel="simulate")
+
+
+@app.get("/simulate/outbox")
+def simulate_outbox():
+    """What the app would have sent on WhatsApp (dry-run sends only, oldest first, at most 200), for local work and
+    the demo. 404 unless SIMULATE_ENABLED=1 AND dry run (WHATSAPP_DRY_RUN is not "0"): live sends are never shown.
+    These flags are not authentication: run the API locally only."""
+    if os.getenv("SIMULATE_ENABLED") != "1" or not whatsapp.is_dry_run():
+        raise HTTPException(404)
+    return whatsapp.simulated_outbox()

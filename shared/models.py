@@ -159,7 +159,19 @@ class Rate(BaseModel):
     is_firm: bool = False  # written AND explicitly firm
     is_volatile: bool = True  # steel = volatile
     confirmed_by_owner: bool = False  # set only after the owner confirms the read-back
+    rejected_by_owner: bool = False  # the owner said the read-back is wrong: kept for the record, never costed
     raw_input_id: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_decision(self) -> "Rate":
+        return _check_decision(self)
+
+
+def _check_decision(rate):
+    """Owner decision states: awaiting (neither flag), confirmed, rejected. Never both."""
+    if rate.confirmed_by_owner and rate.rejected_by_owner:
+        raise ValueError("a rate cannot be both confirmed and rejected by the owner")
+    return rate
 
 
 class FreightRate(BaseModel):
@@ -176,7 +188,12 @@ class FreightRate(BaseModel):
     quoted_on: date
     valid_until: date
     confirmed_by_owner: bool = False
+    rejected_by_owner: bool = False  # same states and rule as Rate
     raw_input_id: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_decision(self) -> "FreightRate":
+        return _check_decision(self)
 
 
 class Recipe(BaseModel):
