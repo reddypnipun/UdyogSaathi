@@ -273,6 +273,129 @@ def test_invalid_json_is_400(inbound, raw):
     assert r.status_code == 400 and inbound.calls == []
 
 
+# ---------------------------------------------------------------- explicit JSON nesting limit (64)
+# Python's own limit differs by version (3.11: recursion limit; 3.13: ~3,000 on Windows; 3.14: stack based and
+# 100,000 levels parse), so the webhook checks depth itself before json.loads.
+def arrays(depth: int) -> bytes:
+    return b"[" * depth + b"]" * depth
+
+
+def objects(depth: int) -> bytes:
+    return b'{"a":' * (depth - 1) + b"{}" + b"}" * (depth - 1)
+
+
+def mixed(depth: int) -> bytes:
+    opens = "".join('{"k":' if i % 2 else "[" for i in range(depth))
+    closes = "".join("}" if i % 2 else "]" for i in reversed(range(depth)))
+    return (opens + "0" + closes).encode()
+
+
+def test_nesting_helpers_build_valid_json_of_the_stated_depth():
+    for build in (arrays, objects, mixed):
+        v, d = json.loads(build(10)), 0
+        while isinstance(v, (list, dict)):
+            d += 1
+            v = (v[0] if v else None) if isinstance(v, list) else next(iter(v.values()), None)
+        assert d == 10, build.__name__
+
+
+@pytest.mark.parametrize("build", [arrays, objects])
+def test_depth_64_is_accepted(inbound, build):
+    r = post_raw(build(64))
+    assert r.status_code == 200 and inbound.calls == []  # valid JSON, just no messages
+
+
+@pytest.mark.parametrize("build", [arrays, objects, mixed])
+@pytest.mark.parametrize("depth", [65, 66, 3_500, 100_000])
+def test_too_deep_is_400_before_parsing(inbound, build, depth):
+    r = post_raw(build(depth))
+    assert r.status_code == 400 and r.json() == {"ok": False, "error": "JSON nested too deeply"}
+    assert inbound.calls == []
+
+
+def _message_nested_to(total_depth: int) -> bytes:
+    # the payload around a message is 8 containers deep; the message's own object is level 8, "x" adds the rest
+    extra = total_depth - 8
+    msg = json.dumps(text_msg())[:-1] + ', "x": ' + "[" * extra + "]" * extra + "}"
+    raw = json.dumps(payload({"__MSG__": 1})).replace('{"__MSG__": 1}', msg)
+    assert json.loads(raw)  # valid JSON
+    return raw.encode()
+
+
+def test_a_real_message_at_exactly_64_levels_is_processed(inbound):
+    assert post_raw(_message_nested_to(64)).status_code == 200
+    assert len(inbound.calls) == 1
+
+
+def test_a_real_message_at_65_levels_is_rejected_and_never_processed(inbound):
+    r = post_raw(_message_nested_to(65))
+    assert r.status_code == 400 and inbound.calls == [] and not whatsapp._seen_ids
+
+
+@pytest.mark.parametrize("text", ["[" * 500, "{" * 500 + "}" * 10, "]]]]}}}} [[{{", '[[[ "quoted" ]]] {{'])
+def test_brackets_inside_strings_do_not_count(inbound, text):
+    r = post(payload(text_msg(body=text)))
+    assert r.status_code == 200 and inbound.calls[0][1] == text
+
+
+def test_escaped_quote_does_not_end_a_string(inbound):
+    body = 'he said \\" then ' + "[" * 200  # an escaped quote, then brackets still inside the string
+    raw = json.dumps(payload(text_msg(body=body))).encode()
+    assert post_raw(raw).status_code == 200 and inbound.calls[0][1] == body
+
+
+def test_escaped_backslash_does_end_a_string(inbound):
+    # "x\\" is a complete string (an escaped backslash): the brackets after it are real nesting
+    raw = b'{"a": "x\\\\", "b": ' + arrays(64) + b"}"
+    assert json.loads(raw)["a"] == "x\\"
+    r = post_raw(raw)
+    assert r.status_code == 400 and r.json()["error"] == "JSON nested too deeply"
+
+
+def test_escaped_backslash_then_escaped_quote(inbound):
+    raw = b'{"a": "x\\\\\\" ' + b"[" * 100 + b'", "b": ' + arrays(62) + b"}"  # depth 63 in total
+    assert post_raw(raw).status_code == 200
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be", "utf-16", "utf-32",
+                                      "utf-8-sig"])
+def test_other_encodings_json_accepts_cannot_bypass_the_limit(inbound, encoding):
+    raw = arrays(65).decode().encode(encoding)
+    json.loads(raw)  # the parser itself accepts this encoding
+    r = post_raw(raw)
+    assert r.status_code == 400 and r.json()["error"] == "JSON nested too deeply" and inbound.calls == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-16", "utf-8-sig"])
+def test_other_encodings_still_work_for_normal_messages(inbound, encoding):
+    raw = json.dumps(payload(text_msg(body="MS angle 84 kilo"))).encode(encoding)
+    assert post_raw(raw).status_code == 200 and inbound.calls[0][1] == "MS angle 84 kilo"
+
+
+@pytest.mark.parametrize("signature", [None, "sha256=" + "0" * 64, "garbage"])
+def test_signature_is_checked_before_depth(inbound, signature):
+    assert post_raw(arrays(100_000), signature=signature).status_code == 403
+    assert inbound.calls == []
+
+
+def test_too_deep_with_a_valid_signature_from_the_wrong_secret_is_403(inbound):
+    raw = arrays(100_000)
+    assert post_raw(raw, signature=sign(raw, "other-secret")).status_code == 403
+
+
+@pytest.mark.parametrize("raw", [b"]" * 100 + arrays(70), b"]]][[[", b"}" * 5 + b"{}"])
+def test_unbalanced_closers_are_invalid_json(inbound, raw):
+    r = post_raw(raw)
+    assert r.status_code == 400 and inbound.calls == []
+
+
+def test_recursion_limit_is_never_changed(inbound):
+    import sys
+    before = sys.getrecursionlimit()
+    post_raw(arrays(100_000))
+    assert sys.getrecursionlimit() == before
+
+
 @pytest.mark.parametrize("body", [
     [], "text", None, 123, {},
     {"entry": {}}, {"entry": "x"}, {"entry": [None, 1, "x"]},
