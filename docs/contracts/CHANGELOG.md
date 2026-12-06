@@ -26,6 +26,7 @@ gets a line here in the same `contract` PR. Newest first.
 ## Changes after the baseline
 | Date | Change | Contract impact |
 |---|---|---|
+| 2026-12-06 | `GET /rates` rows add `party_name`, `landed_per_kg`, `reliability`, `stale` (Tarang, PR #15) | Additive; matches `web/mock/rates.json`. |
 | 2026-12-05 | `cost_enquiry` uses only each supplier's latest rate per material (`engine.cost.latest_per_supplier`) | No signature change. A supplier's newer quote replaces the older one, so the demo shows amber after Sharma's voice note. |
 | 2026-12-04 | `Settings` gets a validator (N3.4): floor 0-60%, cushion 0-10%, buffers 0-20%, target > floor, stretch > target | No field changed. `PUT /settings` now returns 422 for bad values. |
 | 2026-12-04 | `W` also includes outbound freight when the seller pays (it is in `C`, so `W >= C` always) | Formula note in `docs/CONTRACTS.md` section 2. No signature change. |

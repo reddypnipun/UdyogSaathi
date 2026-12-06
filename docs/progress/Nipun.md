@@ -78,7 +78,11 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
     it again. New guardrail `check_read_source` (G10, data source) blocks an extract of any text that is not in the
     current message or this run's transcript; tests in `agent/tests/test_read_source.py`. It needs one line in
     `agent/loop.py` (Pallavi) next to `before_tool`.
-  - Found for teammates (not fixed, their files): Pallavi: `agent/loop.py` leaves a run "running" forever if the
+  - Update 2026-12-06 (after PRs #6-#17 merged): Pallavi wired `check_read_source` into the loop, a failed Gemini
+    call now ends the run as "error" and tells the owner, and the extractor gets the message date (India time) for
+    "Friday tak". Still open: owner messages do not list open enquiries, so "quote Rs 110 for Pune Auto" needs the id.
+    Check on main: 573 passed, 1 skipped (a symlink test that needs admin rights on Windows); web lint and build pass.
+  - Found for teammates on 2026-12-05 (most fixed since, see the line above): Pallavi: `agent/loop.py` leaves a run "running" forever if the
     Gemini call raises (503/504); it should end as "error" and tell the owner. Pallavi: owner messages do not get the
     open enquiries in context, so "quote Rs 110 for Pune Auto" needs the enquiry id. `agent/evals/run_evals.py` does not
     load `.env` (run it with the key exported, or add `load_dotenv()`). Pallavi: wire `guardrails.check_read_source`
