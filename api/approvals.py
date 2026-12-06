@@ -6,7 +6,6 @@ POST /approvals/{id}/decide      {"approved": true|false, "note": "..."}
 from __future__ import annotations
 
 import logging
-import threading
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException
@@ -17,12 +16,9 @@ from shared.models import AgentEvent, ApprovalStatus, EventKind
 router = APIRouter()
 log = logging.getLogger(__name__)
 
-# Claims a pending approval for one decision. Process-local, enough for InMemoryStore in one process.
-# T2.3 (SqlStore) must do the same atomically in the database, e.g.
-#   UPDATE approvals SET status=:new, decided_at=:at, decided_by=:by, owner_note=:note
-#   WHERE id=:id AND status='pending'     -- exactly one row updated = this request won; 0 rows = 409
-# Never held while sending or running the agent.
-_claim_lock = threading.Lock()
+# One decision per approval: AgentStore.decide_approval moves it from pending atomically (InMemoryStore: a store lock;
+# SqlStore: UPDATE ... WHERE id = :id AND status = 'pending'). It returns None to every request but the one that
+# moved it (HTTP 409). Nothing is held while the leak check runs, while sending, or while the agent runs.
 
 # What the agent is told about the send (approval_decided event text). Never claims more than is known.
 _DELIVERY_NOTE = {
@@ -52,7 +48,7 @@ class DecideIn(BaseModel):
 @router.get("/approvals")
 def list_approvals(status: str = "pending"):
     from api.deps import get_store
-    return [a.model_dump(mode="json") for a in get_store().approvals.values() if a.status.value == status]
+    return [a.model_dump(mode="json") for a in get_store().list_approvals(status)]
 
 
 @router.post("/approvals/{approval_id}/decide")
@@ -65,26 +61,32 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     from api.deps import get_store, process_event
     from api.whatsapp import OutboundError, send_text
     s = get_store()
-    with _claim_lock:  # check and claim together: only one request can move a pending approval (no I/O held here)
-        a = s.approvals.get(approval_id)
-        if not a or a.status != ApprovalStatus.pending:
-            raise HTTPException(409, "not pending")  # also stops a second approval from sending again
-        a.status = ApprovalStatus.approved if approved else ApprovalStatus.rejected
-        a.decided_at, a.decided_by, a.owner_note = datetime.now(), by, note
+    pending = s.get_approval(approval_id)
+    if pending is None or pending.status != ApprovalStatus.pending:
+        raise HTTPException(409, "not pending")  # also stops a second approval from sending again
+    if approved:
+        # Last line of defence (G7): leak check on the exact stored text, before the approval is claimed, so a
+        # blocked message is stored as rejected and never approved. No store lock or transaction is held here.
+        r = s.get_result(pending.args.get("enquiry_id", "")) if pending.action == "send_quote" else None
+        secrets = [r.walk_away, r.worst_cost, r.expected_cost] if r else []
+        block = guardrails.check_outbound(pending.preview_text,
+                                          [x for x in secrets if str(x) != pending.args.get("price_per_piece")])
+        if block:
+            if s.decide_approval(approval_id, ApprovalStatus.rejected, by, note) is None:
+                raise HTTPException(409, "not pending")  # another decision won meanwhile: it stands, untouched
+            raise HTTPException(422, f"blocked by {block.guardrail}: {block.reason}")
+    a = s.decide_approval(approval_id, ApprovalStatus.approved if approved else ApprovalStatus.rejected, by, note)
+    if a is None:
+        raise HTTPException(409, "not pending")  # another request decided first; only its decision can send
+    # From here `a` is the stored record this request moved; the decision is already committed. Approvals are
+    # insert-only, so its message is the one G7 checked; the send uses that checked copy (`pending`) explicitly.
     sent = failure = None
     outcome = None  # dry_run | sent | failed | unknown | None (no recipient); only when approved
     if approved:
-        # Last line of defence: leak check again on the exact text, just before sending (G7)
-        r = s.get_result(a.args.get("enquiry_id", "")) if a.action == "send_quote" else None
-        secrets = [r.walk_away, r.worst_cost, r.expected_cost] if r else []
-        block = guardrails.check_outbound(a.preview_text, [x for x in secrets if str(x) != a.args.get("price_per_piece")])
-        if block:
-            a.status = ApprovalStatus.rejected
-            raise HTTPException(422, f"blocked by {block.guardrail}: {block.reason}")
-        party = s.get_party(a.to_party_id) if a.to_party_id else None
+        party = s.get_party(pending.to_party_id) if pending.to_party_id else None
         if party:
             try:
-                sent = send_text(party.phone, a.preview_text)  # one attempt; send_text never retries
+                sent = send_text(party.phone, pending.preview_text)  # one attempt; send_text never retries
                 outcome = "dry_run" if sent.get("dry_run") else "sent"
             except OutboundError as e:  # the approval stands; the owner decides what to do next
                 outcome, failure = e.status, str(e)

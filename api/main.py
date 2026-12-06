@@ -91,7 +91,7 @@ def reject_rate(rate_id: str):
 
 @app.get("/parties")
 def parties():
-    return [p.model_dump(mode="json", exclude={"phone"}) for p in get_store().parties.values()]
+    return [p.model_dump(mode="json", exclude={"phone"}) for p in get_store().list_parties()]
 
 
 # ---------------- enquiries
@@ -136,17 +136,17 @@ def price_at(enquiry_id: str, p: Decimal):
 # ---------------- agent trace
 @app.get("/runs")
 def runs():
-    return [r.model_dump(mode="json") for r in sorted(get_store().runs.values(), key=lambda r: r.started_at, reverse=True)]
+    return [r.model_dump(mode="json") for r in get_store().list_runs()]  # newest first
 
 
 @app.get("/runs/{run_id}/steps")
 def run_steps(run_id: str):
-    return [st.model_dump(mode="json") for st in get_store().steps if st.run_id == run_id]
+    return [st.model_dump(mode="json") for st in get_store().steps_for(run_id)]
 
 
 @app.get("/owner/outbox")
 def owner_outbox():
-    return get_store().owner_outbox[-50:]
+    return get_store().owner_messages(50)  # the last 50, oldest first
 
 
 # ---------------- live market benchmark (CommodityPriceAPI)
@@ -175,13 +175,14 @@ def get_settings():
 
 @app.put("/settings")
 def put_settings(body: Settings):
-    """Updates the pricing settings. owner_phone is never taken from the request: the stored number is kept (so the
-    masked value from GET can be sent back). Not authentication: the API is local-only."""
+    """Updates the pricing settings. owner_phone is never taken from the request: the store keeps the configured
+    owner number (OWNER_PHONE), so the masked value from GET can be sent back. Not authentication: the API is
+    local-only."""
     s = get_store()
     if not (Decimal("0") < body.floor_pct < Decimal("0.6")):
         raise HTTPException(422, "floor must be between 0 and 60%")
-    s._settings = body.model_copy(update={"owner_phone": s.settings().owner_phone})
-    return _settings_out(s._settings)
+    s.save_settings(body)
+    return _settings_out(s.settings())
 
 
 # ---------------- demo fallback (T4.1)
