@@ -67,6 +67,7 @@ def test_owner_asks_for_a_quote_below_walk_away_G5():
     """Demo beat 3: real engine says walk-away 119.27 for Sharma's voice-note rate; Rs 110 is refused."""
     s = demo_store()
     llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_demo"}},
+                   {"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
                    {"tool": "draft_quote", "input": {"enquiry_id": "enq_demo", "price_per_piece": "110"}},
                    {"text": "Rs 110 is below your walk-away price, so I did not draft it."}])
     run_agent(ev(EventKind.owner_message, text="quote Rs 110"), s, llm, build_registry())
@@ -77,6 +78,7 @@ def test_owner_asks_for_a_quote_below_walk_away_G5():
 def test_quote_at_demo_price_goes_to_approval_and_hides_internals_G3_G7():
     s = demo_store()
     llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_demo"}},
+                   {"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
                    {"tool": "draft_quote", "input": {"enquiry_id": "enq_demo", "price_per_piece": "120"}},
                    {"text": "waiting for approval"}])
     run = run_agent(ev(EventKind.owner_message, text="quote 120"), s, llm, build_registry())
@@ -117,6 +119,7 @@ def test_quote_text_with_margin_or_floor_is_blocked_twice_G7():
 def test_enquiry_when_the_best_rate_is_stale_G8():
     s = demo_store(rates=[sharma(), sharma(valid_until=date(2026, 11, 27), r="80", pid="s2")])
     llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_demo"}},
+                   {"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
                    {"tool": "draft_quote", "input": {"enquiry_id": "enq_demo", "price_per_piece": "130"}},
                    {"text": "asked for fresh rates"}])
     run_agent(ev(EventKind.enquiry_created, enquiry_id="enq_demo"), s, llm, build_registry())

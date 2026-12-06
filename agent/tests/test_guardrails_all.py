@@ -104,7 +104,8 @@ def test_stale_rate_blocks_quote_G8():
     s = store()
     s.add_enquiry(Enquiry(id="enq_x", buyer_id="b1", product="steel bracket", qty=500, created_at=datetime.now()))
     s.save_result(fake_result(stale=["rate_old"]))
-    llm = FakeLLM([{"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "130"}},
+    llm = FakeLLM([{"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
+                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "130"}},
                    {"text": "ok"}])
     run_agent(ev(EventKind.enquiry_created, enquiry_id="enq_x"), s, llm, build_registry())
     assert not s.approvals and blocks(s, "G8")
