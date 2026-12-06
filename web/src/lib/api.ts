@@ -92,7 +92,8 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
     if (p === "/owner/outbox") return [...world.outbox] as T;
     if (p === "/rates") {
       const withUnconfirmed = url.searchParams.get("include_unconfirmed") !== "false";
-      return world.rates.filter((r) => withUnconfirmed || r.confirmed_by_owner) as T;
+      const withRejected = url.searchParams.get("include_rejected") === "true"; // the API hides rejected rates by default
+      return world.rates.filter((r) => (withUnconfirmed || r.confirmed_by_owner) && (withRejected || !r.rejected_by_owner)) as T;
     }
     if (p === "/market") {
       if (process.env.NEXT_PUBLIC_MOCK_MARKET_DOWN === "1") throw new ApiError(503, "market benchmark unavailable");

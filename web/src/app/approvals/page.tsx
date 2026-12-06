@@ -50,6 +50,12 @@ export default function ApprovalsPage() {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      if (e instanceof ApiError && e.status === 502) {
+        // The approval stays approved but the message failed or may have gone out (API detail says which).
+        // Keep the card hidden: approving again is not possible, and nothing is resent automatically.
+        setOutcome({ kind: "error", text: `Approved, but not confirmed sent to ${who}: ${msg}` });
+        return;
+      }
       const text =
         e instanceof ApiError && e.status === 409
           ? `Already decided (maybe on WhatsApp). Nothing more was sent to ${who}.`

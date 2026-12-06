@@ -17,7 +17,7 @@ function landedKey(r: RateRow): number {
 }
 
 export default function RatesPage() {
-  const rates = usePoll(() => api.get<RateRow[]>("/rates?include_unconfirmed=true"), 5000);
+  const rates = usePoll(() => api.get<RateRow[]>("/rates?include_unconfirmed=true&include_rejected=true"), 5000);
   const [parties, setParties] = useState<Record<string, Party>>({});
   const [confirmed, setConfirmed] = useState<Set<string>>(new Set()); // optimistic
   const [confirming, setConfirming] = useState<Set<string>>(new Set());
