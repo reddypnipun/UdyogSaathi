@@ -23,7 +23,7 @@ let mockSettings: Settings = {
   buffer_verbal_freight: "0.05",
   draft_wastage: "0.05",
   cost_of_money: "0.18",
-  owner_phone: "",
+  owner_phone: "91******0000", // masked, as the API returns it
 };
 
 function nearestPoint(p: number): PricePoint {
@@ -56,7 +56,8 @@ export function mockCosting(method: string, url: URL, body: unknown): { value: u
     }
     if (method === "GET" && p === "/settings") return { value: mockSettings };
     if (method === "PUT" && p === "/settings") {
-      const next = { ...mockSettings, ...(body as Partial<Settings>) };
+      // Like the API: owner_phone cannot be changed here, whatever the body says.
+      const next = { ...mockSettings, ...(body as Partial<Settings>), owner_phone: mockSettings.owner_phone };
       checkSettings(next);
       mockSettings = next;
       return { value: mockSettings };

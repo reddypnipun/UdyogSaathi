@@ -111,12 +111,15 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
       x.id === a.id ? { ...x, status, owner_note: note ?? null, decided_by: "owner_dashboard" } : x
     );
     if (approved) mockApprovalRun(world);
-    return { ok: true, status, sent: approved ? { mock: true } : null } satisfies DecideOut as T;
+    // NEXT_PUBLIC_MOCK_DRY_RUN=1 answers like the API with WHATSAPP_DRY_RUN=1.
+    const sent = approved ? (process.env.NEXT_PUBLIC_MOCK_DRY_RUN === "1" ? { dry_run: true } : { mock: true }) : null;
+    return { ok: true, status, sent } satisfies DecideOut as T;
   }
 
   if (method === "POST" && (m = p.match(/^\/rates\/([^/]+)\/confirm$/))) {
     const r = world.rates.find((x) => x.id === m![1]);
     if (!r) throw new ApiError(404, "Not Found");
+    if (r.rejected_by_owner) throw new ApiError(409, "rate was rejected by the owner and cannot be confirmed");
     world.rates = world.rates.map((x) => (x.id === r.id ? { ...x, confirmed_by_owner: true } : x));
     return { ok: true } satisfies ConfirmOut as T;
   }

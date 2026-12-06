@@ -217,7 +217,7 @@ export function mockSimulateMessage(
 export function mockSimulateButton(w: MockWorld, body: { button_id?: string }) {
   const [action, id] = (body.button_id ?? "").split(":");
   if (action === "confirm_rate") {
-    w.rates = w.rates.map((r) => (r.id === id ? { ...r, confirmed_by_owner: true } : r));
+    w.rates = w.rates.map((r) => (r.id === id && !r.rejected_by_owner ? { ...r, confirmed_by_owner: true } : r));
     return { ok: true };
   }
   if (action === "approve" || action === "reject") {

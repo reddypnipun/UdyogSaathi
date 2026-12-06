@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { CheckCircle2, Loader2 } from "lucide-react";
+import { CheckCircle2, Loader2, Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ErrorNote, Loading } from "@/components/state";
@@ -39,9 +39,14 @@ export default function SettingsPage() {
     setError(null);
     setSaved(false);
     try {
-      // PUT /settings takes the whole Settings; only floor and cushion change here.
+      // PUT /settings takes the rest of Settings unchanged; only floor and cushion change here.
+      // owner_phone: Tarang's API masks it (e.g. "91******0021") and keeps the stored number, so a masked value is
+      // left out. An unmasked one (an API without that change) is sent back as it came: that API stores the body as
+      // given, and leaving it out there would reset the owner's number to "".
+      const { owner_phone, ...rest } = current;
       const next = await api.put<Settings>("/settings", {
-        ...current,
+        ...rest,
+        ...(owner_phone.includes("*") ? {} : { owner_phone }),
         floor_pct: toFrac(floor),
         cushion_pct: toFrac(cushion),
       });
@@ -85,6 +90,17 @@ export default function SettingsPage() {
                   setSaved(false);
                 }}
               />
+              <div>
+                <div className="flex items-center gap-2 text-base font-medium">
+                  <Lock className="size-4" /> Owner&apos;s WhatsApp number
+                </div>
+                <div className="mt-1 text-2xl font-bold tabular-nums tracking-wide">
+                  {current.owner_phone || <span className="text-base font-normal text-muted-foreground">not set</span>}
+                </div>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Hidden for safety and cannot be changed here. It is set on the server.
+                </p>
+              </div>
               {error && <ErrorNote message={error} />}
               {saved && (
                 <div className="flex items-center gap-2 text-green-800">

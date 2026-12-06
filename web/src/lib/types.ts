@@ -84,8 +84,12 @@ export interface DecideIn {
 export interface DecideOut {
   ok: boolean;
   status: ApprovalStatus;
-  sent: unknown;
+  // null = nothing sent (rejected, or no recipient). {dry_run: true} = WHATSAPP_DRY_RUN=1, nothing really went out.
+  // Anything else = the WhatsApp API's answer to a real send.
+  sent: { dry_run?: boolean; [k: string]: unknown } | null;
 }
+
+export const isDryRun = (sent: DecideOut["sent"]) => sent != null && sent.dry_run === true;
 
 // ---------------- rate book  (mock: web/mock/rates.json)
 // The mock rows carry party_name, landed_per_kg, reliability and stale. The live GET /rates returns the plain
@@ -102,6 +106,7 @@ export interface RateRow {
   quoted_on?: IsoDate; // in the live Rate (shared/models.py); not in web/mock/rates.json
   valid_until: IsoDate;
   confirmed_by_owner: boolean;
+  rejected_by_owner?: boolean; // Tarang's change (approved by Nipun): a rejected rate can never be confirmed or used
   reliability?: Money | null;
   stale?: boolean;
 }
@@ -181,7 +186,7 @@ export interface Settings {
   buffer_verbal_freight: Money;
   draft_wastage: Money;
   cost_of_money: Money;
-  owner_phone: string;
+  owner_phone: string; // masked by the API (e.g. "91******0021"); read-only, never sent back in PUT /settings
 }
 
 // GET /owner/outbox -> string[]

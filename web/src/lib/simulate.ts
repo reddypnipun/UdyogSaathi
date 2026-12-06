@@ -6,7 +6,7 @@
 // Phones are the seed numbers from engine/seed/steel_brackets.json (not real). The owner's number must match the
 // API's OWNER_PHONE: set NEXT_PUBLIC_SIM_OWNER_PHONE in web/.env.local (never commit a real number).
 import { ApiError, USE_MOCKS, api } from "./api";
-import type { ApprovalRequest, ConfirmOut, DecideOut, RateRow } from "./types";
+import { type ApprovalRequest, type ConfirmOut, type DecideOut, type RateRow, isDryRun } from "./types";
 
 export const OWNER_PHONE = process.env.NEXT_PUBLIC_SIM_OWNER_PHONE || (USE_MOCKS ? "owner" : "");
 
@@ -104,7 +104,7 @@ async function pressButton(buttonId: string, fallback: () => Promise<unknown>): 
 // "Confirm rate": the latest rate still waiting for the owner's OK (the API lists rates in the order they were filed).
 export async function confirmNewestRate(): Promise<ButtonResult> {
   const rates = await api.get<RateRow[]>("/rates?include_unconfirmed=true");
-  const r = rates.filter((x) => !x.confirmed_by_owner).at(-1) ?? null;
+  const r = rates.filter((x) => !x.confirmed_by_owner && !x.rejected_by_owner).at(-1) ?? null;
   if (!r) return { text: "No rate is waiting for your OK.", via: "dashboard" };
   const via = await pressButton(`confirm_rate:${r.id}`, () =>
     api.post<ConfirmOut>(`/rates/${encodeURIComponent(r.id)}/confirm`)
@@ -117,8 +117,17 @@ export async function approveNewest(): Promise<ButtonResult> {
   const list = await api.get<ApprovalRequest[]>("/approvals?status=pending");
   const a = list.at(-1) ?? null;
   if (!a) return { text: "Nothing is waiting for approval.", via: "dashboard" };
-  const via = await pressButton(`approve:${a.id}`, () =>
-    api.post<DecideOut>(`/approvals/${encodeURIComponent(a.id)}/decide`, { approved: true, note: null })
-  );
-  return { text: `Approved ${a.id}. The message goes out now.`, via };
+  const out: { res?: DecideOut } = {};
+  const via = await pressButton(`approve:${a.id}`, async () => {
+    out.res = await api.post<DecideOut>(`/approvals/${encodeURIComponent(a.id)}/decide`, { approved: true, note: null });
+  });
+  // The owner-button route does not say whether WhatsApp really sent it; only the dashboard route can tell.
+  const how = !out.res
+    ? ""
+    : isDryRun(out.res.sent)
+      ? " Dry run: nothing really went out on WhatsApp."
+      : out.res.sent != null
+        ? " Sent on WhatsApp."
+        : " Nothing was sent: no recipient on file.";
+  return { text: `Approved ${a.id}.${how}`, via };
 }

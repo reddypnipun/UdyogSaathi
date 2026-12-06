@@ -4,7 +4,7 @@ import { CheckCircle2, Loader2, XCircle } from "lucide-react";
 import { ApprovalCard } from "@/components/approvals/approval-card";
 import { Empty, ErrorNote, Loading } from "@/components/state";
 import { ApiError, api } from "@/lib/api";
-import type { ApprovalRequest, DecideOut, Party } from "@/lib/types";
+import { type ApprovalRequest, type DecideOut, type Party, isDryRun } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 
 type Outcome = { kind: "ok" | "error" | "pending"; text: string };
@@ -39,9 +39,11 @@ export default function ApprovalsPage() {
       });
       if (res.status === "approved") {
         setOutcome(
-          res.sent != null
-            ? { kind: "ok", text: `Sent to ${who}` }
-            : { kind: "ok", text: `Approved. Nothing was sent: no recipient on file for ${who}.` }
+          isDryRun(res.sent)
+            ? { kind: "ok", text: `Approved. Dry run: nothing really went to ${who} on WhatsApp.` }
+            : res.sent != null
+              ? { kind: "ok", text: `Sent to ${who}` }
+              : { kind: "ok", text: `Approved. Nothing was sent: no recipient on file for ${who}.` }
         );
       } else {
         setOutcome({ kind: "ok", text: `Rejected. Nothing was sent to ${who}.` });

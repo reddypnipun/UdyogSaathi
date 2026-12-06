@@ -88,6 +88,21 @@ export const mockUnconfirmedRates: RateRow[] = [
     reliability: null,
     stale: false,
   },
+  // One the owner rejected: shows "Rejected", no Confirm button, never "Best", skipped by the Simulate box.
+  {
+    id: "rate_10",
+    party_id: "s_jindal",
+    party_name: "Jindal Traders",
+    material: "MS angle",
+    rate_per_kg_ex_gst: "79.90",
+    basis: "delivered",
+    landed_per_kg: "79.90",
+    valid_until: "2026-12-12",
+    confirmed_by_owner: false,
+    rejected_by_owner: true,
+    reliability: "88",
+    stale: false,
+  },
 ];
 
 // GET /market, same shape as the API on nipun/market-prices-gemini-docs. Numbers are made up
