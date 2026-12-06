@@ -262,14 +262,13 @@ def handle_inbound(from_phone: str, text: str | None, media_id: str | None, chan
     s = get_store()
     party = s.get_party_by_phone(from_phone)
     is_owner = _is_owner(from_phone, s)
+    if media_id and not text and os.getenv("STT_PROVIDER", "fake") == "fake":
+        from agent.evals.fixtures import FAKE_TRANSCRIPTS  # STT_PROVIDER=fake path for the demo
+        text = FAKE_TRANSCRIPTS.get(media_id)
     raw = RawInput(id=s.new_id("raw"), party_id=party.id if party else None,
                    channel=Channel.voice if media_id else Channel(channel if channel != "voice" else "voice"),
                    text=text, media_id=media_id, received_at=datetime.now())
-    s.raw[raw.id] = raw  # TODO(Tarang): store.add_raw_input in SqlStore
-    if media_id and not text:
-        from agent.evals.fixtures import FAKE_TRANSCRIPTS  # STT_PROVIDER=fake path for the demo
-        if os.getenv("STT_PROVIDER", "fake") == "fake":
-            raw.text = FAKE_TRANSCRIPTS.get(media_id)
+    s.save_raw_input(raw)  # stored with its transcript (if any) before the agent runs
     kind = EventKind.owner_message if is_owner else EventKind.inbound_message
     run = process_event(AgentEvent(id=s.new_id("ev"), kind=kind, party_id=None if is_owner else raw.party_id,
                                    raw_input_id=raw.id, text=raw.text, created_at=raw.received_at))
@@ -895,11 +894,9 @@ _ACTION_WORDS = {"send_quote": "Send quote", "send_message": "Send message", "re
 
 
 def _approval_item(store, captured):
-    # Everything comes from the store's current record (status, recipient, action, preview, id); missing or no
-    # longer pending -> nothing is sent. The AgentStore protocol has no get_approval(id) yet (T2.3 requirement), so
-    # a store without an `approvals` dict (a future SqlStore) falls back to the captured object.
-    stored = getattr(store, "approvals", None)
-    a = stored.get(captured.id) if isinstance(stored, dict) else captured
+    # Everything comes from the store's current record (status, recipient, action, preview, id), never from the
+    # captured object; missing or no longer pending -> nothing is sent.
+    a = store.get_approval(captured.id)
     if a is None or a.status != ApprovalStatus.pending:
         return None
     party = store.get_party(a.to_party_id) if a.to_party_id else None

@@ -320,10 +320,9 @@ def staged(s, party_id="s_sharma", rate="84.20", **kw) -> Rate:
 
 def approval(s, preview="Namaste Sharma Steel ji. Please share today's rate for MS angle.", status=None):
     a = ApprovalRequest(id=s.new_id("appr"), run_id="run_x", action="request_rates", args={"material": "MS angle"},
-                        preview_text=preview, to_party_id="s_sharma", created_at=datetime(2026, 12, 6, 10))
+                        preview_text=preview, to_party_id="s_sharma", created_at=datetime(2026, 12, 6, 10),
+                        status=status or ApprovalStatus.pending)  # stored as given: add_approval is insert-only
     s.add_approval(a)
-    if status:
-        a.status = status
     return a
 
 
@@ -639,7 +638,7 @@ def test_recording_store_delegates_and_records_successful_operations_only():
                   quoted_on=date(2026, 12, 6), valid_until=date(2026, 12, 12), confirmed_by_owner=True)
     rec.add_rate(r_conf)
     a = approval(rec)
-    assert s.owner_outbox[-1] == "hello" and r_staged in s.rates and s.approvals[a.id] is a  # one source of truth
+    assert s.owner_outbox[-1] == "hello" and r_staged in s.rates and s.get_approval(a.id) == a  # one source of truth
     assert rec.owner_texts == ["hello"] and rec.staged_rates == [r_staged] and rec.new_approvals == [a]
     assert rec.get_party("s_sharma").name == "Sharma Steel" and rec.parties is s.parties  # everything else passes through
 

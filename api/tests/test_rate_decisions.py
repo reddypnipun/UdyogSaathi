@@ -142,7 +142,7 @@ class _SlowFlags:
 
     def __getattribute__(self, name):
         value = super().__getattribute__(name)
-        if name == "confirmed_by_owner":
+        if name == "confirmed_by_owner" and _SlowFlags.barrier is not None:  # None: setup reads (add_rate's check)
             seen = object.__getattribute__(self, "__dict__").setdefault("_readers", set())
             if threading.get_ident() not in seen:
                 seen.add(threading.get_ident())
@@ -166,6 +166,7 @@ class _SlowFreight(_SlowFlags, FreightRate):
 def test_concurrent_decisions_have_exactly_one_winner(slow, make, decisions):
     s = InMemoryStore()
     r = slow.model_construct(**make().model_dump())  # an awaiting rate; no validator run, so no pause here
+    _SlowFlags.barrier = None  # no pause while staging; the two deciding threads race below
     s.add_rate(r)
     _SlowFlags.barrier = threading.Barrier(2, timeout=0.5)
     out = [None, None]
