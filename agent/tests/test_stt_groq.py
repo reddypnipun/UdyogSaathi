@@ -78,6 +78,21 @@ def test_transcribe_raw_input_picks_groq_from_env(monkeypatch, tmp_path):
     assert calls == [(b"OGG", "note.ogg")]
 
 
+@pytest.mark.parametrize("mime,name", [
+    ("audio/ogg; codecs=opus", "wa_m1.ogg"), ("audio/mpeg", "wa_m1.mp3"), (None, "wa_m1.ogg")])
+def test_load_audio_unpacks_whatsapp_download_tuple(monkeypatch, mime, name):
+    """api.whatsapp.download_media returns (bytes, mime); the file name extension comes from the mime."""
+    from api import whatsapp
+    monkeypatch.setenv("STT_PROVIDER", "groq")
+    monkeypatch.setattr(whatsapp, "download_media", lambda media_id: (b"OGGOPUS", mime), raising=False)
+    calls = []
+    monkeypatch.setattr(stt, "transcribe_groq", lambda audio, name: calls.append((audio, name)) or
+                        {"transcript": "ok", "language": "hi"})
+    raw = SimpleNamespace(media_id="wa_m1", media_url=None)
+    assert stt.transcribe_raw_input(raw, ctx=None) == {"transcript": "ok", "language": "hi"}
+    assert calls == [(b"OGGOPUS", name)]
+
+
 def test_fake_provider_still_default(monkeypatch):
     monkeypatch.delenv("STT_PROVIDER", raising=False)
     out = stt.transcribe_raw_input(SimpleNamespace(media_id="demo_voice_sharma"), ctx=None)
