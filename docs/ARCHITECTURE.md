@@ -76,9 +76,12 @@ approval request). Every step is stored as an `AgentStep`, which the dashboard s
 | Gemini API (`google-genai` SDK) | Agent loop (function calling) and structured extraction | `agent/llm.py` | `GEMINI_API_KEY` |
 | CommodityPriceAPI (`https://api.commoditypriceapi.com/v3`) | Live steel benchmark (`market_price` tool, `GET /market`) | `agent/market.py` | `COMMODITY_PRICE_API_KEY` |
 | WhatsApp Cloud API | Messages in and out | `api/whatsapp.py` | `WHATSAPP_*` |
+| Frankfurter (`https://api.frankfurter.dev/v1`) | USD to INR for the market benchmark only | `agent/fx.py` | none (free, no key) |
 | Speech-to-text provider | Voice notes to text | `agent/stt.py` | `STT_API_KEY` |
 
 Market prices: `GET /rates/latest?symbols=HRC-STEEL` (header `x-api-key`), cached 10 minutes because every successful
 call counts against the monthly quota (Basic plan 8,000). On Basic, prices come in the symbol's own currency
 (HRC-STEEL: USD per short ton; STEEL: CNY per tonne). `engine/market.py` converts to Rs/kg only with `quote=INR`
-(Standard plan) or an exchange rate the team sets (`MARKET_FX_INR_PER_USD`); otherwise it says "not converted".
+(Standard plan), an exchange rate the team sets (`MARKET_FX_INR_PER_USD`, wins if set), or the live ECB reference
+rate from Frankfurter (`agent/fx.py`, https://api.frankfurter.dev/v1/latest, free, no key, cached 6 hours);
+otherwise it says "not converted". Tests turn Frankfurter off (root `conftest.py`).

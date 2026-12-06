@@ -32,6 +32,7 @@ gets a line here in the same `contract` PR. Newest first.
 | 2026-12-04 | LLM switched from the Claude API to the Gemini API (`agent/llm.py` `GeminiLLM`) | `LLMTurn` and `FakeLLM` unchanged, so every test and caller works as before. |
 | 2026-12-04 | New tool `market_price` and route `GET /market` (CommodityPriceAPI live benchmark) | Additions only; tools table and REST table updated. |
 | 2026-12-04 | New engine helpers (not in the public API): `freight.rank_transporters(..., reliability=None)`, `cost.screen_suspicious`, `cost.price_moves`, `cost.green_price` | None: `cost_enquiry`, `price_check`, `normalise`, `is_price_allowed` signatures unchanged. |
+| 2026-12-06 | `GET /market` and the `market_price` tool convert USD to INR with the live Frankfurter (ECB) rate when no team rate is set; they add `inr_per_<currency>` and `fx_source` | Additions only; existing fields unchanged. |
 
 ## Versions
 ### contracts-v1 (pending sign-off)
