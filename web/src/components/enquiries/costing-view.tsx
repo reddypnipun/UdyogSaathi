@@ -103,8 +103,8 @@ function Costing({ result, supplierName }: { result: EnquiryResult; supplierName
         );
         if (mine === seq.current) setAnswer({ price, point: p, error: null }); // ignore answers a newer value replaced
       } catch (e) {
-        if (mine === seq.current)
-          setAnswer((a) => ({ price, point: a?.point ?? null, error: e instanceof Error ? e.message : String(e) }));
+        // A failed check shows no light at all: never the previous price's light next to the new price.
+        if (mine === seq.current) setAnswer({ price, point: null, error: e instanceof Error ? e.message : String(e) });
       }
     }, DEBOUNCE_MS);
     return () => clearTimeout(t);
@@ -115,16 +115,24 @@ function Costing({ result, supplierName }: { result: EnquiryResult; supplierName
   const error = answer?.price === price ? answer.error : null;
 
   const atBuyer = buyer && Number(price) === Number(buyer.price);
+  // Label the light card by the price the API answered for, so the label and the numbers always match
+  // (while a new slider value is being checked, the card keeps the last answer and shows a spinner).
+  const pointAtBuyer = point && buyer && Number(point.price) === Number(buyer.price);
   const best = supplierName(result.best_supplier_id);
 
   return (
     <div className="space-y-5">
-      <LightCard
-        point={point}
-        busy={busy}
-        label={atBuyer ? `At the buyer's price, ${rs(buyer.price)}` : `At ${rs(price)} per piece`}
-      />
-      {error && <ErrorNote message={error} />}
+      {error ? (
+        <ErrorNote message={`Could not check ${rs(price)}: ${error}`} />
+      ) : (
+        <LightCard
+          point={point}
+          busy={busy}
+          label={
+            !point ? "" : pointAtBuyer ? `At the buyer's price, ${rs(point.price)}` : `At ${rs(point.price)} per piece`
+          }
+        />
+      )}
 
       {floor && stretch && (
         <Card>
