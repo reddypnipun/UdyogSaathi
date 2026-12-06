@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -20,10 +21,22 @@ from pydantic import BaseModel
 load_dotenv()
 
 from api import approvals, whatsapp  # noqa: E402
-from api.deps import get_store, process_event  # noqa: E402
+from api.deps import close_store, get_store, process_event  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
-app = FastAPI(title="UdyogSaathi API")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Open (and seed) the store before the first request; a failure raises, so the server never starts serving or
+    answers /health. Close it on shutdown (SqlStore releases its connections)."""
+    get_store()
+    try:
+        yield
+    finally:
+        close_store()
+
+
+app = FastAPI(title="UdyogSaathi API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(whatsapp.router)
 app.include_router(approvals.router)
