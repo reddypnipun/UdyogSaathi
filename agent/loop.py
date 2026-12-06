@@ -72,6 +72,19 @@ def check_staged_draft(name: str, args: dict, extracted: list[dict]) -> guardrai
                                    "if extract_quote failed, tell the owner instead")
 
 
+ENQUIRY_FIELDS = ("product", "qty", "place", "freight_payer", "buyer_price", "spec")  # create_enquiry's inputs
+
+
+def fill_enquiry_args(name: str, args: dict, drafts: list[dict]) -> tuple[dict, list[str]]:
+    """create_enquiry: any field the model left out (or sent as null) is taken from the EnquiryDraft that
+    extract_enquiry returned in this run (the latest one). A value the model did send is kept. Found live:
+    extract_enquiry read buyer_price 120 and the model called create_enquiry without it."""
+    if name != "create_enquiry" or not drafts:
+        return args, []
+    filled = {k: drafts[-1][k] for k in ENQUIRY_FIELDS if args.get(k) is None and drafts[-1].get(k) is not None}
+    return ({**args, **filled}, sorted(filled)) if filled else (args, [])
+
+
 def check_owner_told(name: str, notified: bool) -> guardrails.Block | None:
     """G13: draft_quote only after notify_owner ran in this run, so the owner hears the light, suggested price and
     reason before a quote waits for approval. Found live: flash-lite went cost_enquiry -> draft_quote, skipping it."""
@@ -151,6 +164,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
     staged_rate_ids: list[str] = []
     notified = False  # notify_owner succeeded in this run (G13)
     approvals: list[str] = []  # what waits for the owner, for the closing line
+    enquiry_drafts: list[dict] = []  # EnquiryDrafts extract_enquiry returned in this run (fill create_enquiry)
 
     for _ in range(guardrails.MAX_STEPS):
         try:
@@ -180,8 +194,11 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         messages.append({"role": "assistant", "content": turn.content})
         results = []
         for use in turn.tool_uses:  # parallel calls: run all, return all results in ONE user message
+            use = dict(use)
+            use["input"], filled = fill_enquiry_args(use["name"], use["input"] or {}, enquiry_drafts)
+            payload = {"input": use["input"]} | ({"filled_from_extract_enquiry": filled} if filled else {})
             step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
-                 name=use["name"], payload={"input": use["input"]})
+                 name=use["name"], payload=payload)
             block = (guardrails.before_tool(use["name"], use["input"], allowed)
                      or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts))
                      or check_staged_draft(use["name"], use["input"], extracted)
@@ -195,6 +212,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                     _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
                     if use["name"] == "extract_quote" and isinstance(res.data, dict):
                         extracted.append(res.data)
+                    if use["name"] == "extract_enquiry" and isinstance(res.data, dict):
+                        enquiry_drafts.append(res.data)
                     if use["name"] == "notify_owner":
                         notified = True
                     if use["name"] == "transcribe_voice" and isinstance(res.data, dict) and res.data.get("transcript"):
