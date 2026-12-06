@@ -66,6 +66,7 @@ router = APIRouter()
 GRAPH = os.getenv("WHATSAPP_GRAPH_URL", "https://graph.facebook.com/v21.0")  # confirm version on Day 1
 
 MAX_SEEN_IDS = 10_000
+MAX_WEBHOOK_JSON_DEPTH = 64  # Meta payloads are under 10 levels; enforced here, not left to the Python version
 _seen_ids: OrderedDict[str, None] = OrderedDict()
 _seen_lock = threading.Lock()
 _MAX_PHONE_DIGITS = 20
@@ -110,6 +111,54 @@ def _signature_ok(raw: bytes, header: str | None) -> bool:
         return False
     expected = ("sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()).encode("ascii")
     return hmac.compare_digest(given, expected)
+
+
+def _parse_webhook_json(raw: bytes):
+    """(body, "ok") | (None, "too_deep") | (None, "invalid"). The body is decoded exactly as json.loads(bytes)
+    would (UTF-8, UTF-8 with BOM, UTF-16/32 LE/BE), so the depth check sees the same characters the parser will and
+    no accepted encoding can hide nesting from it. Depth is checked BEFORE parsing."""
+    try:
+        text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+    except ValueError:  # bad UTF-8 / UTF-16 / UTF-32
+        return None, "invalid"
+    depth = _json_depth(text)
+    if depth > MAX_WEBHOOK_JSON_DEPTH:
+        return None, "too_deep"
+    if depth < 0:  # a closer before its opener: never valid JSON
+        return None, "invalid"
+    try:
+        return json.loads(text), "ok"
+    except (ValueError, RecursionError):  # bad JSON; RecursionError kept only as a second line of defence
+        return None, "invalid"
+
+
+def _json_depth(text: str) -> int:
+    """Deepest array/object nesting in JSON text, or -1 if a closer comes before its opener. One pass, no recursion,
+    constant extra space. Stops counting as soon as MAX_WEBHOOK_JSON_DEPTH is passed. Brackets inside strings do not
+    count; inside a string a backslash escapes the next character (so \\" stays in the string, \\\\ does not)."""
+    depth = deepest = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "[" or ch == "{":
+            depth += 1
+            if depth > deepest:
+                deepest = depth
+                if deepest > MAX_WEBHOOK_JSON_DEPTH:
+                    return deepest
+        elif ch == "]" or ch == "}":
+            depth -= 1
+            if depth < 0:
+                return -1
+    return deepest
 
 
 def _list(value) -> list:
@@ -181,9 +230,11 @@ async def inbound(request: Request, background: BackgroundTasks):
     if not _signature_ok(raw, request.headers.get("x-hub-signature-256")):
         log.warning("webhook rejected: missing or invalid signature")
         return Response(status_code=403)
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError):  # bad JSON, bad UTF-8, absurd nesting
+    body, valid = _parse_webhook_json(raw)
+    if valid == "too_deep":
+        log.warning("webhook rejected: JSON nested deeper than %d", MAX_WEBHOOK_JSON_DEPTH)
+        return JSONResponse({"ok": False, "error": "JSON nested too deeply"}, status_code=400)
+    if valid != "ok":
         log.warning("webhook rejected: body is not valid JSON")
         return JSONResponse({"ok": False, "error": "invalid JSON"}, status_code=400)
     ignored = 0
