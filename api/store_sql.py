@@ -1,0 +1,706 @@
+"""SqlStore: the AgentStore protocol on a database (T2.3). OWNER: Tarang.
+
+SQLAlchemy 2.0 Core on a database URL: SQLite locally (a file), PostgreSQL on Supabase (T3.1; not wired yet).
+Same behaviour as agent.store.InMemoryStore for every protocol method: insertion order, filters, return values,
+case-insensitive material lookup, add_rate setting the id on the object it is given, None stays None.
+
+How it stays correct
+- Every method opens its own short transaction and commits before it returns; nothing is held open across a send
+  or an agent run. Returned models are fresh copies: changing one does not change the database.
+- SQLite write transactions start with BEGIN IMMEDIATE, so two writers (threads, store instances or processes on
+  the same file) queue on the file lock instead of failing half-way; busy_timeout = 15 s.
+- Money and weights are exact: unconstrained NUMERIC on PostgreSQL, the Decimal's own text on SQLite (SQLite's
+  NUMERIC would turn them into floating point). Timestamps are ISO-8601 text so naive and timezone-aware values
+  come back exactly as they went in. args/payload/lists are JSON (order kept); a value JSON cannot hold
+  (Decimal, datetime, ...) is refused with TypeError, never converted.
+- Ids: one counter row, `UPDATE ... SET value = value + 1 RETURNING value`, gives prefix_N like InMemoryStore.
+  Any stored id ending in _N moves the counter past N, so a generated id never repeats an explicit one.
+  A rate id names one rate only, material or freight (rate_ids table).
+- decide_rate and decide_approval are one guarded UPDATE each: exactly one awaiting -> confirmed/rejected (rate)
+  or pending -> approved/rejected (approval) transition can win, and it is committed before the method returns.
+  A CHECK on rates and freight_rates refuses "confirmed AND rejected" even for a direct database write.
+- The owner's number is configuration (constructor owner_phone, from OWNER_PHONE): settings() adds it,
+  save_settings never stores it.
+- seed() runs in one transaction, holds the counter row lock, writes a marker, and never overwrites a row.
+
+The schema is created with metadata.create_all (no migrations: a prototype; schema changes mean reset and reseed).
+"""
+from __future__ import annotations
+
+import json
+import re
+from contextlib import contextmanager
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+from pydantic import BaseModel
+from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Column, Date, Integer, MetaData, Table, Text,
+                        create_engine, event, not_, select, update)
+from sqlalchemy.dialects import postgresql as pg
+from sqlalchemy.dialects import sqlite as sqlite_d
+from sqlalchemy.engine import URL, Connection, make_url
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.types import Numeric, TypeDecorator
+
+from agent.store import InMemoryStore, RateDecision, check_rate_decision, decision_target, status_value
+from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, Enquiry, EnquiryResult, FreightRate,
+                           MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+
+SEED = Path(__file__).resolve().parent.parent / "engine" / "seed" / "steel_brackets.json"
+COUNTER = "ids"
+_ID_NUMBER = re.compile(r"_(\d{1,18})$")
+
+
+# ---------------------------------------------------------------- column types
+class ExactDecimal(TypeDecorator):
+    """Decimal with every digit kept. PostgreSQL: NUMERIC (no precision/scale, so 84.20 stays 84.20).
+    SQLite: the Decimal's text. A float is refused: it has already lost precision."""
+    impl = Text
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(Numeric(asdecimal=True))
+        return dialect.type_descriptor(Text())
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if isinstance(value, (float, bool)) or not isinstance(value, (Decimal, int, str)):
+            raise TypeError(f"ExactDecimal takes Decimal, int or str, not {type(value).__name__}")
+        try:
+            d = value if isinstance(value, Decimal) else Decimal(value)
+        except InvalidOperation as e:
+            raise ValueError(f"not a decimal number: {value!r}") from e
+        if not d.is_finite():
+            raise ValueError("NaN and infinity are not stored")
+        return d if dialect.name == "postgresql" else str(d)
+
+    def process_result_value(self, value, dialect):
+        if value is None or isinstance(value, Decimal):
+            return value
+        return Decimal(str(value))
+
+
+class IsoDateTime(TypeDecorator):
+    """datetime as ISO-8601 text: exact microseconds, and a UTC offset when the value had one."""
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        if not isinstance(value, datetime):
+            raise TypeError(f"IsoDateTime takes datetime, not {type(value).__name__}")
+        return value.isoformat()
+
+    def process_result_value(self, value, dialect):
+        return None if value is None else datetime.fromisoformat(value)
+
+
+DEC = ExactDecimal
+TS = IsoDateTime
+INT = BigInteger
+SEQ_TYPE = BigInteger().with_variant(Integer(), "sqlite")  # INTEGER PRIMARY KEY = SQLite rowid (autoincrement)
+
+
+def _seq() -> Column:
+    return Column("seq", SEQ_TYPE, primary_key=True, autoincrement=True)  # insertion order, like a Python list
+
+
+def _decision_flags(table: str) -> list:
+    """The owner-decision flags and the database rule behind the model validator: never both true.
+    A plain boolean expression, valid on SQLite (0/1) and PostgreSQL (boolean)."""
+    return [Column("confirmed_by_owner", Boolean, nullable=False), Column("rejected_by_owner", Boolean, nullable=False),
+            CheckConstraint("NOT (confirmed_by_owner AND rejected_by_owner)", name=f"ck_{table}_one_decision")]
+
+
+# ---------------------------------------------------------------- schema: one table per model
+metadata = MetaData()
+
+parties = Table(
+    "parties", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("name", Text, nullable=False),
+    Column("type", Text, nullable=False),
+    Column("phone", Text, nullable=False, index=True),  # not unique: InMemoryStore allows a repeated number
+    Column("city", Text),
+    Column("distance_km", DEC),
+    Column("is_new", Boolean, nullable=False),
+    Column("reliability", DEC),
+)
+
+raw_inputs = Table(
+    "raw_inputs", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("party_id", Text, index=True),
+    Column("channel", Text, nullable=False),
+    Column("text", Text),
+    Column("media_id", Text),
+    Column("media_url", Text),
+    Column("received_at", TS, nullable=False),
+)
+
+rate_ids = Table(  # one id, one rate: material or freight. Makes get_rate unambiguous.
+    "rate_ids", metadata,
+    Column("id", Text, primary_key=True),
+    Column("kind", Text, nullable=False),
+)
+
+rates = Table(
+    "rates", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("material_key", Text, nullable=False, index=True),  # material.lower(), Python's lower like InMemoryStore
+    Column("party_id", Text, nullable=False, index=True),
+    Column("material", Text, nullable=False),
+    Column("rate_per_kg_ex_gst", DEC, nullable=False),
+    Column("gst_pct", DEC),
+    Column("gst_claimable", Boolean, nullable=False),
+    Column("basis", Text, nullable=False),
+    Column("freight_per_kg", DEC),
+    Column("loading_per_kg", DEC, nullable=False),
+    Column("terms_days", INT),
+    Column("quoted_on", Date, nullable=False),
+    Column("valid_until", Date, nullable=False),
+    Column("validity_assumed", Boolean, nullable=False),
+    Column("is_firm", Boolean, nullable=False),
+    Column("is_volatile", Boolean, nullable=False),
+    *_decision_flags("rates"),
+    Column("raw_input_id", Text),
+)
+
+freight_rates = Table(
+    "freight_rates", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("party_id", Text, nullable=False, index=True),
+    Column("route_from", Text, nullable=False),
+    Column("route_to", Text, nullable=False),
+    Column("trip_rate", DEC, nullable=False),
+    Column("loading", DEC, nullable=False),
+    Column("unloading", DEC, nullable=False),
+    Column("waiting", DEC, nullable=False),
+    Column("capacity_kg", DEC, nullable=False),
+    Column("is_verbal", Boolean, nullable=False),
+    Column("quoted_on", Date, nullable=False),
+    Column("valid_until", Date, nullable=False),
+    *_decision_flags("freight_rates"),
+    Column("raw_input_id", Text),
+)
+
+recipes = Table(
+    "recipes", metadata,
+    Column("product", Text, primary_key=True),
+    Column("material", Text, nullable=False),
+    Column("kg_per_piece", DEC, nullable=False),
+    Column("conversion_cost_per_piece", DEC, nullable=False),
+    Column("confidence", Text, nullable=False),
+)
+
+SETTINGS_FIELDS = [f for f in Settings.model_fields if f != "owner_phone"]  # owner number: config, never stored
+settings_t = Table(
+    "settings", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=False),  # one row, id = 1
+    *[Column(f, DEC, nullable=False) for f in SETTINGS_FIELDS],
+)
+
+enquiries = Table(
+    "enquiries", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("buyer_id", Text, index=True),
+    Column("product", Text, nullable=False),
+    Column("qty", INT, nullable=False),
+    Column("spec", Text),
+    Column("deadline", Date),
+    Column("place", Text),
+    Column("freight_payer", Text, nullable=False),
+    Column("outbound_freight_per_piece", DEC),
+    Column("buyer_price", DEC),
+    Column("created_at", TS, nullable=False),
+)
+
+enquiry_results = Table(  # no foreign key: InMemoryStore accepts a result for any enquiry id
+    "enquiry_results", metadata, _seq(),
+    Column("enquiry_id", Text, nullable=False, unique=True),
+    Column("expected_cost", DEC, nullable=False),
+    Column("worst_cost", DEC, nullable=False),
+    Column("breakdown", JSON, nullable=False),
+    Column("best_supplier_id", Text),
+    Column("best_transporter_id", Text),
+    Column("price_points", JSON, nullable=False),
+    Column("walk_away", DEC, nullable=False),
+    Column("light_at_buyer_price", Text),
+    Column("reasons", JSON, nullable=False),
+    Column("options", JSON, nullable=False),
+    Column("stale_rate_ids", JSON, nullable=False),
+    Column("warnings", JSON, nullable=False),
+)
+
+agent_runs = Table(
+    "agent_runs", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("event_id", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("steps", INT, nullable=False),
+    Column("input_tokens", INT, nullable=False),
+    Column("output_tokens", INT, nullable=False),
+    Column("started_at", TS, nullable=False, index=True),
+    Column("ended_at", TS),
+    Column("final_text", Text),
+)
+
+agent_steps = Table(
+    "agent_steps", metadata, _seq(),
+    Column("run_id", Text, nullable=False, index=True),
+    Column("idx", INT, nullable=False),
+    Column("type", Text, nullable=False),
+    Column("name", Text),
+    Column("summary", Text, nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("at", TS, nullable=False),
+)
+
+approvals = Table(
+    "approvals", metadata, _seq(),
+    Column("id", Text, nullable=False, unique=True),
+    Column("run_id", Text, nullable=False, index=True),
+    Column("action", Text, nullable=False),
+    Column("args", JSON, nullable=False),
+    Column("preview_text", Text, nullable=False),
+    Column("to_party_id", Text),
+    Column("status", Text, nullable=False, index=True),
+    Column("created_at", TS, nullable=False),
+    Column("decided_at", TS),
+    Column("decided_by", Text),
+    Column("owner_note", Text),
+)
+
+memory_notes = Table(
+    "memory_notes", metadata, _seq(),
+    Column("id", Text, nullable=False, index=True),  # not unique: InMemoryStore appends notes as given
+    Column("party_id", Text, nullable=False, index=True),
+    Column("text", Text, nullable=False),
+    Column("source_run_id", Text),
+    Column("created_at", TS, nullable=False),
+)
+
+owner_outbox = Table(
+    "owner_outbox", metadata, _seq(),
+    Column("text", Text, nullable=False),
+    Column("run_id", Text),  # the protocol passes a str; the column does not refuse what InMemoryStore accepts
+    Column("created_at", TS, nullable=False),
+)
+
+id_counter = Table(
+    "id_counter", metadata,
+    Column("name", Text, primary_key=True),
+    Column("value", BigInteger, nullable=False),
+)
+
+meta = Table(
+    "meta", metadata,
+    Column("key", Text, primary_key=True),
+    Column("value", Text, nullable=False),
+)
+
+
+# ---------------------------------------------------------------- model <-> row
+def _json_checked(value: Any) -> Any:
+    """Refuse what JSON cannot hold exactly (Decimal, datetime, NaN, ...) instead of converting it."""
+    json.dumps(value, allow_nan=False)
+    return value
+
+
+def _values(model: BaseModel, *, exclude: tuple[str, ...] = ()) -> dict[str, Any]:
+    out = {}
+    for name in type(model).model_fields:
+        if name in exclude:
+            continue
+        v = getattr(model, name)
+        out[name] = v.value if isinstance(v, Enum) else v
+    return out
+
+
+def _model(cls, row, **extra):
+    m = row._mapping
+    return cls.model_validate({**{k: m[k] for k in cls.model_fields if k in m}, **extra})
+
+
+def _rate_values(rate: Rate | FreightRate, rid: str) -> dict[str, Any]:
+    v = _values(rate)
+    v["id"] = rid
+    if isinstance(rate, Rate):
+        v["material_key"] = rate.material.lower()
+    return v
+
+
+def _result_values(r: EnquiryResult) -> dict[str, Any]:
+    v = _values(r)
+    v["breakdown"] = [x.model_dump(mode="json") for x in r.breakdown]  # read back through the model: exact
+    v["price_points"] = [x.model_dump(mode="json") for x in r.price_points]
+    for f in ("reasons", "options", "stale_rate_ids", "warnings"):
+        v[f] = _json_checked(list(v[f]))
+    return v
+
+
+def _approval_from_row(row) -> ApprovalRequest:
+    return _model(ApprovalRequest, row)
+
+
+def decide_statement(table: Table, rate_id: str, confirm: bool):
+    """The only way an owner decision is written: changes the rate only while it is still awaiting."""
+    flag = "confirmed_by_owner" if confirm else "rejected_by_owner"
+    return (update(table)
+            .where(table.c.id == rate_id, not_(table.c.confirmed_by_owner), not_(table.c.rejected_by_owner))
+            .values({flag: True}))
+
+
+def _eq(col, value):
+    return col.is_(None) if value is None else col == value
+
+
+# ---------------------------------------------------------------- engine
+def normalise_url(url: str | URL) -> URL:
+    """postgres:// and postgresql:// use the psycopg 3 driver (requirements.txt). Other URLs are unchanged."""
+    u = make_url(url)
+    if u.drivername in ("postgres", "postgresql"):
+        u = u.set(drivername="postgresql+psycopg")
+    return u
+
+
+def _make_engine(url: str | URL):
+    u = normalise_url(url)
+    backend = u.get_backend_name()
+    if backend == "sqlite":
+        kw: dict[str, Any] = {"connect_args": {"check_same_thread": False, "timeout": 15}}
+        in_memory = u.database in (None, "", ":memory:")
+        if in_memory:
+            kw["poolclass"] = StaticPool  # one shared connection, or every connection gets its own empty database
+        engine = create_engine(u, **kw)
+
+        @event.listens_for(engine, "connect")
+        def _on_connect(dbapi_conn, _record):
+            dbapi_conn.isolation_level = None  # the driver stops issuing its own BEGIN; _on_begin does it
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA busy_timeout = 15000")
+            if not in_memory:
+                cur.execute("PRAGMA journal_mode = WAL")  # readers do not wait for the writer
+            cur.close()
+
+        @event.listens_for(engine, "begin")
+        def _on_begin(conn):
+            conn.exec_driver_sql("BEGIN IMMEDIATE" if conn.get_execution_options().get("store_write") else "BEGIN")
+        return engine
+    if backend == "postgresql":
+        # Supabase transaction pooler (T3.1): also pass connect_args={"prepare_threshold": None}.
+        return create_engine(u, pool_pre_ping=True)
+    raise ValueError(f"SqlStore supports sqlite and postgresql, not {backend!r}")
+
+
+# ---------------------------------------------------------------- the store
+class SqlStore:
+    """AgentStore on SQLite or PostgreSQL. owner_phone comes from configuration and is never written to the
+    database (settings() fills it in), so the owner's number cannot be changed through stored data."""
+
+    def __init__(self, url: str, owner_phone: str = ""):
+        self.url = url
+        self._owner_phone = owner_phone
+        self.engine = _make_engine(url)  # an unknown driver or bad URL fails here, loudly; no fallback to memory
+        dialect = self.engine.dialect.name
+        self._insert = pg.insert if dialect == "postgresql" else sqlite_d.insert
+        metadata.create_all(self.engine)
+        with self._write() as c:
+            c.execute(self._insert(id_counter).values(name=COUNTER, value=0)
+                      .on_conflict_do_nothing(index_elements=["name"]))
+
+    def close(self) -> None:
+        self.engine.dispose()
+
+    # -------------------------------------------------- transactions
+    @contextmanager
+    def _write(self) -> Iterator[Connection]:
+        """One short write transaction, committed on normal exit, rolled back on any exception."""
+        with self.engine.connect() as c:
+            c.execution_options(store_write=True)
+            with c.begin():
+                yield c
+
+    @contextmanager
+    def _read(self) -> Iterator[Connection]:
+        with self.engine.connect() as c:
+            with c.begin():
+                yield c
+
+    def _upsert(self, c: Connection, table: Table, values: dict[str, Any], key: str) -> None:
+        stmt = self._insert(table).values(**values)
+        stmt = stmt.on_conflict_do_update(index_elements=[key],
+                                          set_={k: stmt.excluded[k] for k in values if k != key})
+        c.execute(stmt)
+
+    def _insert_ignore(self, c: Connection, table: Table, values: dict[str, Any], key: str) -> None:
+        c.execute(self._insert(table).values(**values).on_conflict_do_nothing(index_elements=[key]))
+
+    # -------------------------------------------------- ids
+    @staticmethod
+    def _next_id(c: Connection, prefix: str) -> str:
+        n = c.execute(update(id_counter).where(id_counter.c.name == COUNTER)
+                      .values(value=id_counter.c.value + 1).returning(id_counter.c.value)).scalar_one()
+        return f"{prefix}_{n}"
+
+    @staticmethod
+    def _note_id(c: Connection, any_id: Optional[str]) -> None:
+        """A stored id ending in _N moves the counter to at least N, so new_id never hands it out again."""
+        m = _ID_NUMBER.search(any_id or "")
+        if m:
+            n = int(m.group(1))
+            c.execute(update(id_counter).where(id_counter.c.name == COUNTER, id_counter.c.value < n)
+                      .values(value=n))
+
+    def new_id(self, prefix: str) -> str:
+        with self._write() as c:
+            return self._next_id(c, prefix)
+
+    # -------------------------------------------------- parties and inputs
+    def get_party(self, party_id):
+        with self._read() as c:
+            row = c.execute(select(parties).where(parties.c.id == party_id)).first()
+        return _model(Party, row) if row else None
+
+    def get_party_by_phone(self, phone):
+        with self._read() as c:
+            row = c.execute(select(parties).where(_eq(parties.c.phone, phone)).order_by(parties.c.seq)
+                            .limit(1)).first()
+        return _model(Party, row) if row else None
+
+    def list_parties(self):
+        return [_model(Party, r) for r in self._rows(parties)]
+
+    def get_raw_input(self, raw_id):
+        with self._read() as c:
+            row = c.execute(select(raw_inputs).where(raw_inputs.c.id == raw_id)).first()
+        return _model(RawInput, row) if row else None
+
+    def recent_messages(self, party_id, limit=10):
+        with self._read() as c:
+            rows = c.execute(select(raw_inputs).where(_eq(raw_inputs.c.party_id, party_id))
+                             .order_by(raw_inputs.c.seq)).all()
+        return [_model(RawInput, r) for r in rows][-limit:]  # same slice as InMemoryStore, limit=0 included
+
+    def save_raw_input(self, raw: RawInput) -> None:
+        """Insert, or replace the input with the same id in place (it keeps its position in recent_messages)."""
+        with self._write() as c:
+            self._upsert(c, raw_inputs, _values(raw), "id")
+            self._note_id(c, raw.id)
+
+    # -------------------------------------------------- rate book
+    def _insert_rate(self, c: Connection, rate: Rate | FreightRate) -> str:
+        check_rate_decision(rate)  # before anything is written or an id is taken; the CHECK backs it up
+        freight = isinstance(rate, FreightRate)
+        rid = rate.id or self._next_id(c, "rate")
+        values = _rate_values(rate, rid)
+        try:  # a duplicate aborts the whole transaction: nothing of this rate is kept
+            c.execute(rate_ids.insert().values(id=rid, kind="freight" if freight else "material"))
+        except IntegrityError as e:
+            raise ValueError(f"rate id {rid!r} is already used by another rate") from e
+        c.execute((freight_rates if freight else rates).insert().values(**values))
+        self._note_id(c, rid)
+        return rid
+
+    def add_rate(self, rate):
+        with self._write() as c:
+            rid = self._insert_rate(c, rate)
+        rate.id = rid  # like InMemoryStore; set only after the commit, so a failed add leaves the object as it was
+        return rid
+
+    def _rows(self, table: Table, *where) -> list:
+        with self._read() as c:
+            return c.execute(select(table).where(*where).order_by(table.c.seq)).all()
+
+    def rates_for(self, material, include_unconfirmed=False, include_rejected=False):
+        found = [_model(Rate, r) for r in self._rows(rates, rates.c.material_key == material.lower())]
+        return [r for r in found if InMemoryStore._listed(r, include_unconfirmed, include_rejected)]
+
+    def freight_rates(self, include_unconfirmed=False, include_rejected=False):
+        found = [_model(FreightRate, r) for r in self._rows(freight_rates)]
+        return [f for f in found if InMemoryStore._listed(f, include_unconfirmed, include_rejected)]
+
+    def get_rate(self, rate_id):
+        with self._read() as c:
+            for table, cls in ((rates, Rate), (freight_rates, FreightRate)):
+                row = c.execute(select(table).where(table.c.id == rate_id)).first()
+                if row:
+                    return _model(cls, row)
+        return None
+
+    def decide_rate(self, rate_id, confirm) -> RateDecision:
+        with self._write() as c:
+            for table in (rates, freight_rates):
+                if c.execute(decide_statement(table, rate_id, confirm)).rowcount == 1:
+                    return "confirmed" if confirm else "rejected"  # committed as the block exits
+            for table in (rates, freight_rates):
+                row = c.execute(select(table.c.confirmed_by_owner, table.c.rejected_by_owner)
+                                .where(table.c.id == rate_id)).first()
+                if row is None:
+                    continue
+                if row.confirmed_by_owner:
+                    return "already_confirmed" if confirm else "conflict"
+                if row.rejected_by_owner:
+                    return "conflict" if confirm else "already_rejected"
+                raise RuntimeError(f"rate {rate_id} is awaiting but the guarded update did not apply")
+        return "not_found"
+
+    def recipe_for(self, product):
+        with self._read() as c:
+            row = c.execute(select(recipes).where(recipes.c.product == product)).first()
+        return _model(Recipe, row) if row else None
+
+    def settings(self):
+        with self._read() as c:
+            row = c.execute(select(settings_t).where(settings_t.c.id == 1)).first()
+        if row is None:
+            return Settings(owner_phone=self._owner_phone)
+        return _model(Settings, row, owner_phone=self._owner_phone)
+
+    def save_settings(self, settings: Settings) -> None:
+        """The business settings, row id 1. settings.owner_phone is ignored: the owner number is configuration."""
+        values = {"id": 1, **_values(settings, exclude=("owner_phone",))}
+        with self._write() as c:
+            self._upsert(c, settings_t, values, "id")
+
+    # -------------------------------------------------- enquiries
+    def add_enquiry(self, e):
+        with self._write() as c:
+            self._upsert(c, enquiries, _values(e), "id")
+            self._note_id(c, e.id)
+        return e.id
+
+    def get_enquiry(self, eid):
+        with self._read() as c:
+            row = c.execute(select(enquiries).where(enquiries.c.id == eid)).first()
+        return _model(Enquiry, row) if row else None
+
+    def save_result(self, r):
+        values = _result_values(r)
+        with self._write() as c:
+            self._upsert(c, enquiry_results, values, "enquiry_id")
+
+    def get_result(self, eid):
+        with self._read() as c:
+            row = c.execute(select(enquiry_results).where(enquiry_results.c.enquiry_id == eid)).first()
+        return _model(EnquiryResult, row) if row else None
+
+    # -------------------------------------------------- memory
+    def notes_for(self, party_id):
+        return [_model(MemoryNote, r) for r in self._rows(memory_notes, _eq(memory_notes.c.party_id, party_id))]
+
+    def add_note(self, note):
+        with self._write() as c:
+            c.execute(memory_notes.insert().values(**_values(note)))
+            self._note_id(c, note.id)
+
+    # -------------------------------------------------- agent trace + approvals
+    def save_run(self, run):
+        with self._write() as c:
+            self._upsert(c, agent_runs, _values(run), "id")
+            self._note_id(c, run.id)
+
+    def list_runs(self):
+        runs = [_model(AgentRun, r) for r in self._rows(agent_runs)]  # saved order, then a stable sort:
+        return sorted(runs, key=lambda r: r.started_at, reverse=True)  # same order as InMemoryStore, exactly
+
+    def add_step(self, step):
+        values = _values(step)
+        values["payload"] = _json_checked(values["payload"])
+        with self._write() as c:
+            c.execute(agent_steps.insert().values(**values))
+
+    def steps_for(self, run_id):
+        return [_model(AgentStep, r) for r in self._rows(agent_steps, _eq(agent_steps.c.run_id, run_id))]
+
+    def add_approval(self, a):
+        """Insert-only. The UNIQUE id constraint decides atomically: a second insert with the same id (pending or
+        decided, from this or any other store instance) fails, its transaction rolls back, and the stored approval,
+        decision fields included, is unchanged. A revised message needs a new approval id."""
+        values = _values(a)
+        values["args"] = _json_checked(values["args"])
+        try:
+            with self._write() as c:
+                c.execute(approvals.insert().values(**values))
+                self._note_id(c, a.id)
+        except IntegrityError as e:
+            raise ValueError(f"approval {a.id} already exists; a revised message needs a new approval id") from e
+        return a.id
+
+    def get_approval(self, approval_id):
+        with self._read() as c:
+            row = c.execute(select(approvals).where(approvals.c.id == approval_id)).first()
+        return _approval_from_row(row) if row else None
+
+    def list_approvals(self, status=None):
+        where = () if status is None else (approvals.c.status == status_value(status),)
+        return [_approval_from_row(r) for r in self._rows(approvals, *where)]
+
+    def decide_approval(self, approval_id, status, by, note=None):
+        """One guarded UPDATE: only a pending approval moves, with all four decision fields at once. The winner
+        reads the decided row back in the same transaction, which commits before this returns."""
+        target = decision_target(status)
+        with self._write() as c:
+            moved = c.execute(update(approvals)
+                              .where(approvals.c.id == approval_id,
+                                     approvals.c.status == ApprovalStatus.pending.value)
+                              .values(status=target.value, decided_at=datetime.now(), decided_by=by,
+                                      owner_note=note)).rowcount
+            if moved != 1:
+                return None  # missing, or already decided by someone else
+            return _approval_from_row(c.execute(select(approvals).where(approvals.c.id == approval_id)).one())
+
+    def outbox_owner(self, text, run_id):
+        with self._write() as c:
+            c.execute(owner_outbox.insert().values(text=text, run_id=run_id, created_at=datetime.now()))
+
+    def owner_messages(self, limit=50):
+        if limit <= 0:
+            return []
+        with self._read() as c:
+            latest = c.execute(select(owner_outbox.c.text).order_by(owner_outbox.c.seq.desc()).limit(limit)).all()
+        return [r.text for r in reversed(latest)]
+
+    # -------------------------------------------------- seed
+    def seed(self, path: str | Path = SEED) -> None:
+        """Load the demo seed once. One transaction: all of it or none of it. Rows that already exist (same id,
+        product or settings row) are kept as they are, decisions included. A marker row makes a second call,
+        from this or any other store on the same database, a no-op. The counter row is locked first, so two
+        stores seeding at once queue (SQLite: BEGIN IMMEDIATE; PostgreSQL: SELECT ... FOR UPDATE).
+        Not loaded: price_history and deliveries (no protocol method reads them; InMemoryStore skips them too)."""
+        path = Path(path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        clean = lambda row: {k: v for k, v in row.items() if not k.startswith("_")}  # noqa: E731
+        seed_parties = [Party(**clean(p)) for p in data["parties"]]
+        seed_recipes = [Recipe(**r) for r in data["recipes"]]
+        seed_settings = Settings(**data["settings"])
+        seed_rates = [Rate(**clean(r)) for r in data["rates"]]
+        seed_freight = [FreightRate(**clean(f)) for f in data["freight_rates"]]
+        marker = f"seed:{path.name}"
+        with self._write() as c:
+            c.execute(select(id_counter.c.value).where(id_counter.c.name == COUNTER).with_for_update()).scalar_one()
+            if c.execute(select(meta.c.key).where(meta.c.key == marker)).first():
+                return
+            for p in seed_parties:
+                self._insert_ignore(c, parties, _values(p), "id")
+            for r in seed_recipes:
+                self._insert_ignore(c, recipes, _values(r), "product")
+            self._insert_ignore(c, settings_t, {"id": 1, **_values(seed_settings, exclude=("owner_phone",))}, "id")
+            self._seed_rates(c, seed_rates)
+            self._seed_freight(c, seed_freight)
+            c.execute(meta.insert().values(key=marker, value=datetime.now().isoformat()))
+
+    def _seed_rates(self, c: Connection, items: list[Rate]) -> None:
+        for r in items:
+            self._insert_rate(c, r)
+
+    def _seed_freight(self, c: Connection, items: list[FreightRate]) -> None:
+        for f in items:
+            self._insert_rate(c, f)

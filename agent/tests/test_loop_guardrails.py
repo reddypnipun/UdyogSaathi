@@ -43,7 +43,8 @@ def test_quote_below_walk_away_is_blocked_G5():
     s = store()
     s.add_enquiry(Enquiry(id="enq_x", buyer_id="b1", product="steel bracket", qty=500, created_at=datetime.now()))
     s.save_result(fake_result())
-    llm = FakeLLM([{"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "110"}}, {"text": "ok"}])
+    llm = FakeLLM([{"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
+                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "110"}}, {"text": "ok"}])
     run_agent(ev(EventKind.enquiry_created, enquiry_id="enq_x"), s, llm, build_registry())
     assert not s.approvals
     assert any(st.name == "G5" for st in s.steps if st.type == StepType.guardrail_block)
@@ -54,7 +55,8 @@ def test_quote_creates_approval_never_sends_G3():
     s.add_enquiry(Enquiry(id="enq_x", buyer_id="b1", product="steel bracket", qty=500, freight_payer="seller",
                           created_at=datetime.now()))
     s.save_result(fake_result())
-    llm = FakeLLM([{"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "120"}},
+    llm = FakeLLM([{"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
+                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "120"}},
                    {"text": "Quote ready for your approval"}])
     run = run_agent(ev(EventKind.enquiry_created, enquiry_id="enq_x"), s, llm, build_registry())
     assert run.status == "waiting_approval"

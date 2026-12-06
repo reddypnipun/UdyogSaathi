@@ -42,7 +42,6 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
         {"tool": "notify_owner", "input": {"text": "Pune Auto: 500 brackets at Rs 120 is GREEN. "
                                                    "Suggested Rs 124.20. Drafting quote at 120."}},
         {"tool": "draft_quote", "input": {"enquiry_id": enq, "price_per_piece": "120"}},
-        {"text": "Costed the enquiry and drafted a quote at Rs 120 for your approval."},
     ], extractions={"EnquiryDraft": [draft]})
     run = run_agent(buyer_event(), s, llm, build_registry())
 
@@ -56,6 +55,9 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
     assert a.args["price_per_piece"] == "120"
     assert len(s.owner_outbox) == 1 and "GREEN" in s.owner_outbox[0]
     assert sent == []  # nothing went to the buyer: only the owner's approval sends it
+    # closing line written in code, no Gemini turn after draft_quote
+    assert len(llm.calls) == 5
+    assert run.final_text == f"Waiting for your approval: quote to Pune Auto Components ({a.id})."
 
 
 def test_stage_rate_missing_fields_final_says_not_saved():
@@ -92,3 +94,35 @@ def test_final_text_unchanged_when_a_rate_was_staged_or_none_refused():
     assert final_text("done", [], False) == "done"
     assert final_text("done", ["missing: basis"], True) == "done"
     assert final_text("", ["missing: basis"], False) == "Rate NOT saved: missing: basis."
+
+
+# ---------------------------------------------------------------- create_enquiry gets what extract_enquiry read
+def test_create_enquiry_fills_buyer_price_the_model_left_out():
+    """Found live: extract_enquiry read buyer_price 120, create_enquiry was called without it."""
+    s = _seeded_store()
+    draft = EnquiryDraft(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
+    llm = LazyLLM([
+        {"tool": "extract_enquiry", "input": {"text": BUYER_MSG}},
+        {"tool": "create_enquiry", "input": {"product": "MS brackets", "qty": 500, "place": "Pune",
+                                             "freight_payer": "buyer", "spec": None}},  # no buyer_price
+        {"tool": "cost_enquiry", "input": {"enquiry_id": lambda: next(iter(s.enquiries))}},
+        {"text": "costed"}], extractions={"EnquiryDraft": [draft]})
+    run = run_agent(buyer_event(), s, llm, build_registry())
+    (e,) = s.enquiries.values()
+    assert e.buyer_price == D("120") and e.spec is None
+    assert s.get_result(e.id).light_at_buyer_price is not None  # costed at the buyer's price
+    (call,) = [st for st in s.steps if st.run_id == run.id and st.name == "create_enquiry"
+               and st.type == StepType.tool_call]
+    assert call.payload["filled_from_extract_enquiry"] == ["buyer_price"]
+
+
+def test_fill_keeps_model_values_and_needs_an_extract_in_this_run():
+    from agent.loop import fill_enquiry_args
+    draft = {"product": "MS brackets", "qty": 500, "place": "Pune", "freight_payer": "buyer",
+             "buyer_price": "120", "spec": None, "deadline": None, "missing_fields": []}
+    args = {"product": "MS bracket", "qty": 400, "place": "Pune"}
+    out, filled = fill_enquiry_args("create_enquiry", args, [draft])
+    assert out == {**args, "freight_payer": "buyer", "buyer_price": "120"} and filled == ["buyer_price", "freight_payer"]
+    assert "spec" not in out  # the draft had no spec either: nothing invented
+    assert fill_enquiry_args("create_enquiry", args, []) == (args, [])  # e.g. an owner message, no extract
+    assert fill_enquiry_args("cost_enquiry", {"enquiry_id": "x"}, [draft]) == ({"enquiry_id": "x"}, [])

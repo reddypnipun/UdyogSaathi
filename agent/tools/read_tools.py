@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field
 
 from agent.registry import ToolContext, ToolSpec
-from shared.models import EnquiryDraft, QuoteDraft, RawInput, ToolResult
+from shared.models import Channel, EnquiryDraft, QuoteDraft, RawInput, ToolResult
 
 log = logging.getLogger(__name__)
 PROMPTS = Path(__file__).parent.parent / "prompts"
@@ -94,6 +94,18 @@ def message_date(ctx: ToolContext) -> Optional[date]:
     return (when.astimezone(IST) if when.tzinfo else when).date()
 
 
+def is_written(ctx: ToolContext) -> Optional[bool]:
+    """Whether the message being handled was written (text, photo, dashboard) or spoken (voice note), from its
+    RawInput channel. None if the event has no stored message: then the extract model's value stays.
+    The extract model only sees the text, so it cannot know; found live: a voice transcript came back is_written=true."""
+    raw_id = getattr(ctx.event, "raw_input_id", None)
+    store = getattr(ctx, "store", None)
+    raw = store.get_raw_input(raw_id) if raw_id and store is not None else None
+    if raw is None:
+        return None
+    return raw.channel != Channel.voice
+
+
 def quote_input(party_kind: str, text: str, msg_date: Optional[date]) -> str:
     """The exact text given to the extract model: header lines, a blank line, then the message."""
     head = f"party_kind: {party_kind}"
@@ -107,6 +119,8 @@ def extract_quote(args: ExtractIn, ctx: ToolContext) -> ToolResult:
     draft: QuoteDraft = ctx.llm.extract(QuoteDraft, system,
                                         quote_input(args.party_kind, args.text, message_date(ctx)))
     draft.raw_input_id = ctx.event.raw_input_id
+    if (written := is_written(ctx)) is not None:
+        draft.is_written = written
     # Deterministic completeness check (never trust the model to list what it missed)
     required = ["material", "rate", "unit", "basis"] if draft.party_kind == "supplier" else ["rate", "route_to"]
     missing = sorted(set(draft.missing_fields) | {f for f in required if getattr(draft, f) in (None, "")})

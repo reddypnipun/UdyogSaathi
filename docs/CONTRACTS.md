@@ -27,7 +27,76 @@ Worked example: p=120, floor 15%, cushion 2 -> green up to W=99.60, amber to 102
 
 ## 3. Agent store - `agent/store.py` (Tarang implements SqlStore)
 `AgentStore` protocol: parties, raw inputs, rates, freight, recipes, settings, enquiries, results, notes, runs, steps,
-approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementation and the test double.
+approvals, `outbox_owner`, `new_id`. Two implementations: `InMemoryStore` (reference, tests, evals, offline demo) and
+`SqlStore` (`api/store_sql.py`, SQLAlchemy 2.0: SQLite file locally, PostgreSQL later). The running app uses
+InMemoryStore until T3.1 switches `api/deps.get_store()`. The API and agent use protocol methods only.
+
+Reads and writes added in T2.3 (ordering is part of the contract):
+- `list_parties() -> Party[]`: in the order stored (seed order).
+- `save_raw_input(raw)`: insert, or replace the input with the same id in place (it keeps its position in
+  `recent_messages`). Inbound messages are saved once, with the fake transcript when there is one; `transcribe_voice`
+  saves the real transcript through it.
+- `list_runs() -> AgentRun[]`: newest first by `started_at`; equal times keep the order saved. `save_run` replaces the
+  run with the same id (a run is saved at its start and again at its end).
+- `steps_for(run_id) -> AgentStep[]`: one run's steps in the order added.
+- `add_approval(a) -> id` is **insert-only**: an id that is already stored (pending or decided) raises `ValueError`
+  and the stored approval, decision fields included, stays exactly as it was. The check is atomic (SqlStore: the
+  UNIQUE id constraint, the failed insert rolls back; InMemoryStore: the approval lock). A revised message is a new
+  approval with a new id (`new_id("appr")`). Stores keep their own copy and return copies, so changing the object
+  passed in or any returned approval never changes the stored preview, recipient or args; only `decide_approval`
+  changes an approval, and only its four decision fields. So the text G7 checks is the text that is sent.
+- `get_approval(id) -> ApprovalRequest | None`; `list_approvals(status=None) -> ApprovalRequest[]`: oldest first;
+  `None` = all; an unknown status = `[]`.
+- `decide_approval(id, status, by, note=None) -> ApprovalRequest | None`: atomic `pending -> approved | rejected`,
+  writing `status`, `decided_at`, `decided_by`, `owner_note` together. Returns the stored, decided record to the one
+  caller that moved it, `None` when the approval is missing or no longer pending (HTTP 409). Any other target status
+  is a `ValueError`. SqlStore: `UPDATE approvals SET ... WHERE id=:id AND status='pending'`, committed before it
+  returns; InMemoryStore: one store lock around the check and the change.
+- `owner_messages(limit=50) -> str[]`: the last `limit` owner messages, oldest first (`limit <= 0` = `[]`).
+  `outbox_owner(text, run_id)` is unchanged; SqlStore keeps the `run_id` with each message.
+- `save_settings(settings)`: stores the business settings; `settings.owner_phone` is ignored.
+
+Owner identity: the owner's number is configuration (`OWNER_PHONE`, passed to the store at start-up), never stored
+data. `settings().owner_phone` is that number; `save_settings` cannot change it; SqlStore has no owner column.
+
+Free-form values: `ApprovalRequest.args` and `AgentStep.payload` hold JSON values only (str, int, float, bool, null,
+list, object). Money goes in as a string (`"126.73"`). SqlStore refuses anything else (Decimal, datetime, NaN) with
+`TypeError` instead of converting it.
+
+Returned objects: approvals are copies in both stores. For other models InMemoryStore returns its live objects and
+SqlStore returns copies. Change stored data only through store methods; changing a returned object is not a write.
+
+Storage (SqlStore): one table per stored model plus `rate_ids` (one id = one rate, material or freight), `id_counter`
+and `meta` (seed marker). Money and weights: `NUMERIC` without precision on PostgreSQL, the Decimal's text on SQLite
+(SQLite's own NUMERIC is floating point); exact both ways. Timestamps: ISO-8601 text (naive and timezone-aware values
+come back exactly). Ids: one counter, `prefix_N` like InMemoryStore; an id ending in `_N` that is stored moves the
+counter past N, so generated ids never repeat. `seed()` loads `engine/seed/steel_brackets.json` once, in one
+transaction, never overwriting a row (`price_history` and `deliveries` are not loaded, as in InMemoryStore). Schema:
+`create_all`, no migrations (a schema change means reset and reseed). Each method is one short transaction; nothing is
+held across a send or an agent run. PostgreSQL support is checked offline only (compiled schema and statements),
+not against a live server yet.
+
+Tests: `api/tests/test_store_contract.py` runs every protocol method on both stores; `api/tests/test_store_flows.py`
+runs the app flows (webhook/simulate, agent runs, read-backs, buttons, approvals and send failures, settings,
+end-to-end costing) on both; `api/tests/test_store_sql.py` covers SqlStore persistence, concurrency across store
+instances and processes, rollback and the database rules. Older tests that inspect InMemoryStore internals stay
+InMemory-only.
+
+Rate decisions (Rate and FreightRate): awaiting (`confirmed_by_owner` and `rejected_by_owner` both false), confirmed,
+or rejected; both true is invalid (model validator). Only an awaiting rate changes. Rejected rates stay stored for the
+record and are never costed. A newer quote replaces an older one only once confirmed, so rejecting it leaves the older
+confirmed quote in use under the usual validity rules.
+- `rates_for(material, include_unconfirmed=False, include_rejected=False)`, `freight_rates(include_unconfirmed=False,
+  include_rejected=False)`: default = confirmed only (what costing uses); the flags add awaiting / rejected rates.
+- `get_rate(rate_id) -> Rate | FreightRate | None` (material or freight, any state).
+- `decide_rate(rate_id, confirm) -> confirmed | rejected | already_confirmed | already_rejected | conflict | not_found`:
+  atomic check-and-set. Repeat = `already_*` (no change), opposite = `conflict` (no change). SqlStore: one
+  `UPDATE ... WHERE id=:id AND NOT confirmed_by_owner AND NOT rejected_by_owner` (1 row = won, 0 = re-read to classify).
+- Database rule (SqlStore): `CHECK (NOT (confirmed_by_owner AND rejected_by_owner))` on `rates` and `freight_rates`,
+  so even a direct database write cannot store both. `add_rate` refuses such a rate (`ValueError`) in both stores,
+  also when it was built with `model_construct` (no validator), before taking an id.
+- A rate id names one rate: SqlStore refuses a second rate (material or freight) with an id already used
+  (`ValueError`); InMemoryStore would keep both, and `get_rate` would return the first.
 
 ## 4. Tools (name -> owner -> side effect)
 | Tool | Owner | Side effect | Approval |
@@ -51,21 +120,29 @@ approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementa
 | Method + path | Returns | Ready |
 |---|---|---|
 | GET /health | {ok, time} | Day 1 |
-| GET /rates?material=&include_unconfirmed= | Rate[] + `party_name`, `landed_per_kg` (engine, null if Missing), `reliability`, `stale` (T2.4) | Day 1 (seed) |
-| POST /rates/{id}/confirm | {ok} | Day 2 |
+| GET /rates?material=&include_unconfirmed=&include_rejected= | Rate[] (incl. `rejected_by_owner`) + `party_name`, `landed_per_kg` (engine, null if Missing), `reliability`, `stale` (T2.4). `include_rejected` defaults to false: rejected rates are hidden unless asked for | Day 1 (seed) |
+| POST /rates/{id}/confirm | {ok}; 200 also when already confirmed, 409 if rejected, 404 unknown | Day 2 |
+| POST /rates/{id}/reject | {ok}; 200 also when already rejected, 409 if confirmed, 404 unknown. A new rejection starts one agent run that asks the owner what was wrong | T2.2 |
 | GET /parties | Party[] (no phone) | Day 1 |
 | POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id} | Day 2 |
 | GET /enquiries/{id}/result | EnquiryResult (mock until Day 3) | Day 1 mock / Day 3 real |
 | GET /enquiries/{id}/price?p= | PricePoint | Day 3 |
 | GET /approvals?status=pending | ApprovalRequest[] | Day 2 |
-| POST /approvals/{id}/decide {approved, note} | {ok, status, sent} | Day 2 |
+| POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 G7 block (checked on the stored preview before the approval is claimed; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
 | GET /runs | AgentRun[] newest first | Day 2 |
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
-| GET/PUT /settings | Settings | Day 3 |
+| GET/PUT /settings | Settings with `owner_phone` masked (last 4 digits, "" if none). PUT never changes `owner_phone`: the configured owner number (`OWNER_PHONE`) is kept, so sending the masked GET body back is safe. PUT saves through `save_settings` (SqlStore: survives a restart) | Day 3 |
 | GET /market?symbol= | {symbol, rate, unit, currency, as_of, rs_per_kg or null, note; when converted also inr_per_<currency>, fx_source} (503 if not configured) | Day 2 |
 | POST /simulate/message {from_phone, text?, media_id?} | {raw_input_id, run_id, status} | Day 2 |
+| GET /simulate/outbox | `[{seq, at, to (masked), kind: "text"/"buttons", body, buttons: [{id, title}]}]`, dry-run sends only, oldest first, at most 200. 404 unless `SIMULATE_ENABLED=1` and dry run (`WHATSAPP_DRY_RUN` not "0"). Local and demo use only: the flags are not authentication | T2.2 |
 | GET/POST /webhook/whatsapp | Meta webhook | Day 1-2 |
 
 ## 6. WhatsApp button ids (deterministic, no LLM, owner only)
-`confirm_rate:<rate_id>`, `approve:<approval_id>`, `reject:<approval_id>`.
+`confirm_rate:<rate_id>`, `reject_rate:<rate_id>`, `approve:<approval_id>`, `reject:<approval_id>`. Each rate read-back has
+Confirm (`confirm_rate:`) and Wrong (`reject_rate:`) for that exact rate; both use `decide_rate`. A new rejection, once
+stored, sends the agent one `owner_message` event (rate id, party, material or route; no figures). A failed or uncertain
+send after a WhatsApp Approve gets one plain owner message with the same explanation as the 502.
+
+Owner identity: `owner_phone` comes from `OWNER_PHONE` at start-up and is used in full only inside the API (owner-only
+buttons, owner notifications). The API is local-only; none of this is authentication.

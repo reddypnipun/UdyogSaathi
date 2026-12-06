@@ -72,6 +72,61 @@ def check_staged_draft(name: str, args: dict, extracted: list[dict]) -> guardrai
                                    "if extract_quote failed, tell the owner instead")
 
 
+ENQUIRY_FIELDS = ("product", "qty", "place", "freight_payer", "buyer_price", "spec")  # create_enquiry's inputs
+
+
+def fill_enquiry_args(name: str, args: dict, drafts: list[dict]) -> tuple[dict, list[str]]:
+    """create_enquiry: any field the model left out (or sent as null) is taken from the EnquiryDraft that
+    extract_enquiry returned in this run (the latest one). A value the model did send is kept. Found live:
+    extract_enquiry read buyer_price 120 and the model called create_enquiry without it."""
+    if name != "create_enquiry" or not drafts:
+        return args, []
+    filled = {k: drafts[-1][k] for k in ENQUIRY_FIELDS if args.get(k) is None and drafts[-1].get(k) is not None}
+    return ({**args, **filled}, sorted(filled)) if filled else (args, [])
+
+
+def check_owner_told(name: str, notified: bool) -> guardrails.Block | None:
+    """G13: draft_quote only after notify_owner ran in this run, so the owner hears the light, suggested price and
+    reason before a quote waits for approval. Found live: flash-lite went cost_enquiry -> draft_quote, skipping it."""
+    if name != "draft_quote" or notified:
+        return None
+    return guardrails.Block("G13", "tell the owner first: notify_owner with the light at the buyer's price, "
+                                   "the suggested price and the main reason, then draft_quote")
+
+
+def llm_error_summary(e: Exception) -> str:
+    """Trace line for a failed Gemini call: type and HTTP status (google-genai APIError.code), never the message
+    (it can echo request content). Found live: ServerError alone did not say 504 timeout vs 503 overload."""
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    return f"LLM call failed: {type(e).__name__}" + (f" {code}" if code else "")
+
+
+def busy_message(staged_rate_ids: list[str]) -> str:
+    """What the owner hears when the LLM fails. A rate staged earlier in the run is still waiting: say so, because
+    the read-back that would have asked them to confirm it was never sent."""
+    msg = "I could not process the last message (AI service busy). Please look at it on the dashboard."
+    if staged_rate_ids:
+        msg += f" A rate from it is saved and waiting for your confirmation there ({', '.join(staged_rate_ids)})."
+    return msg
+
+
+def describe_approval(store, tool: str, args: dict, approval_id: str) -> str:
+    """'quote to Pune Auto Components (appr_9)'. No price: the exact text is on the approval preview."""
+    if tool == "draft_quote":
+        e = store.get_enquiry(args.get("enquiry_id", ""))
+        buyer = store.get_party(e.buyer_id) if e and e.buyer_id else None
+        return f"quote to {buyer.name if buyer else 'the buyer'} ({approval_id})"
+    if tool == "request_rates":
+        return f"rate request ({approval_id})"
+    return f"{tool.replace('_', ' ')} ({approval_id})"
+
+
+def approval_summary(approvals: list[str]) -> str:
+    """Closing line written in code once the run waits for approval (no extra Gemini turn: faster, and found
+    live that turn could fail after the quote was already drafted)."""
+    return "Waiting for your approval: " + "; ".join(approvals) + "."
+
+
 def final_text(text: str, stage_refused: list[str], staged: bool) -> str:
     """The run's final message. If stage_rate refused every draft in this run, say plainly that NO rate was saved,
     whatever the model wrote (it may claim the rate was filed). Reasons are the tool errors, e.g. "missing: gst_mode"."""
@@ -106,6 +161,10 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
     extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
     stage_refused: list[str] = []  # why stage_rate refused a draft in this run (missing fields, G12, ...)
     staged = False  # stage_rate saved a rate in this run
+    staged_rate_ids: list[str] = []
+    notified = False  # notify_owner succeeded in this run (G13)
+    approvals: list[str] = []  # what waits for the owner, for the closing line
+    enquiry_drafts: list[dict] = []  # EnquiryDrafts extract_enquiry returned in this run (fill create_enquiry)
 
     for _ in range(guardrails.MAX_STEPS):
         try:
@@ -113,9 +172,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         except Exception as e:  # noqa: BLE001 - quota (429), overload, network: end the run, tell the owner
             # Found live: a 429 escaped run_agent, the run stayed "running" and the owner heard nothing.
             run.status = "error"
-            step(StepType.error, f"LLM call failed: {type(e).__name__}"[:300], name="llm")
-            store.outbox_owner("I could not process the last message (AI service busy). "
-                               "Please look at it on the dashboard.", run.id)
+            step(StepType.error, llm_error_summary(e)[:300], name="llm")
+            store.outbox_owner(busy_message(staged_rate_ids), run.id)
             break
         run.steps += 1
         run.input_tokens += turn.input_tokens
@@ -136,11 +194,15 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         messages.append({"role": "assistant", "content": turn.content})
         results = []
         for use in turn.tool_uses:  # parallel calls: run all, return all results in ONE user message
+            use = dict(use)
+            use["input"], filled = fill_enquiry_args(use["name"], use["input"] or {}, enquiry_drafts)
+            payload = {"input": use["input"]} | ({"filled_from_extract_enquiry": filled} if filled else {})
             step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
-                 name=use["name"], payload={"input": use["input"]})
+                 name=use["name"], payload=payload)
             block = (guardrails.before_tool(use["name"], use["input"], allowed)
                      or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts))
-                     or check_staged_draft(use["name"], use["input"], extracted))
+                     or check_staged_draft(use["name"], use["input"], extracted)
+                     or check_owner_told(use["name"], notified))
             if block:
                 res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
                 step(StepType.guardrail_block, block.reason, name=block.guardrail)
@@ -150,17 +212,24 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                     _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
                     if use["name"] == "extract_quote" and isinstance(res.data, dict):
                         extracted.append(res.data)
+                    if use["name"] == "extract_enquiry" and isinstance(res.data, dict):
+                        enquiry_drafts.append(res.data)
+                    if use["name"] == "notify_owner":
+                        notified = True
                     if use["name"] == "transcribe_voice" and isinstance(res.data, dict) and res.data.get("transcript"):
                         transcripts.append(res.data["transcript"])
                 if res.error and res.error.startswith("[G"):
                     step(StepType.guardrail_block, res.error, name=res.error[1:4].strip("]"))
                 if res.pending_approval_id:
                     run.status = "waiting_approval"
+                    approvals.append(describe_approval(store, use["name"], use["input"], res.pending_approval_id))
                     step(StepType.approval_requested, f"waiting for owner: {res.pending_approval_id}",
                          payload={"approval_id": res.pending_approval_id})
             if use["name"] == "stage_rate":
                 if res.ok:
                     staged = True
+                    if isinstance(res.data, dict) and res.data.get("rate_id"):
+                        staged_rate_ids.append(res.data["rate_id"])
                 else:
                     stage_refused.append(res.error or "refused")
             step(StepType.tool_result, (res.error or json.dumps(res.data, default=str))[:300],
@@ -168,6 +237,12 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
             results.append({"type": "tool_result", "tool_use_id": use["id"],
                             "content": res.model_dump_json(), "is_error": not res.ok})
         messages.append({"role": "user", "content": results})
+
+        if run.status == "waiting_approval":
+            # The external action is drafted and the owner was told: close in code, no extra Gemini turn.
+            run.final_text = final_text(approval_summary(approvals), stage_refused, staged)
+            step(StepType.final, run.final_text[:300])
+            break
 
         if run.input_tokens + run.output_tokens > guardrails.MAX_TOKENS_PER_RUN:
             run.status = "budget_exceeded"
