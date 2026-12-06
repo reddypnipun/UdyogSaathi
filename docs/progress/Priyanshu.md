@@ -1,7 +1,7 @@
 # Priyanshu: progress
 
-Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 (Y3.1-Y3.3 built and checked against the local API; Day 2 is on branch
-`priyanshu/Y2-live-approvals`, PR #6).
+Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 evening (Day 2 merged into `main`; Day 2 + Day 3 screens checked live against
+`main` after Tarang's T2.4 live routes, PR #15).
 
 ## Done
 - DONE Day 1 merged into `main` (PR #3).
@@ -44,19 +44,26 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 (Y3.1-Y3.3 built and checked
   body unchanged; the API's 422 message is shown as is. Checked: floor 70% -> "floor_pct must be between 0 and 60%";
   floor 18% -> the costing light at Rs 120 turns red (Do not quote).
   Verified: `npm run lint` and `npm run build` pass; all three screens checked in a browser with mocks on and off.
+- DONE Live check, Day 2 + Day 3 (branch `priyanshu/Y3-enquiry-costing` with `main` at 0afb9b6, USE_FAKE_LLM=1,
+  the three `scripts/offline_demo.py` stories run on the API's own store). `pytest -q agent api engine`: 344 passed.
+  - Agent activity: runs, steps and owner chat from the real routes; guardrail block (G1) and "Waiting for owner".
+  - Approvals: the real quote preview; Approve -> "Sent to Pune Auto Components", card gone.
+  - Rate book: party_name, landed Rs/kg, reliability and Stale now come from GET /rates; Confirm works.
+  - Enquiry -> costing after confirming Sharma's voice-note rate: W 101.38, walk-away 119.27, suggested 126.73,
+    stretch 135.17, amber at Rs 120 (the N3.3 demo numbers). Slider: Rs 127 -> Go.
+  - Settings: cushion 15% -> the API's 422 message; floor 14% saved -> light at Rs 120 still amber (correct for W
+    101.38: green needs W <= 100.80).
+  Fixes made in this check: long tool results in the timeline fold to 3 lines with "Show all"; the Rate book no
+  longer gives "Best" to a supplier's older quote that a newer confirmed quote replaced (shown as "Older quote,
+  replaced by a newer one", same rule as engine latest_per_supplier).
 
 ## In progress
 
 ## Blocked (needs a person, data or an account)
 - No mock file exists for /runs, /owner/outbox, /parties. Temporary mocks are in `web/src/lib/mock-extra.ts`
   (shapes from shared/models.py). Nipun: OK to add them to web/mock as a `contract` PR?
-- Tarang: live GET /rates is still the plain Rate (no party_name, landed_per_kg, reliability, stale). The Rate book
-  falls back to /parties for name/city/reliability, shows "not given" for landed cost, and cannot show Stale or the
-  Best badge until these come from the API. (No maths in the browser, so it does not compute them.)
-- GET /market: the card now uses the real shape from Nipun's `nipun/market-prices-gemini-docs` branch
-  (`{symbol, rate, unit, currency, as_of, source, rs_per_kg | null, note, not_converted?}`). That branch is not on
-  `main` yet, so until it merges the live API answers 404 and the card stays hidden (same as 503). It needs Tarang's
-  COMMODITY_PRICE_API_KEY (T2.5) to show real numbers. Its mock is in `web/src/lib/mock-extra.ts`.
+- GET /market: route and card shapes match (`agent/tools/market_tools.py`). Without COMMODITY_PRICE_API_KEY the API
+  answers 503 and the card hides, which is what I saw. Real numbers need Tarang's key in `.env` (T2.5).
 - Temporary mocks in mock-extra.ts (no web/mock file yet): one unconfirmed rate (rate_9, Bharat Steel Udyog) so the Confirm
   button can be shown, and the /rates/{id}/confirm mock.
 - Temporary Day 3 mocks in `web/src/lib/mock-costing.ts` (no web/mock file yet): POST /enquiries, GET
@@ -72,6 +79,12 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 (Y3.1-Y3.3 built and checked
 - Nipun/Tarang: changing Settings changes the light from /price at once, but the stored result's floor /
   suggested / stretch chips keep the old prices until the enquiry is costed again. Re-cost on PUT /settings?
 - No GET /enquiries list route, so the Enquiries page shows only the New enquiry form.
+- Tarang: after Approve, the run on Agent activity still says "Waiting for approval" (the approval is approved and
+  sent, but AgentRun.status is not updated).
+- Tarang: GET /rates could send a `replaced` flag (engine latest_per_supplier) so the Rate book does not repeat
+  the rule.
+- Nipun: engine labels use ids, e.g. "steel (s_sharma, Rs 84.20/kg delivered)" and "ask s_sharma for a firm
+  written rate". The screen shows them as given; party names would read better on the costing page.
 
 ## Next step (for me or my Claude)
 - Y3.4 integration run: drive the screen in the full run, note confusing labels and slow updates, fix the top 3.
