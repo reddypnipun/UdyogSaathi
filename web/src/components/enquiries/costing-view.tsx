@@ -172,7 +172,10 @@ function Costing({ result, supplierName }: { result: EnquiryResult; supplierName
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-lg">Why, and what you can do</CardTitle>
+            {/* Reasons and options come with the costing at the buyer's price; the slider does not change them. */}
+            <CardTitle className="text-lg">
+              {buyer ? `Why, at the buyer's price (${rs(buyer.price)})` : "Why, and what you can do"}
+            </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
             <BulletList title="Reasons" items={result.reasons} empty="No concerns." />
