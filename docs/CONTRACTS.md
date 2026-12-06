@@ -29,6 +29,17 @@ Worked example: p=120, floor 15%, cushion 2 -> green up to W=99.60, amber to 102
 `AgentStore` protocol: parties, raw inputs, rates, freight, recipes, settings, enquiries, results, notes, runs, steps,
 approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementation and the test double.
 
+Rate decisions (Rate and FreightRate): awaiting (`confirmed_by_owner` and `rejected_by_owner` both false), confirmed,
+or rejected; both true is invalid (model validator). Only an awaiting rate changes. Rejected rates stay stored for the
+record and are never costed. A newer quote replaces an older one only once confirmed, so rejecting it leaves the older
+confirmed quote in use under the usual validity rules.
+- `rates_for(material, include_unconfirmed=False, include_rejected=False)`, `freight_rates(include_unconfirmed=False,
+  include_rejected=False)`: default = confirmed only (what costing uses); the flags add awaiting / rejected rates.
+- `get_rate(rate_id) -> Rate | FreightRate | None` (material or freight, any state).
+- `decide_rate(rate_id, confirm) -> confirmed | rejected | already_confirmed | already_rejected | conflict | not_found`:
+  atomic check-and-set. Repeat = `already_*` (no change), opposite = `conflict` (no change). SqlStore: one
+  `UPDATE ... WHERE id=:id AND NOT confirmed_by_owner AND NOT rejected_by_owner` (1 row = won, 0 = re-read to classify).
+
 ## 4. Tools (name -> owner -> side effect)
 | Tool | Owner | Side effect | Approval |
 |---|---|---|---|
@@ -51,21 +62,29 @@ approvals, `outbox_owner`, `new_id`. `InMemoryStore` is the reference implementa
 | Method + path | Returns | Ready |
 |---|---|---|
 | GET /health | {ok, time} | Day 1 |
-| GET /rates?material=&include_unconfirmed= | Rate[] + `party_name`, `landed_per_kg` (engine, null if Missing), `reliability`, `stale` (T2.4) | Day 1 (seed) |
-| POST /rates/{id}/confirm | {ok} | Day 2 |
+| GET /rates?material=&include_unconfirmed=&include_rejected= | Rate[] (incl. `rejected_by_owner`) + `party_name`, `landed_per_kg` (engine, null if Missing), `reliability`, `stale` (T2.4). `include_rejected` defaults to false: rejected rates are hidden unless asked for | Day 1 (seed) |
+| POST /rates/{id}/confirm | {ok}; 200 also when already confirmed, 409 if rejected, 404 unknown | Day 2 |
+| POST /rates/{id}/reject | {ok}; 200 also when already rejected, 409 if confirmed, 404 unknown. A new rejection starts one agent run that asks the owner what was wrong | T2.2 |
 | GET /parties | Party[] (no phone) | Day 1 |
 | POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id} | Day 2 |
 | GET /enquiries/{id}/result | EnquiryResult (mock until Day 3) | Day 1 mock / Day 3 real |
 | GET /enquiries/{id}/price?p= | PricePoint | Day 3 |
 | GET /approvals?status=pending | ApprovalRequest[] | Day 2 |
-| POST /approvals/{id}/decide {approved, note} | {ok, status, sent} | Day 2 |
+| POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending, 422 G7 block, **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
 | GET /runs | AgentRun[] newest first | Day 2 |
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
-| GET/PUT /settings | Settings | Day 3 |
+| GET/PUT /settings | Settings with `owner_phone` masked (last 4 digits, "" if none). PUT never changes `owner_phone`: the stored number is kept, so sending the masked GET body back is safe | Day 3 |
 | GET /market?symbol= | {symbol, rate, unit, currency, as_of, rs_per_kg or null, note; when converted also inr_per_<currency>, fx_source} (503 if not configured) | Day 2 |
 | POST /simulate/message {from_phone, text?, media_id?} | {raw_input_id, run_id, status} | Day 2 |
+| GET /simulate/outbox | `[{seq, at, to (masked), kind: "text"/"buttons", body, buttons: [{id, title}]}]`, dry-run sends only, oldest first, at most 200. 404 unless `SIMULATE_ENABLED=1` and dry run (`WHATSAPP_DRY_RUN` not "0"). Local and demo use only: the flags are not authentication | T2.2 |
 | GET/POST /webhook/whatsapp | Meta webhook | Day 1-2 |
 
 ## 6. WhatsApp button ids (deterministic, no LLM, owner only)
-`confirm_rate:<rate_id>`, `approve:<approval_id>`, `reject:<approval_id>`.
+`confirm_rate:<rate_id>`, `reject_rate:<rate_id>`, `approve:<approval_id>`, `reject:<approval_id>`. Each rate read-back has
+Confirm (`confirm_rate:`) and Wrong (`reject_rate:`) for that exact rate; both use `decide_rate`. A new rejection, once
+stored, sends the agent one `owner_message` event (rate id, party, material or route; no figures). A failed or uncertain
+send after a WhatsApp Approve gets one plain owner message with the same explanation as the 502.
+
+Owner identity: `owner_phone` comes from `OWNER_PHONE` at start-up and is used in full only inside the API (owner-only
+buttons, owner notifications). The API is local-only; none of this is authentication.

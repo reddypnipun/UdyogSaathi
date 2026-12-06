@@ -2,7 +2,10 @@
 
 GET  /webhook/whatsapp  verification handshake (hub.challenge)
 POST /webhook/whatsapp  inbound text / audio / button replies (T1.4: signed, deduplicated, processed in background)
-send_text(to, body)     outbound (only called by approvals.py and notify_owner delivery)
+send_text(to, body)     outbound text: approvals.py (to parties, after approval) and owner notifications
+send_buttons(to, body, buttons)  outbound reply buttons, owner notifications only
+deliver_run_notifications(...)   after each agent run (api.deps.process_event): owner messages, rate read-backs,
+                                 new pending approvals -> OWNER_PHONE
 Docs: developers.facebook.com/docs/whatsapp/cloud-api (check the current Graph API version on Day 1).
 
 Inbound webhook (T1.4):
@@ -45,12 +48,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
 import re
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -59,7 +63,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Request, Response
 from fastapi.responses import JSONResponse
 
-from shared.models import AgentEvent, Channel, EventKind, RawInput
+from shared.models import AgentEvent, ApprovalStatus, Basis, Channel, EventKind, FreightRate, RawInput
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -272,8 +276,34 @@ def handle_inbound(from_phone: str, text: str | None, media_id: str | None, chan
     return {"raw_input_id": raw.id, "run_id": run.id, "status": run.status}
 
 
+def decide_rate(rate_id: str, confirm: bool) -> str:
+    """The owner's decision on a staged rate (dashboard route or WhatsApp button; callers check it is the owner).
+    One atomic store step (AgentStore.decide_rate). Only a NEW rejection, once stored, starts one agent run that asks
+    the owner what was wrong; repeats, conflicts and unknown ids change nothing and start nothing."""
+    from api.deps import get_store, process_event
+    s = get_store()
+    outcome = s.decide_rate(rate_id, confirm)
+    if outcome != "rejected":
+        if outcome in ("conflict", "not_found"):
+            log.info("rate decision refused: %s", outcome)
+        return outcome
+    r = s.get_rate(rate_id)
+    party = s.get_party(r.party_id) if r else None
+    what = (f"freight {r.route_from} to {r.route_to}" if isinstance(r, FreightRate) else r.material) if r else "rate"
+    # no prices or quantities here: the agent must not re-read figures from this text
+    text = (f"[button] The owner tapped Wrong on the read-back of rate {rate_id} "
+            f"({party.name if party else 'unknown party'}, {what}). It is rejected and will never be used. "
+            "Ask the owner what was wrong; do not stage it again.")
+    try:  # best effort: the rejection is already stored and stands; no retry
+        process_event(AgentEvent(id=s.new_id("ev"), kind=EventKind.owner_message, party_id=None, text=text,
+                                 created_at=datetime.now()))
+    except Exception as e:  # noqa: BLE001 - type only: the message may hold phone numbers or event text
+        log.error("rate %s rejected; the follow-up agent run failed (%s)", rate_id, type(e).__name__)
+    return outcome
+
+
 def handle_button(from_phone: str, button_id: str):
-    """Deterministic, no LLM: confirm_rate:<id>, approve:<approval_id>, reject:<approval_id>."""
+    """Deterministic, no LLM: confirm_rate:<id>, reject_rate:<id>, approve:<approval_id>, reject:<approval_id>."""
     from api.approvals import decide
     from api.deps import get_store
     s = get_store()
@@ -281,12 +311,22 @@ def handle_button(from_phone: str, button_id: str):
         log.warning("button reply from non-owner %s ignored", mask_phone(from_phone))
         return  # only the owner can confirm or approve
     action, _, ident = button_id.partition(":")
-    if action == "confirm_rate":
-        for r in s.rates + s.freight:
-            if r.id == ident:
-                r.confirmed_by_owner = True
+    if action in ("confirm_rate", "reject_rate"):
+        decide_rate(ident, confirm=action == "confirm_rate")
     elif action in ("approve", "reject"):
-        decide(ident, approved=action == "approve", by="owner_whatsapp")
+        from fastapi import HTTPException
+        try:
+            decide(ident, approved=action == "approve", by="owner_whatsapp")
+        except HTTPException as e:
+            if e.status_code != 502:
+                raise  # 409 / 422: unchanged (logged by the webhook task)
+            # The approval stands and nothing is resent; on WhatsApp nobody sees the 502, so tell the owner once.
+            # One attempt only: if this fails too, it is logged and nothing else is sent (no retry, no loop).
+            try:
+                send_text(from_phone, str(e.detail))  # the owner, already checked above; detail has no body/phone
+            except Exception as err:  # noqa: BLE001
+                log.warning("approval %s send failure: the owner could not be told (%s)", ident,
+                            type(err).__name__)
 
 
 # ---------------------------------------------------------------- voice-note media (T2.1)
@@ -441,7 +481,7 @@ def _fetch(client: httpx.Client, url: str, token: str, stage: str, read) -> byte
     raise MediaError(failure)
 
 
-def _read_body(r: httpx.Response, stage: str, limit: int) -> bytes:
+def _read_body(r: httpx.Response, stage: str, limit: int, into: bytearray | None = None) -> bytes:
     """Body read in chunks, stopped as soon as it passes `limit` (Content-Length is checked but not trusted alone).
     Any Content-Encoding but identity is refused before reading, so httpx never decompresses: the limit counts the
     bytes that arrived, and no small compressed body can expand in memory."""
@@ -453,7 +493,7 @@ def _read_body(r: httpx.Response, stage: str, limit: int) -> bytes:
         raise MediaError(f"{stage} has a bad Content-Length")
     if declared is not None and int(declared) > limit:
         raise MediaError(f"{stage} is over the size limit")
-    buf = bytearray()
+    buf = into if into is not None else bytearray()  # `into` keeps what arrived even if reading then fails
     for chunk in r.iter_bytes():  # identity only (checked above): no decoding happens
         buf += chunk
         if len(buf) > limit:
@@ -543,14 +583,329 @@ def _load_local(name: str) -> tuple[bytes, str]:
     return data, LOCAL_MIME[m.group(1)]
 
 
-def send_text(to_phone: str, body: str) -> dict:
-    """Plain text (inside the 24-hour window). TODO(Tarang, T2.2): buttons via type=interactive."""
-    if os.getenv("WHATSAPP_DRY_RUN", "1") == "1":
-        print(f"[DRY RUN] WhatsApp text to {mask_phone(to_phone)} not sent")  # never the body: it may be a quote
+# ---------------------------------------------------------------- outbound messages (T2.2)
+# Dry run unless WHATSAPP_DRY_RUN is exactly "0". Live: one POST to the trusted Graph host, never retried (a retry
+# can deliver twice), redirects refused. Outcome per message:
+#   dry_run  simulated, nothing left this process      sent     Meta accepted it (message id); NOT proof of delivery
+#   failed   known not accepted (bad input/config, 4xx, connection refused, redirect)
+#   unknown  timeout, 5xx or an unreadable 2xx: it may or may not have been delivered
+#   skipped  nobody to send to (OWNER_PHONE not set)
+# Every attempt goes in a bounded process-local transport log; only dry_run entries keep the body.
+TRANSPORT_LOG_MAX = 200
+TEXT_MAX = 4096  # WhatsApp text body limit
+BUTTON_BODY_MAX = 1024  # interactive body limit
+MAX_SEND_RESPONSE_BYTES = 64 * 1024
+_RECIPIENT_RE = re.compile(r"[0-9]{8,15}")  # E.164 digits, no "+"
+_PHONE_NUMBER_ID_RE = re.compile(r"[0-9]{1,32}")
+_BUTTON_ID_RE = re.compile(r"(confirm_rate|reject_rate|approve|reject):[A-Za-z0-9_-]{1,128}")
+_WAMID_RE = re.compile(r"[A-Za-z0-9._=:+/-]{1,256}")
+_transport_log: deque[dict] = deque(maxlen=TRANSPORT_LOG_MAX)
+_transport_lock = threading.Lock()
+_transport_seq = itertools.count(1)
+
+
+class OutboundError(RuntimeError):
+    """A message was not confirmed as accepted by Meta. `status` is "failed" (known not accepted) or "unknown" (it
+    may or may not have been delivered). Safe to log: no body, token or phone."""
+
+    def __init__(self, message: str, status: str = "failed"):
+        super().__init__(message)
+        self.status = status
+
+
+def is_dry_run() -> bool:
+    """The one dry-run rule: nothing is sent unless WHATSAPP_DRY_RUN is exactly "0"."""
+    return os.getenv("WHATSAPP_DRY_RUN", "1") != "0"
+
+
+def transport_log() -> list[dict]:
+    """Copies of the logged send attempts, oldest first (values are immutable: str, tuple, int, None)."""
+    with _transport_lock:
+        return [dict(e) for e in _transport_log]
+
+
+def simulated_outbox() -> list[dict]:
+    """The dry-run sends in the transport log, oldest first, as new objects (for GET /simulate/outbox). Live
+    attempts and messages refused before sending are left out; recipients are masked as in the log."""
+    with _transport_lock:
+        entries = [e for e in _transport_log if e["status"] == "dry_run"]
+    return [{"seq": e["seq"], "at": e["at"], "to": e["to"], "kind": e["kind"], "body": e["body"],
+             "buttons": [{"id": i, "title": t} for i, t in e.get("buttons") or ()]} for e in entries]
+
+
+def _clear_transport_log() -> None:
+    with _transport_lock:
+        _transport_log.clear()
+
+
+def _record(to, kind: str, button_ids: tuple, status: str, *, body: str | None = None,
+            message_id: str | None = None, reason: str | None = None, buttons: tuple = ()) -> dict:
+    dry = status == "dry_run"  # only simulated sends keep their content (body, button titles)
+    entry = {"at": datetime.now().isoformat(timespec="seconds"), "to": mask_phone(to), "kind": kind,
+             "button_ids": button_ids, "status": status, "message_id": message_id, "reason": reason,
+             "body": body if dry else None, "buttons": tuple(buttons) if dry else None}
+    with _transport_lock:
+        entry["seq"] = next(_transport_seq)
+        _transport_log.append(entry)
+    log.info("whatsapp %s to %s: %s", kind, entry["to"], status)  # never the body
+    return dict(entry)
+
+
+def _button_ids(buttons) -> tuple:
+    try:
+        return tuple(b[0] for b in buttons if isinstance(b[0], str) and _BUTTON_ID_RE.fullmatch(b[0]))
+    except (TypeError, IndexError, KeyError):
+        return ()
+
+
+def _check_message(to, kind: str, body, buttons) -> str | None:
+    """Why this message must not be sent, or None. Checked before dry run and before any network use."""
+    if not isinstance(to, str) or not _RECIPIENT_RE.fullmatch(to):
+        return "recipient is not a phone number in international digits"
+    if not isinstance(body, str) or not body or len(body) > (TEXT_MAX if kind == "text" else BUTTON_BODY_MAX):
+        return "message body is empty, not text or too long"
+    if kind == "buttons":
+        if not isinstance(buttons, (list, tuple)) or not 1 <= len(buttons) <= 3:
+            return "a button message needs 1 to 3 buttons"
+        ids = []
+        for b in buttons:
+            if (not isinstance(b, (list, tuple)) or len(b) != 2 or not isinstance(b[0], str)
+                    or not _BUTTON_ID_RE.fullmatch(b[0]) or not isinstance(b[1], str) or not 1 <= len(b[1]) <= 20
+                    or any(ord(c) < 32 or ord(c) == 127 for c in b[1])):
+                return "a button has a bad id or title"
+            ids.append(b[0])
+        if len(set(ids)) != len(ids):
+            return "button ids must be unique"
+    return None
+
+
+def _payload(to: str, kind: str, body: str, buttons) -> dict:
+    base = {"messaging_product": "whatsapp", "recipient_type": "individual", "to": to}
+    if kind == "text":
+        return base | {"type": "text", "text": {"body": body}}
+    return base | {"type": "interactive", "interactive": {"type": "button", "body": {"text": body}, "action": {
+        "buttons": [{"type": "reply", "reply": {"id": i, "title": t}} for i, t in buttons]}}}
+
+
+def _send(to, kind: str, body, buttons=(), *, client: httpx.Client | None = None) -> dict:
+    """Validate, then dry run or one live POST. Never raises for a send outcome: returns the logged entry."""
+    ids = _button_ids(buttons) if kind == "buttons" else ()
+    problem = _check_message(to, kind, body, buttons)
+    if problem:
+        return _record(to, kind, ids, "failed", reason=problem)
+    if is_dry_run():
+        print(f"[DRY RUN] WhatsApp {kind} to {mask_phone(to)} not sent")  # never the body: it may be a quote
+        pairs = tuple((i, t) for i, t in buttons) if kind == "buttons" else ()  # validated above
+        return _record(to, kind, ids, "dry_run", body=body, buttons=pairs)
+    token, phone_id = os.getenv("WHATSAPP_TOKEN", ""), os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
+    if not token:
+        return _record(to, kind, ids, "failed", reason="WHATSAPP_TOKEN is not set")
+    if not _PHONE_NUMBER_ID_RE.fullmatch(phone_id):
+        return _record(to, kind, ids, "failed", reason="WHATSAPP_PHONE_NUMBER_ID is not valid")
+    try:
+        base = _graph_base()  # T2.1: https, graph.facebook.com, port 443, /vNN.N, no credentials
+    except MediaError:
+        return _record(to, kind, ids, "failed", reason="WHATSAPP_GRAPH_URL is not a trusted Graph API address")
+    own = client is None
+    try:
+        client = client or httpx.Client(timeout=MEDIA_TIMEOUT, follow_redirects=False)
+    except Exception:  # noqa: BLE001 - nothing was sent
+        return _record(to, kind, ids, "failed", reason="the HTTP client could not be created (not sent)")
+    try:
+        status, message_id, reason = _post(client, f"{base}/{phone_id}/messages", token, _payload(to, kind, body, buttons))
+    finally:
+        if own:
+            _quietly_close(client)  # cleanup never changes the outcome
+    return _record(to, kind, ids, status, message_id=message_id, reason=reason)
+
+
+_MAYBE = "the message may or may not have been delivered"
+
+
+def _quietly_close(thing) -> None:
+    try:
+        thing.close()
+    except Exception:  # noqa: BLE001
+        log.warning("whatsapp send cleanup failed (outcome unchanged)")
+
+
+def _post(client: httpx.Client, url: str, token: str, payload: dict) -> tuple[str, str | None, str | None]:
+    """Exactly one POST. (status, message id, reason). Never raises, never chains an exception (they can hold the
+    URL or body). Building the request cannot send anything: a failure there is "failed". Once sending starts, only
+    a refused connection or an explicit HTTP rejection is "failed"; anything else unexpected is "unknown"."""
+    try:
+        request = client.build_request("POST", url, headers=_headers(token), json=payload, timeout=MEDIA_TIMEOUT)
+    except Exception:  # noqa: BLE001 - bad URL, unencodable body: nothing left this process
+        return "failed", None, "the request could not be built (not sent)"
+    try:
+        response = client.send(request, stream=True, follow_redirects=False)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        return "failed", None, "could not connect to WhatsApp (not sent)"
+    except httpx.TimeoutException:
+        return "unknown", None, f"timed out: {_MAYBE}"
+    except Exception:  # noqa: BLE001 - the request may have reached Meta
+        return "unknown", None, f"the request failed while sending: {_MAYBE}"
+    try:
+        outcome = _outcome(response)
+    except Exception:  # noqa: BLE001 - e.g. a read error or timeout on the response body
+        outcome = ("unknown", None, f"the response could not be read: {_MAYBE}")
+    _quietly_close(response)
+    return outcome
+
+
+def _outcome(r: httpx.Response) -> tuple[str, str | None, str | None]:
+    code = r.status_code
+    if 200 <= code < 300:
+        # A complete response with a message id is Meta's acceptance, even if closing the stream fails afterwards
+        # (httpx closes it at the end of the read); a partial or unreadable body leaves the outcome unknown.
+        got = bytearray()
+        try:
+            _read_body(r, "send response", MAX_SEND_RESPONSE_BYTES, into=got)
+        except Exception:  # noqa: BLE001 - judged on what arrived
+            pass
+        try:
+            data = json.loads(bytes(got)) if len(got) <= MAX_SEND_RESPONSE_BYTES else None
+        except (ValueError, RecursionError):
+            data = None
+        mid = _message_id(data)
+        return ("sent", mid, None) if mid else ("unknown", None, f"HTTP {code} without a message id: {_MAYBE}")
+    if 300 <= code < 400:
+        return "failed", None, f"refused a redirect (HTTP {code})"
+    if code >= 500:
+        return "unknown", None, f"HTTP {code}: {_MAYBE}"
+    return "failed", None, f"HTTP {code}"
+
+
+def _message_id(data) -> str | None:
+    msgs = data.get("messages") if isinstance(data, dict) else None
+    first = msgs[0] if isinstance(msgs, list) and msgs else None
+    mid = first.get("id") if isinstance(first, dict) else None
+    return mid if isinstance(mid, str) and _WAMID_RE.fullmatch(mid) else None
+
+
+def _result(entry: dict) -> dict:
+    if entry["status"] == "dry_run":
         return {"dry_run": True}
-    r = httpx.post(f"{GRAPH}/{os.environ['WHATSAPP_PHONE_NUMBER_ID']}/messages",
-                   headers={"Authorization": f"Bearer {os.environ['WHATSAPP_TOKEN']}"},
-                   json={"messaging_product": "whatsapp", "to": to_phone, "type": "text", "text": {"body": body}},
-                   timeout=15)
-    r.raise_for_status()
-    return r.json()
+    if entry["status"] == "sent":
+        return {"status": "sent", "message_id": entry["message_id"]}
+    raise OutboundError(f"WhatsApp {entry['kind']} {entry['status']}: {entry['reason']}", entry["status"])
+
+
+def send_text(to_phone: str, body: str, *, client: httpx.Client | None = None) -> dict:
+    """Plain text (inside the 24-hour window). {"dry_run": True}, or {"status": "sent", "message_id"} once Meta
+    accepted it; raises OutboundError when it failed or the outcome is unknown (never retried)."""
+    return _result(_send(to_phone, "text", body, client=client))
+
+
+def send_buttons(to_phone: str, body: str, buttons, *, client: httpx.Client | None = None) -> dict:
+    """Interactive reply buttons: [(id, title)], 1-3 buttons, title <= 20 chars, ids from the fixed set
+    (confirm_rate:, approve:, reject:). Same results as send_text."""
+    return _result(_send(to_phone, "buttons", body, list(buttons) if isinstance(buttons, (list, tuple)) else buttons,
+                         client=client))
+
+
+# ---------------------------------------------------------------- owner notifications after a run (T2.2)
+def deliver_run_notifications(store, owner_texts, staged_rates, approvals) -> list[dict]:
+    """Send one run's news to OWNER_PHONE: its owner messages (in order), a read-back with a Confirm button for each
+    rate it staged that still awaits confirmation, and each approval it created that is still pending, with its exact
+    preview. Each item is independent: a failure is logged and the rest still go. Business state is never changed."""
+    try:
+        owner = store.settings().owner_phone
+    except Exception:  # noqa: BLE001 - a broken store must not break delivery bookkeeping
+        owner = ""
+    items = [("text", t, ()) for t in owner_texts]
+    for r in staged_rates:
+        items.append(_safely_build(lambda r=r: _rate_item(store, r)))
+    for a in approvals:
+        items.append(_safely_build(lambda a=a: _approval_item(store, a)))
+    out = []
+    for item in items:
+        if item is None:
+            continue
+        kind, body, buttons = item
+        ids = _button_ids(buttons)
+        if not owner:
+            out.append(_record(owner, kind, ids, "skipped", reason="OWNER_PHONE is not set"))
+            continue
+        try:
+            out.append(_send(owner, kind, body, buttons))  # never raises once a POST may have started (_post)
+        except Exception as e:  # noqa: BLE001 - so this can only be before sending
+            out.append(_record(owner, kind, ids, "failed", reason=f"delivery error before sending ({type(e).__name__})"))
+    return out
+
+
+def _safely_build(build):
+    try:
+        return build()
+    except Exception as e:  # noqa: BLE001
+        log.error("owner notification could not be prepared: %s", type(e).__name__)
+        return None
+
+
+def _stored_unconfirmed(store, rate):
+    """The store's current record of a staged rate (AgentStore.get_rate) if it still exists and still awaits the
+    owner (neither confirmed nor rejected), else None: decided or removed rates get no new read-back."""
+    if not rate.id:
+        return None
+    current = store.get_rate(rate.id)
+    if current is None or isinstance(current, FreightRate) != isinstance(rate, FreightRate):
+        return None
+    return None if current.confirmed_by_owner or current.rejected_by_owner else current
+
+
+def _day(d) -> str:
+    return f"{d.day} {d:%b %Y}"
+
+
+def _rate_item(store, staged):
+    r = _stored_unconfirmed(store, staged)  # current stored data, not the captured copy
+    if r is None:
+        return None
+    party = store.get_party(r.party_id)
+    who = party.name if party else r.party_id
+    if isinstance(r, FreightRate):
+        lines = [f"Freight from {who}: {r.route_from} to {r.route_to}",
+                 f"Rs {r.trip_rate} per trip, truck capacity {r.capacity_kg} kg",
+                 f"Loading Rs {r.loading}, unloading Rs {r.unloading}, waiting Rs {r.waiting} (0 = none recorded)",
+                 "Verbal quote" if r.is_verbal else "Written quote"]
+    else:
+        # engine.normalise stores every rate before GST (a GST-included quote is converted). Whether GST can be
+        # claimed back is not captured from the quote, so it is not stated.
+        gst = "GST rate: not given" if r.gst_pct is None else f"GST: {r.gst_pct}% on top of this price"
+        if r.basis == Basis.ex_works:
+            basis = "Basis: ex-works, " + ("freight: not given" if r.freight_per_kg is None
+                                           else f"freight Rs {r.freight_per_kg} per kg")
+        else:
+            basis = "Basis: delivered"
+        lines = [f"{who}: {r.material}", f"Rs {r.rate_per_kg_ex_gst} per kg before GST", gst, basis,
+                 f"Loading: Rs {r.loading_per_kg} per kg" if r.loading_per_kg else "Loading: none recorded",
+                 f"Payment terms: {r.terms_days} days" if r.terms_days is not None else "Payment terms: not given",
+                 # normalise: is_firm = a written quote with an explicit validity date
+                 "Firm: yes (written, with a validity date)" if r.is_firm
+                 else "Firm: no (not a written quote with a validity date)"]
+    valid = f"Valid until {_day(r.valid_until)}" + (" (assumed)" if getattr(r, "validity_assumed", False) else "")
+    body = "\n".join([f"Rate to confirm ({r.id})", *lines, valid, "",
+                      "Tap Confirm only if every line is right. If anything is wrong, tap Wrong: "
+                      "the rate will not be used, and you can reply with the correction."])
+    return "buttons", body, [(f"confirm_rate:{r.id}", "Confirm"), (f"reject_rate:{r.id}", "Wrong")]
+
+
+_ACTION_WORDS = {"send_quote": "Send quote", "send_message": "Send message", "request_rates": "Request rates",
+                 "award_order": "Award order"}
+
+
+def _approval_item(store, captured):
+    # Everything comes from the store's current record (status, recipient, action, preview, id); missing or no
+    # longer pending -> nothing is sent. The AgentStore protocol has no get_approval(id) yet (T2.3 requirement), so
+    # a store without an `approvals` dict (a future SqlStore) falls back to the captured object.
+    stored = getattr(store, "approvals", None)
+    a = stored.get(captured.id) if isinstance(stored, dict) else captured
+    if a is None or a.status != ApprovalStatus.pending:
+        return None
+    party = store.get_party(a.to_party_id) if a.to_party_id else None
+    head = f"Approval needed ({a.id}): {_ACTION_WORDS.get(a.action, a.action)} to {party.name if party else 'nobody on file'}"
+    body = f"{head}.\n\nExact message:\n{a.preview_text}\n\nApprove sends it now. Reject sends nothing."
+    if len(body) <= BUTTON_BODY_MAX:
+        return "buttons", body, [(f"approve:{a.id}", "Approve"), (f"reject:{a.id}", "Reject")]
+    # Never split buttons from their preview, never send a cut preview: review the whole text on the dashboard.
+    return "text", f"{head}. The message is too long to approve on WhatsApp: review it on the dashboard.", ()

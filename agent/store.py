@@ -8,11 +8,16 @@ Add a method here only after telling the team (it is a shared contract).
 from __future__ import annotations
 
 import itertools
+import threading
 from datetime import datetime
-from typing import Optional, Protocol
+from typing import Literal, Optional, Protocol
 
 from shared.models import (AgentRun, AgentStep, ApprovalRequest, Enquiry, EnquiryResult, FreightRate,
                            MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+
+# Owner decision on a staged rate. Only an awaiting rate (neither flag) changes: "confirmed" / "rejected".
+# The same decision again changes nothing ("already_*"); the opposite one is refused ("conflict").
+RateDecision = Literal["confirmed", "rejected", "already_confirmed", "already_rejected", "conflict", "not_found"]
 
 
 class AgentStore(Protocol):
@@ -23,8 +28,16 @@ class AgentStore(Protocol):
     def recent_messages(self, party_id: str, limit: int = 10) -> list[RawInput]: ...
     # rate book
     def add_rate(self, rate: Rate | FreightRate) -> str: ...
-    def rates_for(self, material: str, include_unconfirmed: bool = False) -> list[Rate]: ...
-    def freight_rates(self) -> list[FreightRate]: ...
+    # Default: confirmed only (what costing may use). include_unconfirmed adds awaiting rates; include_rejected
+    # adds rejected ones (for the record). A rejected rate is never confirmed, so costing never sees it.
+    def rates_for(self, material: str, include_unconfirmed: bool = False,
+                  include_rejected: bool = False) -> list[Rate]: ...
+    def freight_rates(self, include_unconfirmed: bool = False,
+                      include_rejected: bool = False) -> list[FreightRate]: ...
+    def get_rate(self, rate_id: str) -> Optional[Rate | FreightRate]: ...  # material or freight, any state
+    # Atomic: check and change in one step. SqlStore: UPDATE ... SET confirmed_by_owner|rejected_by_owner = true
+    # WHERE id = :id AND NOT confirmed_by_owner AND NOT rejected_by_owner; 1 row = won, 0 rows = re-read to classify.
+    def decide_rate(self, rate_id: str, confirm: bool) -> RateDecision: ...
     def recipe_for(self, product: str) -> Optional[Recipe]: ...
     def settings(self) -> Settings: ...
     # enquiries
@@ -61,6 +74,7 @@ class InMemoryStore:
         self.approvals: dict[str, ApprovalRequest] = {}
         self.owner_outbox: list[str] = []
         self._ids = itertools.count(1)
+        self._rate_lock = threading.Lock()  # decide_rate: one decision per rate, process-local
 
     def new_id(self, prefix): return f"{prefix}_{next(self._ids)}"
     def get_party(self, party_id): return self.parties.get(party_id)
@@ -74,11 +88,36 @@ class InMemoryStore:
         (self.freight if isinstance(rate, FreightRate) else self.rates).append(rate)
         return rate.id
 
-    def rates_for(self, material, include_unconfirmed=False):
-        return [r for r in self.rates if r.material.lower() == material.lower()
-                and (include_unconfirmed or r.confirmed_by_owner)]
+    @staticmethod
+    def _listed(r, include_unconfirmed, include_rejected) -> bool:
+        if r.rejected_by_owner:
+            return include_rejected
+        return r.confirmed_by_owner or include_unconfirmed
 
-    def freight_rates(self): return [f for f in self.freight if f.confirmed_by_owner]
+    def rates_for(self, material, include_unconfirmed=False, include_rejected=False):
+        return [r for r in self.rates if r.material.lower() == material.lower()
+                and self._listed(r, include_unconfirmed, include_rejected)]
+
+    def freight_rates(self, include_unconfirmed=False, include_rejected=False):
+        return [f for f in self.freight if self._listed(f, include_unconfirmed, include_rejected)]
+
+    def get_rate(self, rate_id):
+        return next((r for r in self.rates + self.freight if r.id == rate_id), None)
+
+    def decide_rate(self, rate_id, confirm):
+        with self._rate_lock:
+            r = self.get_rate(rate_id)
+            if r is None:
+                return "not_found"
+            if r.confirmed_by_owner:
+                return "already_confirmed" if confirm else "conflict"
+            if r.rejected_by_owner:
+                return "conflict" if confirm else "already_rejected"
+            if confirm:
+                r.confirmed_by_owner = True
+                return "confirmed"
+            r.rejected_by_owner = True
+            return "rejected"
     def recipe_for(self, product): return self.recipes.get(product)
     def settings(self): return self._settings
     def add_enquiry(self, e): self.enquiries[e.id] = e; return e.id
