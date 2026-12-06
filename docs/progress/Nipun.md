@@ -5,6 +5,11 @@ people and is listed step by step in `docs/RUNBOOK_NIPUN.md`.
 Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an account), TODO.
 
 ## Done
+- **2026-12-06 (session 8): teammate-dependent tasks.** N1.3 requests decided (5 mock files in `web/mock/` + contract
+  test; party names in costing labels via `math_tools.with_party_names`, test `agent/tests/test_party_names.py`).
+  N3.5 integration run with live Gemini and N4.3 re-run done (results and blockers in `docs/RUNBOOK_NIPUN.md`).
+  Eval: 99.5% of fields (204/205) on 20 cases, 0 invented. Deck: final eval line, demo script link, DRAFT lines for
+  Pallavi and Tarang. Freeze and Day 5 checklists filled in. Tests: 576 passed, 1 skipped.
 - **Setup (plan section 2, steps 1-2) DONE.** `.env` created from `.env.example` (gitignored, left with defaults:
   no keys, `USE_FAKE_LLM=0`, `WHATSAPP_DRY_RUN=1`). Verified with Python 3.13 + requirements: `pytest -q agent api`
   -> 11 passed; `python -m scripts.offline_demo` runs (supplier rate staged, G1 block, owner told).
@@ -78,7 +83,11 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
     it again. New guardrail `check_read_source` (G10, data source) blocks an extract of any text that is not in the
     current message or this run's transcript; tests in `agent/tests/test_read_source.py`. It needs one line in
     `agent/loop.py` (Pallavi) next to `before_tool`.
-  - Found for teammates (not fixed, their files): Pallavi: `agent/loop.py` leaves a run "running" forever if the
+  - Update 2026-12-06 (after PRs #6-#17 merged): Pallavi wired `check_read_source` into the loop, a failed Gemini
+    call now ends the run as "error" and tells the owner, and the extractor gets the message date (India time) for
+    "Friday tak". Still open: owner messages do not list open enquiries, so "quote Rs 110 for Pune Auto" needs the id.
+    Check on main: 573 passed, 1 skipped (a symlink test that needs admin rights on Windows); web lint and build pass.
+  - Found for teammates on 2026-12-05 (most fixed since, see the line above): Pallavi: `agent/loop.py` leaves a run "running" forever if the
     Gemini call raises (503/504); it should end as "error" and tell the owner. Pallavi: owner messages do not get the
     open enquiries in context, so "quote Rs 110 for Pune Auto" needs the enquiry id. `agent/evals/run_evals.py` does not
     load `.env` (run it with the key exported, or add `load_dotenv()`). Pallavi: wire `guardrails.check_read_source`
@@ -107,6 +116,14 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - Nothing. Every remaining item needs a person; see `docs/RUNBOOK_NIPUN.md`.
 
 ## Blocked (needs a person, data or an account)
+- **Pallavi, demo blocker:** voice-note rates come out firm (`is_written=true`), so the demo shows green instead of
+  amber. Fix in `agent/tools/read_tools.py` `extract_quote`: force `is_written=False` for voice notes.
+- **Pallavi:** owner context has no open enquiries, so "Pune Auto ko 110" needs the enquiry id. FakeLLM has no script
+  for `enquiry_created`.
+- **Tarang:** re-cost stored results on `PUT /settings`; AgentRun stays `waiting_approval` after approve;
+  `/enquiries/{id}/result` falls back to the mock; no `GET /enquiries` list route.
+- **Priyanshu:** switch her temporary mocks to the new `web/mock` files; PR #16 waits for review.
+- **Nipun:** tag `contracts-v1` after merge; write the deck's ask; real-WhatsApp run; rehearsals.
 - **N1.1 Kickoff** - the meeting needs the whole team; run it from `docs/KICKOFF.md`.
 - **N1.2 rest** - Teammates added: Tarang (Tarang-Nanwatkar) accepted; Pallavi (pallaviGitt053) and Priyanshu
   (priyanshu-1010101) invites pending. Each teammate clones and runs `pytest -q agent api`.

@@ -93,3 +93,37 @@ def test_engine_public_api_matches_contracts(fn, params):
     assert fn in CONTRACTS
     got = list(inspect.signature(getattr(engine, fn)).parameters)
     assert got == params, f"engine.{fn} signature drifted from docs/CONTRACTS.md: {got}"
+
+
+# ---------------------------------------------------------------- web/mock files (contract with web/)
+MOCK = ROOT / "web" / "mock"
+
+
+def _mock(name):
+    return json.loads((MOCK / name).read_text(encoding="utf-8"))
+
+
+def test_every_mock_file_matches_the_models():
+    """Each web/mock/*.json has the shape the API serves. Added 2026-12-06: runs, owner_outbox, parties, settings,
+    price_point (Priyanshu's contract request, decided by Nipun in docs/contracts/CHANGELOG.md)."""
+    for r in _mock("runs.json"):
+        m.AgentRun(**r)
+    for s in _mock("run_steps.json"):
+        m.AgentStep(**s)
+    for a in _mock("approvals.json"):
+        m.ApprovalRequest(**a)
+    for p in _mock("parties.json"):
+        assert "phone" not in p  # the API never sends phone numbers to the dashboard
+        m.Party(**p, phone="0")
+    m.Settings(**_mock("settings.json"))
+    m.PricePoint(**_mock("price_point.json"))
+    m.EnquiryResult(**_mock("enquiry_result.json"))
+    assert all(isinstance(t, str) and t for t in _mock("owner_outbox.json"))
+    for row in _mock("rates.json"):
+        assert {"party_name", "landed_per_kg", "reliability", "stale"} <= set(row)
+
+
+def test_price_point_mock_is_what_the_engine_says():
+    res = m.EnquiryResult(**_mock("enquiry_result.json"))
+    want = engine.price_check(res, Decimal("120"), m.Settings(**_mock("settings.json")))
+    assert want.model_dump(mode="json") == _mock("price_point.json")
