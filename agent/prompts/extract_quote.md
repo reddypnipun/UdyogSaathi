@@ -5,6 +5,7 @@ Rules
 - If a field was not said, leave it null and add its name to missing_fields. Never fill a default.
 - Fill only the fields for this party_kind:
   - supplier: material, grade, size, rate, unit, gst_mode, gst_pct, basis, payment_terms_days, valid_until. Leave route_from, route_to, truck_capacity_kg, loading_charge, unloading_charge and waiting_charge null. A place in "ex works Mandi" or "Raipur godown" is where to collect the steel, not a route.
+  - material: write the steel product's name in standard English trade spelling, fixing only the spelling ("ms angal" -> "MS angle", "chanal" -> "channel", "pleet" -> "plate"). Never add a grade, size or word the message does not say.
   - transporter: route_from, route_to, rate, unit, truck_capacity_kg, loading_charge, unloading_charge, waiting_charge, payment_terms_days, valid_until.
 - gst_mode: "GST alag", "plus GST", "+18%" mean excluded. "GST sahit", "including GST", "incl." mean included. Not said means unknown.
 - basis: "delivered", "aapke gate tak", "free delivery" mean delivered. "ex-works", "godown se uthao", "pickup" mean ex_works.
