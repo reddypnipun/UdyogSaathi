@@ -169,7 +169,8 @@ def _stop_reason(finish: Any, has_calls: bool) -> str:
 
 
 class GeminiLLM:
-    def __init__(self) -> None:
+    def __init__(self, retries: bool = True) -> None:
+        """retries=False: no HTTP retries, so the first 429 raises (evals and live checks on the free tier)."""
         from google import genai  # imported lazily so tests run without the package configured
         from google.genai import types
 
@@ -179,8 +180,8 @@ class GeminiLLM:
         # Flash returns 503 "high demand" at peaks: retry with backoff instead of failing the run.
         retry = types.HttpRetryOptions(attempts=4, initial_delay=1.0, max_delay=8.0,
                                        http_status_codes=[429, 500, 502, 503, 504])
-        self.client = genai.Client(api_key=key, http_options=types.HttpOptions(retry_options=retry,
-                                                                                 timeout=60_000))
+        self.client = genai.Client(api_key=key, http_options=types.HttpOptions(
+            retry_options=retry if retries else types.HttpRetryOptions(attempts=1), timeout=60_000))
 
     def chat(self, system: str, messages: list[dict], tools: list[dict]) -> LLMTurn:
         from google.genai import types

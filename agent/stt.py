@@ -110,5 +110,6 @@ def _load_audio(raw) -> tuple[bytes, str]:
     from api import whatsapp
     download = getattr(whatsapp, "download_media", None)
     if media_id and download:
-        return download(media_id), f"{media_id}.ogg"
+        audio, mime = download(media_id)  # api.whatsapp.download_media -> (bytes, mime_type)
+        return audio, f"{media_id}.{ext_for_mime(mime)}"
     raise NotImplementedError("No audio to transcribe: api.whatsapp.download_media is not wired yet (Tarang)")

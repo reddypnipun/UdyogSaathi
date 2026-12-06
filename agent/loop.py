@@ -39,6 +39,48 @@ def _collect_numbers(obj, out: set) -> None:
         out |= guardrails.numbers_in(obj)
 
 
+def _norm(v):
+    """Compare drafts by value: 9000 == 9000.0 == "9000", list order ignored."""
+    from decimal import Decimal, InvalidOperation
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, (int, float, Decimal, str)):
+        try:
+            return Decimal(str(v)).normalize()
+        except InvalidOperation:
+            return v
+    if isinstance(v, list):
+        return sorted((_norm(x) for x in v), key=str)
+    return v
+
+
+def _same_draft(a: dict, b) -> bool:
+    if not isinstance(b, dict):
+        return False
+    return all(_norm(a.get(k)) == _norm(b.get(k)) for k in set(a) | set(b))
+
+
+def check_staged_draft(name: str, args: dict, extracted: list[dict]) -> guardrails.Block | None:
+    """stage_rate may only file a draft that extract_quote returned in this run, unchanged (law 1: the model
+    never writes rate fields itself). Found live: extract_quote hit a 429, and the model built its own draft
+    from the message and passed it to stage_rate."""
+    if name != "stage_rate":
+        return None
+    if any(_same_draft(d, args.get("draft")) for d in extracted):
+        return None
+    return guardrails.Block("G12", "stage only the draft extract_quote returned in this run, unchanged; "
+                                   "if extract_quote failed, tell the owner instead")
+
+
+def final_text(text: str, stage_refused: list[str], staged: bool) -> str:
+    """The run's final message. If stage_rate refused every draft in this run, say plainly that NO rate was saved,
+    whatever the model wrote (it may claim the rate was filed). Reasons are the tool errors, e.g. "missing: gst_mode"."""
+    if not stage_refused or staged:
+        return text
+    note = "Rate NOT saved: " + "; ".join(dict.fromkeys(stage_refused)) + "."
+    return f"{note} {text}".strip() if text else note
+
+
 def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun:
     run = AgentRun(id=store.new_id("run"), event_id=event.id, status="running", started_at=now())
     store.save_run(run)
@@ -61,6 +103,9 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
     messages: list[dict] = [{"role": "user", "content": build_context(event, store)}]
 
     transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
+    extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
+    stage_refused: list[str] = []  # why stage_rate refused a draft in this run (missing fields, G12, ...)
+    staged = False  # stage_rate saved a rate in this run
 
     for _ in range(guardrails.MAX_STEPS):
         try:
@@ -84,8 +129,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
             break
         if turn.stop_reason != "tool_use":
             run.status = "waiting_approval" if run.status == "waiting_approval" else "done"
-            run.final_text = turn.text
-            step(StepType.final, turn.text[:300])
+            run.final_text = final_text(turn.text, stage_refused, staged)
+            step(StepType.final, run.final_text[:300])
             break
 
         messages.append({"role": "assistant", "content": turn.content})
@@ -94,7 +139,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
             step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
                  name=use["name"], payload={"input": use["input"]})
             block = (guardrails.before_tool(use["name"], use["input"], allowed)
-                     or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts)))
+                     or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts))
+                     or check_staged_draft(use["name"], use["input"], extracted))
             if block:
                 res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
                 step(StepType.guardrail_block, block.reason, name=block.guardrail)
@@ -102,6 +148,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                 res = registry.run(use["name"], use["input"], ctx)
                 if res.ok:
                     _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
+                    if use["name"] == "extract_quote" and isinstance(res.data, dict):
+                        extracted.append(res.data)
                     if use["name"] == "transcribe_voice" and isinstance(res.data, dict) and res.data.get("transcript"):
                         transcripts.append(res.data["transcript"])
                 if res.error and res.error.startswith("[G"):
@@ -110,6 +158,11 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                     run.status = "waiting_approval"
                     step(StepType.approval_requested, f"waiting for owner: {res.pending_approval_id}",
                          payload={"approval_id": res.pending_approval_id})
+            if use["name"] == "stage_rate":
+                if res.ok:
+                    staged = True
+                else:
+                    stage_refused.append(res.error or "refused")
             step(StepType.tool_result, (res.error or json.dumps(res.data, default=str))[:300],
                  name=use["name"], payload=res.model_dump(mode="json"))
             results.append({"type": "tool_result", "tool_use_id": use["id"],
