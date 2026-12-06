@@ -72,6 +72,15 @@ def check_staged_draft(name: str, args: dict, extracted: list[dict]) -> guardrai
                                    "if extract_quote failed, tell the owner instead")
 
 
+def final_text(text: str, stage_refused: list[str], staged: bool) -> str:
+    """The run's final message. If stage_rate refused every draft in this run, say plainly that NO rate was saved,
+    whatever the model wrote (it may claim the rate was filed). Reasons are the tool errors, e.g. "missing: gst_mode"."""
+    if not stage_refused or staged:
+        return text
+    note = "Rate NOT saved: " + "; ".join(dict.fromkeys(stage_refused)) + "."
+    return f"{note} {text}".strip() if text else note
+
+
 def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun:
     run = AgentRun(id=store.new_id("run"), event_id=event.id, status="running", started_at=now())
     store.save_run(run)
@@ -95,6 +104,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
 
     transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
     extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
+    stage_refused: list[str] = []  # why stage_rate refused a draft in this run (missing fields, G12, ...)
+    staged = False  # stage_rate saved a rate in this run
 
     for _ in range(guardrails.MAX_STEPS):
         try:
@@ -118,8 +129,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
             break
         if turn.stop_reason != "tool_use":
             run.status = "waiting_approval" if run.status == "waiting_approval" else "done"
-            run.final_text = turn.text
-            step(StepType.final, turn.text[:300])
+            run.final_text = final_text(turn.text, stage_refused, staged)
+            step(StepType.final, run.final_text[:300])
             break
 
         messages.append({"role": "assistant", "content": turn.content})
@@ -147,6 +158,11 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                     run.status = "waiting_approval"
                     step(StepType.approval_requested, f"waiting for owner: {res.pending_approval_id}",
                          payload={"approval_id": res.pending_approval_id})
+            if use["name"] == "stage_rate":
+                if res.ok:
+                    staged = True
+                else:
+                    stage_refused.append(res.error or "refused")
             step(StepType.tool_result, (res.error or json.dumps(res.data, default=str))[:300],
                  name=use["name"], payload=res.model_dump(mode="json"))
             results.append({"type": "tool_result", "tool_use_id": use["id"],
