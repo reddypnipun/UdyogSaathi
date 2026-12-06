@@ -1,0 +1,94 @@
+"""P3.2 buyer enquiry flow + stage_rate refusal in the final message. Runs with NO API key (FakeLLM).
+OWNER: Pallavi."""
+from datetime import datetime
+from decimal import Decimal as D
+
+from agent.llm import FakeLLM
+from agent.loop import final_text, run_agent
+from agent.registry import build_registry
+from api.deps import _seeded_store
+from shared.models import AgentEvent, EnquiryDraft, EventKind, GstMode, QuoteDraft, StepType
+
+NOW = datetime(2026, 12, 8, 10, 0)
+BUYER_MSG = "500 MS brackets chahiye, Pune ke liye apna truck bhejenge, 10 din mein. 120 rupaye piece?"
+
+
+class LazyLLM(FakeLLM):
+    """FakeLLM whose tool inputs may be callables, filled in when the turn is played (ids and drafts the run
+    created earlier: the seeded store's id counter makes them unknown up front)."""
+
+    def chat(self, system, messages, tools):
+        if self.script and isinstance(self.script[0], dict) and "input" in self.script[0]:
+            self.script[0]["input"] = {k: (v() if callable(v) else v) for k, v in self.script[0]["input"].items()}
+        return super().chat(system, messages, tools)
+
+
+def buyer_event(text=BUYER_MSG):
+    return AgentEvent(id="ev_buyer", kind=EventKind.inbound_message, party_id="b_auto", text=text, created_at=NOW)
+
+
+def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
+    from api import whatsapp
+    sent = []
+    monkeypatch.setattr(whatsapp, "send_text", lambda to, body: sent.append((to, body)))
+    s = _seeded_store()
+    draft = EnquiryDraft(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
+    enq = lambda: next(iter(s.enquiries))  # noqa: E731 - the enquiry create_enquiry made in this run
+    llm = LazyLLM([
+        {"tool": "extract_enquiry", "input": {"text": BUYER_MSG}},
+        {"tool": "create_enquiry", "input": {"product": "MS brackets", "qty": 500, "place": "Pune",
+                                             "freight_payer": "buyer", "buyer_price": "120"}},
+        {"tool": "cost_enquiry", "input": {"enquiry_id": enq}},
+        {"tool": "notify_owner", "input": {"text": "Pune Auto: 500 brackets at Rs 120 is GREEN. "
+                                                   "Suggested Rs 124.20. Drafting quote at 120."}},
+        {"tool": "draft_quote", "input": {"enquiry_id": enq, "price_per_piece": "120"}},
+        {"text": "Costed the enquiry and drafted a quote at Rs 120 for your approval."},
+    ], extractions={"EnquiryDraft": [draft]})
+    run = run_agent(buyer_event(), s, llm, build_registry())
+
+    steps = [st for st in s.steps if st.run_id == run.id]
+    calls = [st.name for st in steps if st.type == StepType.tool_call]
+    assert calls == ["extract_enquiry", "create_enquiry", "cost_enquiry", "notify_owner", "draft_quote"]
+    assert not any(st.type == StepType.guardrail_block for st in steps)
+    assert run.status == "waiting_approval"
+    (a,) = s.approvals.values()
+    assert a.status.value == "pending" and a.to_party_id == "b_auto" and a.action == "send_quote"
+    assert a.args["price_per_piece"] == "120"
+    assert len(s.owner_outbox) == 1 and "GREEN" in s.owner_outbox[0]
+    assert sent == []  # nothing went to the buyer: only the owner's approval sends it
+
+
+def test_stage_rate_missing_fields_final_says_not_saved():
+    s = _seeded_store()
+    msg = "MS angle 84 rupaye kilo"  # no GST, no basis
+    draft = QuoteDraft(party_kind="supplier", material="MS angle", rate=D("84"), unit="kg", gst_mode=GstMode.unknown)
+    # stage_rate gets exactly what extract_quote returned (else G12 blocks it), read from the trace
+    extracted = lambda: next(st.payload["data"] for st in s.steps  # noqa: E731
+                             if st.type == StepType.tool_result and st.name == "extract_quote")
+    llm = LazyLLM([
+        {"tool": "extract_quote", "input": {"text": msg, "party_kind": "supplier"}},
+        {"tool": "stage_rate", "input": {"draft": extracted}},
+        {"text": "Filed Sharma's MS angle rate."},  # the model claims success
+    ], extractions={"QuoteDraft": [draft]})
+    run = run_agent(AgentEvent(id="ev_s", kind=EventKind.inbound_message, party_id="s_sharma", text=msg,
+                               created_at=NOW), s, llm, build_registry())
+    assert run.final_text.startswith("Rate NOT saved: missing:")
+    assert "Filed Sharma's MS angle rate." in run.final_text
+    assert not [r for r in s.rates if r.party_id == "s_sharma" and not r.confirmed_by_owner]
+
+
+def test_stage_rate_blocked_by_G12_final_says_not_saved():
+    s = _seeded_store()
+    draft = {"party_kind": "supplier", "material": "MS angle", "rate": "84", "unit": "kg",
+             "gst_mode": "extra", "gst_pct": "18", "basis": "delivered"}
+    llm = FakeLLM([{"tool": "stage_rate", "input": {"draft": draft}}, {"text": "Rate filed."}])
+    run = run_agent(AgentEvent(id="ev_g", kind=EventKind.inbound_message, party_id="s_sharma",
+                               text="MS angle 84 kilo", created_at=NOW), s, llm, build_registry())
+    assert any(st.type == StepType.guardrail_block and st.name == "G12" for st in s.steps)
+    assert run.final_text.startswith("Rate NOT saved: [G12]")
+
+
+def test_final_text_unchanged_when_a_rate_was_staged_or_none_refused():
+    assert final_text("done", [], False) == "done"
+    assert final_text("done", ["missing: basis"], True) == "done"
+    assert final_text("", ["missing: basis"], False) == "Rate NOT saved: missing: basis."
