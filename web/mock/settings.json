@@ -1,0 +1,11 @@
+{
+ "floor_pct": "0.15",
+ "cushion_pct": "0.02",
+ "target_pct": "0.20",
+ "stretch_pct": "0.25",
+ "buffer_volatile": "0.03",
+ "buffer_verbal_freight": "0.05",
+ "draft_wastage": "0.05",
+ "cost_of_money": "0.18",
+ "owner_phone": ""
+}
