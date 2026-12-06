@@ -1,22 +1,32 @@
 "use client";
+import Link from "next/link";
 import { useState } from "react";
+import { Calculator } from "lucide-react";
 import { timeOf } from "@/lib/format";
 import type { AgentStep } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { stepMeta, TONE_CLASSES } from "./step-meta";
 
+const ENQUIRY_ID = /"enquiry_id":\s*"([^"]+)"/;
+
 export function StepTimeline({ steps }: { steps: AgentStep[] }) {
+  // The run's enquiry, read from the steps (the cost_enquiry call carries it). Used for the "Open costing" link.
+  const enquiryId = steps.map((s) => ENQUIRY_ID.exec(s.summary)?.[1]).find(Boolean) ?? null;
   return (
     <ol className="relative flex flex-col gap-3">
       <span aria-hidden className="absolute left-5 top-2 bottom-2 w-px bg-border" />
       {steps.map((s) => (
-        <StepItem key={`${s.run_id}-${s.idx}`} step={s} />
+        <StepItem
+          key={`${s.run_id}-${s.idx}`}
+          step={s}
+          costingId={s.type === "tool_result" && s.name === "cost_enquiry" ? enquiryId : null}
+        />
       ))}
     </ol>
   );
 }
 
-function StepItem({ step }: { step: AgentStep }) {
+function StepItem({ step, costingId }: { step: AgentStep; costingId: string | null }) {
   const meta = stepMeta(step);
   const tone = TONE_CLASSES[meta.tone];
   const Icon = meta.icon;
@@ -31,7 +41,7 @@ function StepItem({ step }: { step: AgentStep }) {
       </span>
       <div className={cn("flex-1 min-w-0 rounded-lg border px-4 py-2.5", tone.card)}>
         <div className="flex items-baseline justify-between gap-3">
-          <span className={cn("font-semibold", isBlock && "text-red-800 text-lg")}>{meta.title}</span>
+          <span className={cn("font-semibold text-lg", isBlock && "text-red-800 text-xl")}>{meta.title}</span>
           <span className="text-sm text-muted-foreground shrink-0">{timeOf(step.at)}</span>
         </div>
         <p
@@ -47,6 +57,14 @@ function StepItem({ step }: { step: AgentStep }) {
           <button type="button" className="mt-1 text-sm underline" onClick={() => setOpen((o) => !o)}>
             {open ? "Show less" : "Show all"}
           </button>
+        )}
+        {costingId && (
+          <Link
+            href={`/enquiries/${encodeURIComponent(costingId)}`}
+            className="mt-2 flex w-fit items-center gap-1.5 rounded-md border bg-background px-3 py-1 text-base font-medium hover:bg-accent"
+          >
+            <Calculator className="size-4" /> Open costing
+          </Link>
         )}
       </div>
     </li>

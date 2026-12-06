@@ -8,7 +8,8 @@ import { LIGHT_META } from "./light";
 export function LightCard({ point, busy, label }: { point: PricePoint | null; busy: boolean; label: string }) {
   if (!point) {
     return (
-      <div className="rounded-xl border-4 border-dashed px-6 py-8 text-muted-foreground flex items-center gap-3 text-lg">
+      // Same height as the light below, so the page does not jump when the first answer arrives.
+      <div className="min-h-[14.5rem] rounded-xl border-4 border-dashed px-6 py-8 text-muted-foreground flex items-center gap-3 text-lg">
         {busy && <Loader2 className="size-6 animate-spin" />} Checking the price...
       </div>
     );

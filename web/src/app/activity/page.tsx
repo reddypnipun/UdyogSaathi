@@ -14,16 +14,19 @@ export default function ActivityPage() {
   const [pinned, setPinned] = useState<string | null>(null);
   const selectedId = pinned ?? runs.data?.[0]?.id ?? null;
 
-  const steps = usePoll(
-    () => (selectedId ? api.get<AgentStep[]>(`/runs/${encodeURIComponent(selectedId)}/steps`) : Promise.resolve([])),
-    2000,
-    true
-  );
+  // Each answer remembers which run it is for, so switching runs shows "Loading" instead of a flash of
+  // "No steps yet" or the old run's steps.
+  const steps = usePoll(async () => {
+    const id = selectedId;
+    const list = id ? await api.get<AgentStep[]>(`/runs/${encodeURIComponent(id)}/steps`) : [];
+    return { runId: id, list };
+  });
   const refreshSteps = steps.refresh;
   useEffect(() => {
     refreshSteps(); // load the newly selected run at once instead of waiting for the next poll
   }, [selectedId, refreshSteps]);
-  const shownSteps = (steps.data ?? []).filter((s) => s.run_id === selectedId);
+  const stepsReady = steps.data?.runId === selectedId;
+  const shownSteps = stepsReady ? (steps.data?.list ?? []).filter((s) => s.run_id === selectedId) : [];
 
   return (
     <div className="flex flex-col gap-4 h-full">
@@ -31,7 +34,7 @@ export default function ActivityPage() {
         <h1 className="text-3xl font-bold">Agent activity</h1>
         <LiveDot ok={!runs.error && !steps.error} />
       </div>
-      <div className="grid gap-6 grid-cols-1 xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
+      <div className="grid gap-6 grid-cols-1 lg:grid-cols-[13rem_minmax(0,1fr)_19rem] 2xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
         <section>
           <div className="flex items-center justify-between mb-2">
             <h2 className="font-semibold text-muted-foreground">Runs</h2>
@@ -54,8 +57,9 @@ export default function ActivityPage() {
             What the agent did {selectedId ? `(${selectedId})` : ""}
           </h2>
           {steps.error && <ErrorNote message={steps.error} />}
-          {selectedId && steps.loading && <Loading />}
-          {!steps.loading && selectedId && shownSteps.length === 0 && <Empty>No steps yet.</Empty>}
+          {!runs.loading && !selectedId && <Empty>Pick a run to see its steps.</Empty>}
+          {selectedId && !stepsReady && !steps.error && <Loading label="Loading steps" />}
+          {selectedId && stepsReady && shownSteps.length === 0 && <Empty>No steps yet. The agent is starting.</Empty>}
           {shownSteps.length > 0 && <StepTimeline steps={shownSteps} />}
         </section>
 
@@ -71,7 +75,10 @@ export default function ActivityPage() {
 // Shows the screen is polling (every 2 s). Colour + word, never colour alone.
 function LiveDot({ ok }: { ok: boolean }) {
   return (
-    <span className={ok ? "flex items-center gap-1.5 text-sm text-emerald-700" : "flex items-center gap-1.5 text-sm text-red-700"}>
+    <span
+      role="status"
+      className={ok ? "flex min-w-32 items-center gap-1.5 text-sm text-emerald-700" : "flex min-w-32 items-center gap-1.5 text-sm text-red-700"}
+    >
       <span className={ok ? "size-2.5 rounded-full bg-emerald-500 animate-pulse" : "size-2.5 rounded-full bg-red-500"} />
       {ok ? "Live" : "Reconnecting"}
     </span>

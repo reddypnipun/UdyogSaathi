@@ -1,6 +1,6 @@
 # Priyanshu: progress
 
-Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 evening (Day 2 merged into `main`; Day 2 + Day 3 screens checked live against
+Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 (branch `priyanshu/Y4-simulate-polish-script`, from `priyanshu/Y3-enquiry-costing`). Before: Day 3 evening (Day 2 merged into `main`; Day 2 + Day 3 screens checked live against
 `main` after Tarang's T2.4 live routes, PR #15).
 
 ## Done
@@ -57,7 +57,25 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 evening (Day 2 merged into `
   longer gives "Best" to a supplier's older quote that a newer confirmed quote replaced (shown as "Older quote,
   replaced by a newer one", same rule as engine latest_per_supplier).
 
+- DONE Y4.1 Simulate box (`web/src/components/simulate-box.tsx`, `web/src/lib/simulate.ts`): hidden panel, Alt+S
+  (or the ` key) shows/hides it, Esc closes. Buttons: Sharma voice note, Buyer enquiry, Injection attempt, Owner:
+  quote 110 (texts from MASTER_PLAN section 8), free text with a phone select (seed phones), Confirm rate (latest
+  unconfirmed rate) and Approve (latest pending approval). Messages call POST /simulate/message. Buttons call POST
+  /simulate/button {from_phone, button_id: "confirm_rate:<id>" | "approve:<id>"} and fall back to POST
+  /rates/{id}/confirm and POST /approvals/{id}/decide while that route is missing (404/405). The owner's number comes
+  from NEXT_PUBLIC_SIM_OWNER_PHONE in web/.env.local (must match the API's OWNER_PHONE).
+  On mocks (`web/src/lib/mock-simulate.ts`) each message starts a scripted run whose steps appear one by one, then
+  updates the owner's phone, the rate book or the approvals, so the whole demo can be rehearsed with no API.
+- DONE Y4.2 Polish: sidebar shows icons only below 1536 px so Agent activity keeps three columns on a 1280/1366 px
+  projector; owner's phone fits the screen height and uses 18 px text; timeline titles bigger; "Open costing" link
+  on the "Costed the order" step; switching runs shows "Loading steps" instead of a flash of "No steps yet"; costing
+  light placeholder has the same height as the light (no jump); fixed-width Live indicator.
+- DONE Y4.3 first draft of `docs/demo/DEMO_SCRIPT.md` (table: time, who, action, screen, narrator line, fallback; 3:00).
+  Verified: `npm run lint` and `npm run build` pass; Simulate box and all scenes checked in a browser on mocks at
+  1280x720 and 1366x768. Not checked against the live API yet.
+
 ## In progress
+- Y4.4 three clean runs and the backup video (with the team).
 
 ## Blocked (needs a person, data or an account)
 - No mock file exists for /runs, /owner/outbox, /parties. Temporary mocks are in `web/src/lib/mock-extra.ts`
@@ -79,6 +97,8 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 3 evening (Day 2 merged into `
 - Nipun/Tarang: changing Settings changes the light from /price at once, but the stored result's floor /
   suggested / stretch chips keep the old prices until the enquiry is costed again. Re-cost on PUT /settings?
 - No GET /enquiries list route, so the Enquiries page shows only the New enquiry form.
+- Tarang: POST /simulate/button {from_phone, button_id} (same ids as the WhatsApp buttons) is not on the API yet.
+  The Simulate box works without it (dashboard routes), but the plan wants the owner-button path.
 - Tarang: after Approve, the run on Agent activity still says "Waiting for approval" (the approval is approved and
   sent, but AgentRun.status is not updated).
 - Tarang: GET /rates could send a `replaced` flag (engine latest_per_supplier) so the Rate book does not repeat

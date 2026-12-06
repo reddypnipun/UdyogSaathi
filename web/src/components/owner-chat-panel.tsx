@@ -19,11 +19,12 @@ export function OwnerChatPanel() {
         <div className="font-semibold">UdyogSaathi agent</div>
         <div className="text-xs opacity-80">Owner&apos;s WhatsApp</div>
       </div>
-      <div className="h-[28rem] overflow-y-auto bg-[#efeae2] px-3 py-3 rounded-b-[1.4rem] flex flex-col gap-2">
+      <div className="h-[min(28rem,calc(100vh-14rem))] min-h-64 overflow-y-auto bg-[#efeae2] px-3 py-3 rounded-b-[1.4rem] flex flex-col gap-2">
+        {!data && !error && <p className="text-sm text-slate-500 text-center mt-8">Loading messages...</p>}
         {error && !data && <p className="text-sm text-red-700">{error}</p>}
         {data?.length === 0 && <p className="text-sm text-slate-500 text-center mt-8">No messages yet</p>}
         {data?.map((m, i) => (
-          <div key={i} className="step-in max-w-[85%] self-start rounded-lg rounded-tl-none bg-white px-3 py-2 text-[0.95rem] shadow-sm whitespace-pre-wrap">
+          <div key={i} className="step-in max-w-[85%] self-start rounded-lg rounded-tl-none bg-white px-3 py-2 text-base shadow-sm whitespace-pre-wrap">
             {m}
           </div>
         ))}
