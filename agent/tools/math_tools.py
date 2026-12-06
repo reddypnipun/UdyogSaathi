@@ -45,6 +45,25 @@ def find_recipe(store, product: str):
     return None
 
 
+def with_party_names(result, store):
+    """Engine labels name parties by id ("steel (s_sharma, Rs 84.20/kg)"); the owner reads names. Text only:
+    ids in best_supplier_id / best_transporter_id / stale_rate_ids stay ids, and no number changes."""
+    import re
+    ids = set(re.findall(r"\b[a-z]+_[a-z0-9_]+\b", " ".join(
+        [c.label for c in result.breakdown] + result.reasons + result.options + result.warnings)))
+    names = {i: p.name for i in ids if (p := store.get_party(i)) is not None}
+    if not names:
+        return result
+    pat = re.compile(r"\b(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")\b")
+    sub = lambda t: pat.sub(lambda m: names[m.group(1)], t)  # noqa: E731
+    for c in result.breakdown:
+        c.label = sub(c.label)
+    result.reasons = [sub(t) for t in result.reasons]
+    result.options = [sub(t) for t in result.options]
+    result.warnings = [sub(t) for t in result.warnings]
+    return result
+
+
 def cost_enquiry_tool(args: CostIn, ctx: ToolContext) -> ToolResult:
     from engine import cost_enquiry
     s = ctx.store
@@ -66,6 +85,7 @@ def cost_enquiry_tool(args: CostIn, ctx: ToolContext) -> ToolResult:
     if isinstance(out, Missing):
         return ToolResult(ok=False, error="missing: " + ", ".join(out.missing))
     out.warnings = flagged + out.warnings
+    out = with_party_names(out, s)
     s.save_result(out)
     return ToolResult(ok=True, data=out.model_dump(mode="json"))
 

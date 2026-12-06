@@ -40,7 +40,8 @@ Three beats, from MASTER_PLAN section 8:
 2. **Enquiry to quote:** buyer asks 500 brackets at Rs 120 -> "amber, 15.5% margin; suggested Rs 126.73 is green" -> owner approves -> buyer phone gets the quote.
 3. **Safe by design:** injection attempt blocked (G1); "quote Rs 110" refused (G5, below walk-away).
 
-Backup: Simulate box (same code path), then the backup video.
+Backup: Simulate box (same code path, Alt+S), then the backup video.
+Minute-by-minute script, who clicks what and the fallbacks: `docs/demo/DEMO_SCRIPT.md` (Priyanshu, PR #16).
 
 > Numbers above are what the engine returns for the demo data (tested in `agent/tests/test_red_team.py` and `engine/tests/test_cost.py`): W = Rs 101.38, walk-away Rs 119.27 (never shown outside), suggested Rs 126.73.
 
@@ -50,8 +51,11 @@ Backup: Simulate box (same code path), then the backup video.
 - Gemini does two things only: **read** messy input into fixed JSON (QuoteDraft, EnquiryDraft) and **choose** the next tool.
 - Agent loop: event -> context -> Gemini picks a tool -> guardrails check -> tool runs -> result back. Max 8 steps.
 - 14 tools in 5 groups: read, book, math, market (live steel benchmark, CommodityPriceAPI), action.
-- Extraction accuracy on our Hinglish test set: **100% of fields (22/22) on the first 7 cases** (`python -m agent.evals.run_evals`, gemini-3.5-flash-lite, run 2026-12-05). `[FILL: final number once Pallavi grows the set to 20+ cases (P1.4/P3.1)]`
-- `[FILL: Pallavi's 3 lines]`
+- Extraction accuracy on our Hinglish test set: **99.5% of fields (204/205) on 20 cases, 0 invented values**, 19 of 20 cases perfect (`python -m scripts.eval_extract`, gemini-3.5-flash-lite, run 2026-12-06). The one miss: "MS angal" kept as written.
+- DRAFT for Pallavi to confirm or rewrite:
+  - "Suppliers write Hinglish, send voice notes, skip the GST. Gemini turns that into one fixed form, and anything it can't find stays empty and becomes a question to the owner."
+  - "Gemini also chooses the next tool, but it never sees a tool it isn't allowed to use on that message."
+  - "Every rate is read back to the owner before it is used. A voice note is never treated as a firm rate."
 
 ---
 
@@ -59,7 +63,10 @@ Backup: Simulate box (same code path), then the backup video.
 - WhatsApp Cloud API -> FastAPI webhook -> agent loop (Gemini API) -> engine -> approvals -> WhatsApp. Live steel prices from CommodityPriceAPI.
 - 12 guardrails in code, each with a test: allowlist per event (G1), schema (G2), approval gate (G3), owner-only messages (G4), never below walk-away (G5), every number from a tool (G6), leak check (G7), stale rates (G8), budgets (G9), untrusted input wrapped (G10), unknown stays unknown (G11), read-back before use (G12).
 - Every step is stored and shown in the Agent activity screen.
-- `[FILL: Tarang's 3 lines + architecture diagram screenshot]`
+- DRAFT for Tarang to confirm or rewrite (diagram screenshot still to add):
+  - "Real WhatsApp in, real WhatsApp out: the webhook checks Meta's signature, drops repeat messages and answers in under a second."
+  - "Only one function can send to a buyer or supplier, the approval step, and it checks for leaks again right before sending."
+  - "If WhatsApp fails on stage, the Simulate box sends the same message down the same code path."
 
 ---
 

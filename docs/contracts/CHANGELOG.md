@@ -21,11 +21,15 @@ gets a line here in the same `contract` PR. Newest first.
 ## Requests received
 | From | Request | Decision | Why |
 |---|---|---|---|
-| (none yet) | | | |
+| Priyanshu (Y2/Y3 progress) | Mock files for /runs, /owner/outbox, /parties | Approved 2026-12-06: `web/mock/runs.json`, `owner_outbox.json`, `parties.json` | Screens need them in mock mode; shapes are existing models, nothing new. |
+| Priyanshu (Y3) | Mock files for /enquiries/{id}/price and GET/PUT /settings | Approved 2026-12-06: `web/mock/price_point.json` (engine.price_check at Rs 120 on `enquiry_result.json`), `settings.json` | Same: existing models only. |
+| Priyanshu (Y3) | Party names instead of ids in costing labels | Approved 2026-12-06: the `cost_enquiry` tool writes party names in breakdown labels, reasons and options | Text only, no field change; engine stays pure. |
+| Priyanshu (Y3) | Re-cost stored results when Settings change | Passed to Tarang (`PUT /settings` is his route) | `price_check` already uses the new Settings; only the stored price chips are old. |
 
 ## Changes after the baseline
 | Date | Change | Contract impact |
 |---|---|---|
+| 2026-12-06 | New mock files `web/mock/runs.json`, `owner_outbox.json`, `parties.json`, `settings.json`, `price_point.json`; `test_contracts.py` checks every mock against the models | Additive. Priyanshu can move her temporary mocks from `web/src/lib/mock-extra.ts` and `mock-costing.ts` to these files. |
 | 2026-12-06 | `GET /rates` rows add `party_name`, `landed_per_kg`, `reliability`, `stale` (Tarang, PR #15) | Additive; matches `web/mock/rates.json`. |
 | 2026-12-05 | `cost_enquiry` uses only each supplier's latest rate per material (`engine.cost.latest_per_supplier`) | No signature change. A supplier's newer quote replaces the older one, so the demo shows amber after Sharma's voice note. |
 | 2026-12-04 | `Settings` gets a validator (N3.4): floor 0-60%, cushion 0-10%, buffers 0-20%, target > floor, stretch > target | No field changed. `PUT /settings` now returns 422 for bad values. |
