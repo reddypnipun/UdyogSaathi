@@ -42,7 +42,6 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
         {"tool": "notify_owner", "input": {"text": "Pune Auto: 500 brackets at Rs 120 is GREEN. "
                                                    "Suggested Rs 124.20. Drafting quote at 120."}},
         {"tool": "draft_quote", "input": {"enquiry_id": enq, "price_per_piece": "120"}},
-        {"text": "Costed the enquiry and drafted a quote at Rs 120 for your approval."},
     ], extractions={"EnquiryDraft": [draft]})
     run = run_agent(buyer_event(), s, llm, build_registry())
 
@@ -56,6 +55,9 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
     assert a.args["price_per_piece"] == "120"
     assert len(s.owner_outbox) == 1 and "GREEN" in s.owner_outbox[0]
     assert sent == []  # nothing went to the buyer: only the owner's approval sends it
+    # closing line written in code, no Gemini turn after draft_quote
+    assert len(llm.calls) == 5
+    assert run.final_text == f"Waiting for your approval: quote to Pune Auto Components ({a.id})."
 
 
 def test_stage_rate_missing_fields_final_says_not_saved():
