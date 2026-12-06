@@ -56,11 +56,16 @@ export default function RatesPage() {
     }
   }
 
-  const rows = (rates.data ?? [])
-    .map((r) => (confirmed.has(r.id) ? { ...r, confirmed_by_owner: true } : r))
-    .sort((a, b) => landedKey(a) - landedKey(b));
-  // "Best" = cheapest landed among confirmed, fresh rates. Rows are already sorted by landed cost.
-  const best = rows.find((r) => rateStatus(r) === "confirmed" && landedKey(r) !== Number.POSITIVE_INFINITY);
+  const live = (rates.data ?? []).map((r) => (confirmed.has(r.id) ? { ...r, confirmed_by_owner: true } : r));
+  const rows = [...live].sort((a, b) => landedKey(a) - landedKey(b));
+  // A supplier's newer confirmed quote replaces the older one (engine/cost.py latest_per_supplier: latest quoted_on,
+  // a later entry wins a tie), so the older row is never "Best". Ordering only, no maths. TODO(Tarang): send this
+  // as a flag from GET /rates so the rule lives in one place.
+  const replaced = replacedIds(live);
+  // "Best" = cheapest landed among confirmed, fresh, current rates. Rows are already sorted by landed cost.
+  const best = rows.find(
+    (r) => rateStatus(r) === "confirmed" && !replaced.has(r.id) && landedKey(r) !== Number.POSITIVE_INFINITY
+  );
 
   return (
     <div className="flex flex-col gap-4">
@@ -91,8 +96,24 @@ export default function RatesPage() {
       {rates.error && <ErrorNote message={rates.error} />}
       {!rates.loading && !rates.error && rows.length === 0 && <Empty>No rates yet. Forward a supplier voice note.</Empty>}
       {rows.length > 0 && (
-        <RateTable rows={rows} parties={parties} bestId={best?.id ?? null} confirming={confirming} onConfirm={confirm} />
+        <RateTable rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced} confirming={confirming} onConfirm={confirm} />
       )}
     </div>
   );
+}
+
+function replacedIds(rates: RateRow[]): Set<string> {
+  const latest = new Map<string, RateRow>();
+  for (const r of rates) {
+    if (!r.confirmed_by_owner || !r.quoted_on) continue;
+    const k = `${r.party_id}|${r.material.toLowerCase()}`;
+    const cur = latest.get(k);
+    if (!cur || r.quoted_on >= (cur.quoted_on ?? "")) latest.set(k, r);
+  }
+  const out = new Set<string>();
+  for (const r of rates) {
+    const cur = latest.get(`${r.party_id}|${r.material.toLowerCase()}`);
+    if (r.confirmed_by_owner && cur && cur.id !== r.id) out.add(r.id);
+  }
+  return out;
 }

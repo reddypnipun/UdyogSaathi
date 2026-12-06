@@ -26,12 +26,14 @@ export function RateTable({
   rows,
   parties,
   bestId,
+  replacedIds,
   confirming,
   onConfirm,
 }: {
   rows: RateRow[];
   parties: Record<string, Party>;
   bestId: string | null;
+  replacedIds: Set<string>;
   confirming: Set<string>;
   onConfirm: (r: RateRow) => void;
 }) {
@@ -60,9 +62,10 @@ export function RateTable({
             const reliability =
               r.reliability !== undefined ? r.reliability : party?.reliability ?? (party?.is_new ? null : undefined);
             const best = r.id === bestId;
+            const replaced = replacedIds.has(r.id);
             const busy = confirming.has(r.id);
             return (
-              <tr key={r.id} className={cn("border-t", best && "bg-emerald-50/70", rateStatus(r) === "stale" && "text-muted-foreground")}>
+              <tr key={r.id} className={cn("border-t", best && "bg-emerald-50/70", (rateStatus(r) === "stale" || replaced) && "text-muted-foreground")}>
                 <td className="px-3 py-3 font-semibold">
                   <div className="flex items-center gap-2">
                     {r.party_name ?? party?.name ?? r.party_id}
@@ -86,6 +89,9 @@ export function RateTable({
                     <Badge variant="outline" className={cn("text-sm", st.className)}>
                       <Icon /> {st.label}
                     </Badge>
+                    {replaced && (
+                      <span className="text-sm text-muted-foreground">Older quote, replaced by a newer one</span>
+                    )}
                     {rateStatus(r) === "awaiting" && (
                       <Button size="sm" disabled={busy} onClick={() => onConfirm(r)}>
                         {busy ? <Loader2 className="animate-spin" /> : <CheckCircle2 />} Confirm

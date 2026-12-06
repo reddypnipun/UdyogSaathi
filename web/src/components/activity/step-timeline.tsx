@@ -1,4 +1,5 @@
 "use client";
+import { useState } from "react";
 import { timeOf } from "@/lib/format";
 import type { AgentStep } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -20,6 +21,9 @@ function StepItem({ step }: { step: AgentStep }) {
   const tone = TONE_CLASSES[meta.tone];
   const Icon = meta.icon;
   const isBlock = step.type === "guardrail_block";
+  // Tool results can be long JSON (a whole costing): show 3 lines, click to see all. Blocks always show in full.
+  const long = !isBlock && step.summary.length > 160;
+  const [open, setOpen] = useState(false);
   return (
     <li className="step-in relative flex gap-3">
       <span className={cn("z-10 flex size-10 shrink-0 items-center justify-center rounded-full border", tone.dot)}>
@@ -33,11 +37,17 @@ function StepItem({ step }: { step: AgentStep }) {
         <p
           className={cn(
             "mt-0.5 break-words",
-            isBlock ? "text-red-900" : "text-sm text-muted-foreground font-mono"
+            isBlock ? "text-red-900" : "text-sm text-muted-foreground font-mono",
+            long && !open && "line-clamp-3"
           )}
         >
           {step.summary}
         </p>
+        {long && (
+          <button type="button" className="mt-1 text-sm underline" onClick={() => setOpen((o) => !o)}>
+            {open ? "Show less" : "Show all"}
+          </button>
+        )}
       </div>
     </li>
   );

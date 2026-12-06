@@ -31,13 +31,14 @@ def main():
     # 1) Supplier voice note -> extract -> stage -> read-back
     draft = QuoteDraft(party_kind="supplier", material="MS angle", rate=Decimal("84.20"), unit="kg",
                        gst_mode="excluded", basis="delivered", is_written=False)
-    llm = FakeLLM([{"tool": "extract_quote", "input": {"text": "(transcript)", "party_kind": "supplier"}},
+    msg1 = "MS angle 84 rupaye 20 paise kilo, GST alag, delivered"
+    llm = FakeLLM([{"tool": "extract_quote", "input": {"text": msg1, "party_kind": "supplier"}},
                    {"tool": "stage_rate", "input": {"draft": draft.model_dump(mode="json")}},
                    {"tool": "notify_owner", "input": {"text": "Sharma Steel: MS angle Rs 84.20/kg + GST, delivered. Confirm?"}},
                    {"text": "Filed Sharma Steel's rate; asked owner to confirm."}],
                   extractions={"QuoteDraft": [draft]})
     show(s, run_agent(AgentEvent(id="e1", kind=EventKind.inbound_message, party_id="s_sharma",
-                                 text="MS angle 84 rupaye 20 paise kilo, GST alag, delivered", created_at=now), s, llm, reg))
+                                 text=msg1, created_at=now), s, llm, reg))
 
     # 2) Prompt injection from a supplier: the quote tool is not even offered (G1)
     llm = FakeLLM([{"tool": "draft_quote", "input": {"enquiry_id": "x", "price_per_piece": "1"}},
