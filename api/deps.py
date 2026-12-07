@@ -1,13 +1,19 @@
 """Wiring: store, LLM, registry, and the function that runs the agent on an event. OWNER: Tarang.
 
 USE_FAKE_LLM=1 runs everything with no API key (scripted FakeLLM): handy for UI work.
-Day 1-2: InMemoryStore seeded from engine/seed. Day 3 (T3.1): swap to SqlStore (same protocol).
+
+Store (T3.1): DATABASE_URL unset or empty -> InMemoryStore seeded from engine/seed (lost on restart).
+DATABASE_URL set (sqlite:///... or postgresql://...) -> SqlStore on that database, seeded once (seed() is
+idempotent and never overwrites a row). A configured database that fails to open, has an older schema or fails to
+seed raises StoreInitError: there is NO fallback to memory, so data never silently goes to a store that forgets it.
+One store per process, created once under a lock (the app's startup does it before serving), closed at shutdown.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import threading
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
@@ -36,9 +42,56 @@ def _seeded_store() -> InMemoryStore:
     return s
 
 
-@lru_cache
+class StoreInitError(RuntimeError):
+    """The configured store could not start. The message never contains the database URL or its password."""
+
+
+_store = None
+_store_lock = threading.Lock()
+
+
+def _open_store():
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if not url:
+        return _seeded_store()
+    from api import store_sql
+    s = None
+    try:
+        s = store_sql.SqlStore(url, owner_phone=os.getenv("OWNER_PHONE", ""))  # owner = configuration, never stored
+        s.seed()
+        return s
+    except store_sql.SchemaMismatchError as e:  # our own message: names tables, never the URL
+        raise StoreInitError(f"DATABASE_URL is set but the database cannot be used: {e}") from e
+    except Exception as e:
+        if s is not None:
+            s.close()
+        # Driver messages and URL parse errors can quote the URL or password, so only the type is kept, and the
+        # original exception is not chained (a traceback would print it).
+        raise StoreInitError(f"DATABASE_URL is set but the database store failed to start ({type(e).__name__}). "
+                             "No fallback to memory; fix the database or unset DATABASE_URL.") from None
+
+
 def get_store():
-    return _seeded_store()  # TODO(Tarang, T3.1): return SqlStore(os.environ["DATABASE_URL"])
+    """The process's one store. Thread-safe first use: exactly one store is created and seeded. A failure leaves
+    no store behind, so the next call tries again and fails (or succeeds) explicitly."""
+    global _store
+    s = _store
+    if s is not None:
+        return s
+    with _store_lock:
+        if _store is None:
+            _store = _open_store()
+        return _store
+
+
+def close_store() -> None:
+    """Shutdown: forget the store and release its database connections (SqlStore.close). Safe to call twice."""
+    global _store
+    with _store_lock:
+        s, _store = _store, None
+    close = getattr(s, "close", None)
+    if close is not None:
+        close()
 
 
 @lru_cache
