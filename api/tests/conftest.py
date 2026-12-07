@@ -11,3 +11,6 @@ os.environ["DATABASE_URL"] = ""
 os.environ["UNIT_NAME"] = "Shree Ganesh Fabricators"
 # T4.1: every /simulate route needs SIMULATE_ENABLED=1 (and dry run); tests that check the gate set it themselves.
 os.environ["SIMULATE_ENABLED"] = "1"
+# Tests never call Gemini: agent routes check USE_FAKE_LLM before writing (deps.require_agent), and tests script the
+# LLM by patching deps.get_llm. Tests of the missing-key path unset it themselves.
+os.environ["USE_FAKE_LLM"] = "1"
