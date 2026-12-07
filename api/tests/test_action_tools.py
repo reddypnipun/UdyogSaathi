@@ -1,12 +1,15 @@
-"""T3.2 Phase A: draft_quote and request_rates on InMemoryStore AND SqlStore (temporary SQLite file). OWNER: Tarang.
+"""T3.2: draft_quote and request_rates on InMemoryStore AND SqlStore (temporary SQLite file). OWNER: Tarang.
 
 The tools are called directly with a ToolContext (event date = "today", as cost_enquiry uses it), and the decision
-goes through the real POST /approvals/{id}/decide route. WhatsApp runs in dry run with the network blocked: the
-only sends that can happen are the ones a test approves, and the transport log shows them.
+goes through the real POST /approvals/{id}/decide route (its "today" is approvals._today, pinned here). WhatsApp runs
+in dry run with the network blocked: the only sends that can happen are the ones a test approves, and the transport
+log shows them. Phase A: validity, buyer, paise, recipients, quantity. Phase B: UNIT_NAME, the full confidential
+inventory, field-aware G7, trusted material/product names, expiry at approval time.
 """
 from __future__ import annotations
 
 import re
+import threading
 from datetime import date, datetime
 from decimal import Decimal as D
 
@@ -17,20 +20,25 @@ from sqlalchemy import insert
 
 import api.deps
 import api.main
+from agent import guardrails
 from agent.registry import ToolContext
 from agent.tools import action_tools
-from agent.tools.action_tools import DraftQuoteIn, RequestRatesIn, draft_quote, quote_secrets, request_rates
-from api import whatsapp
-from shared.models import (AgentEvent, CostLine, Enquiry, EnquiryResult, EventKind, Light, Party, PartyType,
-                           PricePoint)
+from agent.tools.action_tools import (DraftQuoteIn, NotifyIn, RequestRatesIn, confidential_values, draft_quote,
+                                      notify_owner, request_rates)
+from api import approvals, whatsapp
+from shared.models import (AgentEvent, ApprovalRequest, Basis, CostLine, Enquiry, EnquiryResult, EventKind, Light,
+                           Party, PartyType, PricePoint, Rate)
 
 OWNER = "910000000099"
 BUYER = "910000000021"  # b_auto in the seed
 ENQ_AT = datetime(2026, 12, 4, 10, 30)
+UNIT = "Test Unit Fabricators"  # deterministic UNIT_NAME for these tests
+DECIDE_DAY = date(2026, 12, 5)  # approvals._today unless a test pins another day
 client = TestClient(api.main.app)
 
 EXTRA = [Party(id="s_nophone", name="Mute Steel", type=PartyType.supplier, phone=""),
          Party(id="s_badphone", name="Plus Steel", type=PartyType.supplier, phone="+91 98765 43210"),
+         Party(id="s_floor", name="Floor Traders", type=PartyType.supplier, phone="910000000077"),
          Party(id="b_nophone", name="Silent Buyer", type=PartyType.buyer, phone=""),
          Party(id="b_short", name="Short Buyer", type=PartyType.buyer, phone="12345")]
 
@@ -38,13 +46,14 @@ EXTRA = [Party(id="s_nophone", name="Mute Steel", type=PartyType.supplier, phone
 @pytest.fixture(autouse=True)
 def env(monkeypatch):
     for k, v in {"WHATSAPP_DRY_RUN": "1", "USE_FAKE_LLM": "1", "STT_PROVIDER": "fake", "OWNER_PHONE": OWNER,
-                 "WHATSAPP_APP_SECRET": ""}.items():
+                 "WHATSAPP_APP_SECRET": "", "UNIT_NAME": UNIT}.items():
         monkeypatch.setenv(k, v)
 
     def no_network(self, request):
         raise AssertionError(f"real network call attempted to {request.url.host}")
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
     monkeypatch.setattr(api.deps, "process_event", lambda event: None)  # the approval_decided run is not under test
+    monkeypatch.setattr(approvals, "_today", lambda: DECIDE_DAY)
     whatsapp._clear_transport_log()
     yield
     whatsapp._clear_transport_log()
@@ -62,8 +71,9 @@ def _result(enquiry_id="enq_t"):
                          walk_away=D("119.27"))
 
 
-def _enquiry(eid="enq_t", buyer_id="b_auto", created_at=ENQ_AT, freight_payer="seller"):
-    return Enquiry(id=eid, buyer_id=buyer_id, product="steel bracket", qty=500, place="Pune",
+def _enquiry(eid="enq_t", buyer_id="b_auto", created_at=ENQ_AT, freight_payer="seller", qty=500,
+             product="steel bracket"):
+    return Enquiry(id=eid, buyer_id=buyer_id, product=product, qty=qty, place="Pune",
                    freight_payer=freight_payer, outbound_freight_per_piece=D("2") if freight_payer == "seller"
                    else None, created_at=created_at)
 
@@ -174,7 +184,7 @@ def test_quote_approval_has_the_right_recipient_args_and_preview(store, payer, b
     assert (a.action, a.to_party_id, a.status.value, a.run_id) == ("send_quote", "b_auto", "pending", "run_t")
     assert a.args == {"enquiry_id": "enq_p", "price_per_piece": "126.73", "valid_until": "2026-12-07"}
     assert a.preview_text == (
-        f"Namaste Pune Auto Components ji. Quotation from {action_tools.UNIT_NAME}:\n"
+        f"Namaste Pune Auto Components ji. Quotation from {UNIT}:\n"
         f"steel bracket x 500 pcs @ Rs 126.73/pc ({basis}, GST extra).\n"
         "Valid till 2026-12-07. Reply YES to confirm the order.")
     assert res.data["preview"] == a.preview_text
@@ -218,12 +228,11 @@ def test_walk_away_rule_is_unchanged(store):
 
 
 # ================================================================ G7: draft and decision agree
-def test_quote_secrets_compare_by_value():
-    r = _result()
-    assert sorted(quote_secrets(r, None)) == sorted([D("119.27"), D("101.38"), D("99.36"), D("119.27")])
-    assert sorted(quote_secrets(r, "119.270")) == [D("99.36"), D("101.38")]  # the quoted price itself is disclosed
-    assert sorted(quote_secrets(r, D("119.27"))) == [D("99.36"), D("101.38")]
-    assert len(quote_secrets(r, "126.73")) == 4
+def test_confidential_values_are_amounts_listed_once():
+    every = confidential_values(_result())
+    assert len(every) == len(set(every))  # 119.27 is both walk-away and floor: listed once
+    assert {D("119.27"), D("99.36"), D("101.38"), D("126.73"), D("135.17"), D("67.36")} <= set(every)
+    assert D("119.270") in every  # compared as amounts
 
 
 @pytest.mark.parametrize("price", ["119.270", "119.27", "126.73", "126.730"])
@@ -294,7 +303,7 @@ def test_no_quantity_means_no_quantity_clause(store, kw):
     a = store.get_approval(res.pending_approval_id)
     assert a.preview_text == ("Namaste Sharma Steel ji. Please share today's rate for MS angle: Rs per kg, "
                               "GST extra or included, delivered or ex-works, valid till which date. "
-                              f"Dhanyavaad, {action_tools.UNIT_NAME}.")
+                              f"Dhanyavaad, {UNIT}.")
     assert a.args == {"material": "MS angle", "qty_hint": None}
     assert "regular order" not in a.preview_text and "()" not in a.preview_text
 
@@ -324,7 +333,7 @@ def test_a_quantity_hint_that_is_not_just_a_quantity_is_refused(store, hint):
 
 
 def test_the_request_preview_passes_the_leak_word_check_before_any_approval(store):
-    res = rates(store, ["s_sharma", "s_gupta"], material="MS angle, our margin is thin")
+    res = rates(store, ["s_sharma", "s_floor"])  # "Floor Traders": a party-book name with a leak word in it
     assert not res.ok and res.error.startswith("[G7]")
     assert store.list_approvals() == [] and nothing_sent()
 
@@ -338,3 +347,371 @@ def test_an_approved_request_sends_its_exact_preview_once(store):
     (msg,) = whatsapp.transport_log()
     assert msg["body"] == a.preview_text and msg["to"] == whatsapp.mask_phone("910000000001")
     assert decide(a.id).status_code == 409 and len(whatsapp.transport_log()) == 1
+
+
+# ======================================================================================================== PHASE B
+_MISSING = object()
+
+
+def hand_quote(store, preview, **args):
+    """A send_quote approval written directly (an older record, or one whose preview does not match its data)."""
+    a = {"enquiry_id": "enq_t", "price_per_piece": "126.73", "valid_until": "2026-12-07"}
+    a.update(args)
+    a = {k: v for k, v in a.items() if v is not _MISSING}
+    appr = ApprovalRequest(id=store.new_id("appr"), run_id="run_t", action="send_quote", to_party_id="b_auto",
+                           args=a, preview_text=preview, created_at=ENQ_AT)
+    store.add_approval(appr)
+    return appr
+
+
+def quote_text(qty="500", price="126.73", until="2026-12-07", product="steel bracket", basis="delivered",
+               buyer="Pune Auto Components", unit=UNIT):
+    return (f"Namaste {buyer} ji. Quotation from {unit}:\n"
+            f"{product} x {qty} pcs @ Rs {price}/pc ({basis}, GST extra).\n"
+            f"Valid till {until}. Reply YES to confirm the order.")
+
+
+def refused(store, res, word):
+    return (not res.ok and word.lower() in (res.error or "").lower() and res.pending_approval_id is None
+            and store.list_approvals() == [] and nothing_sent())
+
+
+# ================================================================ UNIT_NAME configuration
+def test_the_configured_unit_name_is_in_both_previews(store, monkeypatch):
+    monkeypatch.setenv("UNIT_NAME", "  Patil Engineering Works ")
+    q = store.get_approval(quote(store).pending_approval_id)
+    r = store.get_approval(rates(store, ["s_sharma"]).pending_approval_id)
+    assert "Quotation from Patil Engineering Works:\n" in q.preview_text
+    assert r.preview_text.endswith("Dhanyavaad, Patil Engineering Works.")
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "Ganesh\nFabricators", "Ganesh\x07Fab", "Ganesh\tFab",
+                                   "Ganesh Fab", "x" * 81])
+def test_a_missing_or_malformed_unit_name_creates_no_approval(store, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("UNIT_NAME", raising=False)
+    else:
+        monkeypatch.setenv("UNIT_NAME", value)
+    assert refused(store, quote(store), "UNIT_NAME")
+    assert refused(store, rates(store, ["s_sharma"]), "UNIT_NAME")
+
+
+def test_a_missing_unit_name_does_not_stop_anything_else(store, monkeypatch):
+    monkeypatch.delenv("UNIT_NAME", raising=False)
+    assert notify_owner(NotifyIn(text="Sharma Steel sent a rate."), ctx(store)).ok
+    assert client.get("/approvals").status_code == 200 and client.get("/health").status_code == 200
+    a = ApprovalRequest(id=store.new_id("appr"), run_id="run_t", action="request_rates", to_party_id="s_sharma",
+                        args={"material": "MS angle", "qty_hint": None}, created_at=ENQ_AT,
+                        preview_text="Namaste Sharma Steel ji. Please share today's rate for MS angle.")
+    store.add_approval(a)
+    assert decide(a.id).status_code == 200 and len(whatsapp.transport_log()) == 1  # already-approved text still goes
+
+
+# ================================================================ field-aware G7 (guardrails.check_outbound_fields)
+def _span(text, value, nth=0):
+    start = -1
+    for _ in range(nth + 1):
+        start = text.index(value, start + 1)
+    return (start, start + len(value), value)
+
+
+def test_public_fields_exempt_only_their_own_position():
+    text = "Dear ji. 119 pcs at Rs 126.73. Valid till 2026-12-07."
+    spans = [_span(text, "119"), _span(text, "126.73"), _span(text, "2026-12-07")]
+    secrets = [D("119.27"), D("2026.4"), D("126.73")]
+    assert guardrails.check_outbound_fields(text, secrets, spans) is None
+    for v in (D("119.27"), D("2026.4"), D("126.73")):  # the old strict check still refuses each collision
+        assert guardrails.check_outbound(text, [v]) is not None
+    leaked = "Dear ji. 119 pcs at Rs 126.73, cost 119. Valid till 2026-12-07."
+    spans = [_span(leaked, "119"), _span(leaked, "126.73"), _span(leaked, "2026-12-07")]
+    assert guardrails.check_outbound_fields(leaked, secrets, spans).guardrail == "G7"  # same number, other place
+    twice = "Rs 126.73/pc, our list Rs 126.73"
+    assert guardrails.check_outbound_fields(twice, [D("126.73")], [_span(twice, "126.73")]).guardrail == "G7"
+
+
+@pytest.mark.parametrize("spans", [
+    None, "0:3", [(0, 3)], [("0", "3", "119")], [(0, 3, 119)], [(5, 2, "x")], [(0, 999, "119")],
+    [(0, 3, "120")],  # value does not match the text
+    [(1, 3, "19")],  # splits the number 119
+    [(0, 3, "119"), (0, 3, "119")],  # overlapping
+    [(0, 14, "119 pcs at Rs ")],  # not a number or date: words cannot be exempted
+    [(0, len("119 pcs at Rs 126.73"), "119 pcs at Rs 126.73")],  # one span swallowing several fields
+])
+@pytest.mark.parametrize("secrets", [[], [D("119.27")]])
+def test_malformed_field_metadata_never_exempts_anything(spans, secrets):
+    text = "119 pcs at Rs 126.73"
+    block = guardrails.check_outbound_fields(text, secrets, spans)  # blocked even when nothing secret is in it
+    assert block is not None and block.guardrail == "G7"
+
+
+def test_leak_words_are_blocked_even_inside_and_around_public_fields():
+    text = "Rs 126.73/pc, margin 20"
+    assert guardrails.check_outbound_fields(text, [], [_span(text, "126.73")]).guardrail == "G7"
+    assert guardrails.check_outbound_fields("walk-away 2026-12-07", [], [(10, 20, "2026-12-07")]) is not None
+
+
+# ================================================================ the full confidential inventory
+def _rich_result(enquiry_id="enq_t"):
+    r = _result(enquiry_id)
+    r.breakdown = [CostLine(label="steel (Sharma Steel, Rs 84.20/kg delivered)", per_piece=D("67.36"),
+                            buffer_pct=D("0.03")),
+                   CostLine(label="conversion", per_piece=D("32.00"))]
+    r.price_points.append(PricePoint(name="buyer", price=D("120"), profit_per_piece=D("18.62"),
+                                     margin_pct=D("0.1552"), light=Light.amber))
+    r.price_points[2] = r.price_points[2].model_copy(update={"profit_per_piece": D("33.79"),
+                                                             "margin_pct": D("0.42")})
+    r.reasons = ["Sharma Steel at Rs 84.20/kg is 2.5% above last month (Rs 82.15)"]
+    return r
+
+
+def test_every_confidential_number_in_the_result_is_protected():
+    got = set(confidential_values(_rich_result()))
+    for v in ("99.36", "101.38", "119.27", "126.73", "135.17", "67.36", "32.00", "84.20", "33.79", "42", "82.15"):
+        assert D(v) in got, v
+    assert D("120") not in got  # the buyer's own price is the buyer's number, not ours
+
+
+@pytest.mark.parametrize("shown,price", [
+    ("99.36", "126.73"),  # expected cost
+    ("101.38", "126.73"),  # worst cost
+    ("119.27", "126.73"),  # walk-away / floor
+    ("135.17", "126.73"),  # stretch: internal pricing strategy
+    ("126.73", "135.17"),  # suggested, when another price is quoted
+    ("67.36", "126.73"),  # cost breakdown line
+    ("84.20", "126.73"),  # supplier rate inside a breakdown label
+    ("33.79", "126.73"),  # profit per piece
+    ("42%", "126.73"),  # margin
+    ("82.15", "126.73"),  # number from the owner-facing reasons
+])
+def test_each_confidential_value_is_blocked_at_decision_time(store, shown, price):
+    store.save_result(_rich_result())
+    a = hand_quote(store, f"Namaste Pune Auto Components ji. Our number: {shown}. Rs {price}/pc.",
+                   price_per_piece=price)
+    r = decide(a.id)
+    assert r.status_code == 422 and "G7" in r.json()["detail"]
+    assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
+
+
+# ================================================================ field-aware G7 through the real tools and route
+def _approve_and_check_sent(store, res):
+    assert res.ok, res.error
+    a = store.get_approval(res.pending_approval_id)
+    assert nothing_sent()
+    r = decide(a.id)
+    assert r.status_code == 200, r.json()
+    (msg,) = whatsapp.transport_log()
+    assert msg["body"] == a.preview_text and msg["to"] == whatsapp.mask_phone(BUYER)
+    return a
+
+
+def test_a_quantity_equal_to_a_rounded_secret_is_quoted_and_sent(store):
+    store.add_enquiry(_enquiry("enq_q", qty=119))  # 119 = walk-away 119.27 rounded
+    store.save_result(_result("enq_q"))
+    a = _approve_and_check_sent(store, quote(store, enquiry_id="enq_q"))
+    assert " x 119 pcs " in a.preview_text
+
+
+def test_a_validity_year_equal_to_a_rounded_secret_is_quoted_and_sent(store):
+    r = _result("enq_y")
+    r.worst_cost, r.expected_cost = D("2026.10"), D("2025.80")  # both round to the year 2026
+    r.walk_away = r.price_points[0].price = D("2400.00")
+    store.add_enquiry(_enquiry("enq_y"))
+    store.save_result(r)
+    a = _approve_and_check_sent(store, quote(store, price="2500", enquiry_id="enq_y"))
+    assert "Valid till 2026-12-07." in a.preview_text
+
+
+@pytest.mark.parametrize("price", ["119.27", "126.73", "135.17"])  # walk-away, suggested and stretch prices
+def test_a_selling_price_equal_to_an_internal_value_is_quoted_and_sent(store, price):
+    store.save_result(_rich_result())
+    _approve_and_check_sent(store, quote(store, price=price))
+
+
+def test_a_preview_that_does_not_match_its_record_gets_no_exemptions(store):
+    store.add_enquiry(_enquiry("enq_q", qty=119))
+    store.save_result(_result("enq_q"))
+    # the quantity written differs from the enquiry (500 vs 119 stored elsewhere): no field can be verified, so the
+    # strict check applies and 119 (walk-away 119.27 rounded) blocks it
+    a = hand_quote(store, quote_text(qty="119"), enquiry_id="enq_t")
+    assert decide(a.id).status_code == 422 and nothing_sent()
+
+
+def test_metadata_in_args_cannot_exempt_other_content(store):
+    # a price in args that equals a secret does not make that secret public outside the price field
+    a = hand_quote(store, quote_text(price="126.73").replace("Reply YES", "Cost 101.38. Reply YES"),
+                   price_per_piece="101.38")
+    assert decide(a.id).status_code == 422 and nothing_sent()
+    # a record that renders exactly but whose price is below the walk-away gets no price exemption: 101.38 is the
+    # worst cost, and the strict check finds it
+    c = hand_quote(store, quote_text(price="101.38"), price_per_piece="101.38")
+    assert decide(c.id).status_code == 422 and nothing_sent()
+    b = hand_quote(store, quote_text(), public_fields=[[0, 200, "anything"]])  # extra args keys are not trusted
+    assert decide(b.id).status_code == 200  # a matching quote still goes, the junk key is ignored
+
+
+def test_an_older_quote_that_cannot_be_verified_is_checked_strictly(store):
+    # e.g. drafted before Phase B with the product as the buyer wrote it: no exemptions, so a quoted price equal to
+    # an internal value (suggested 126.73) is refused rather than trusted from args
+    for product in ("Steel Brackets", "STEEL BRACKET"):  # the second has the same length: fields line up exactly
+        a = hand_quote(store, quote_text(product=product))
+        r = decide(a.id)
+        assert r.status_code == 422 and "G7" in r.json()["detail"] and nothing_sent()
+
+
+def test_an_unverifiable_preview_is_refused_even_with_no_secret_in_it(store):
+    a = hand_quote(store, quote_text().replace("Reply YES to confirm the order.", "Reply YES to confirm."))
+    r = decide(a.id)
+    assert r.status_code == 422 and "Draft the quote again" in r.json()["detail"]
+    assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
+
+
+def test_a_below_floor_price_cannot_get_through_the_decision(store):
+    assert D("110") not in confidential_values(_result())  # not a secret itself: only the floor rule stops it
+    a = hand_quote(store, quote_text(price="110.00"), price_per_piece="110.00")
+    r = decide(a.id)
+    assert r.status_code == 422 and "Draft the quote again" in r.json()["detail"]
+    assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
+
+
+def test_small_confidential_numbers_are_caught_outside_public_fields():
+    every = confidential_values(_result())
+    assert {D("17.89"), D("15"), D("0.15"), D("25.35")} <= set(every)  # profit, margin %, margin, profit
+    text = "Rs 126.73/pc x 12 pcs"
+    spans = [_span(text, "126.73"), _span(text, "12", nth=1)]  # the quantity, not the "12" inside 126.73
+    # the guardrail compares values as written; the inventory lists a margin both as 0.15 and as 15 (%)
+    for small, shown in ((D("17.89"), "17.89"), (D("17.89"), "18"), (D("0.15"), "0.15"), (D("15"), "15"),
+                         (D("3"), "3")):
+        leaked = f"{text}. Note {shown}"
+        assert guardrails.check_outbound_fields(leaked, [small], spans).guardrail == "G7", shown
+        assert guardrails.check_outbound(leaked, [small]) is None  # the strict check is unchanged for its callers
+    assert guardrails.check_outbound_fields(text, [D("12"), D("0")], spans) is None  # 12 only in its own field
+
+
+@pytest.mark.parametrize("unit,ok", [("Shed 15 Fabricators", False),  # 15 = the floor margin, 15%
+                                     ("Shed 18 Fabricators", False),  # 18 = profit 17.89 rounded
+                                     ("Shed 7 Fabricators", True)])
+def test_a_small_internal_number_in_a_quote_is_refused_at_draft(store, monkeypatch, unit, ok):
+    monkeypatch.setenv("UNIT_NAME", unit)
+    res = quote(store)
+    if ok:
+        assert res.ok
+    else:
+        assert not res.ok and res.error.startswith("[G7]") and store.list_approvals() == [] and nothing_sent()
+
+
+def test_a_quote_without_its_costing_result_is_not_sent(store):
+    a = hand_quote(store, quote_text(), enquiry_id="enq_gone")
+    r = decide(a.id)
+    assert r.status_code == 422 and "costing result" in r.json()["detail"]
+    assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
+
+
+def test_draft_and_decision_agree_on_a_real_quote(store):
+    store.save_result(_rich_result())
+    res = quote(store, price="126.73")
+    a = store.get_approval(res.pending_approval_id)
+    assert a.preview_text == quote_text()
+    assert decide(a.id).status_code == 200
+
+
+# ================================================================ trusted material and product names
+@pytest.mark.parametrize("given", ["MS angle", "ms angle", "  MS   ANGLE  "])
+def test_material_is_written_with_its_rate_book_name(store, given):
+    res = rates(store, ["s_sharma"], material=given)
+    a = store.get_approval(res.pending_approval_id)
+    assert "today's rate for MS angle:" in a.preview_text and a.args["material"] == "MS angle"
+
+
+@pytest.mark.parametrize("material", [
+    "MS angle for Pune Auto Components, we quote Rs 126.73",  # the reproduced disclosure
+    "HR sheet",  # not in the rate book
+    "MS angl",  # no near-match substitution
+    "MS angle; our cost is 99.36",
+    "",
+])
+def test_a_material_without_an_owner_confirmed_rate_is_refused(store, material):
+    assert refused(store, rates(store, ["s_sharma"], material=material), "material")
+
+
+def test_unconfirmed_or_rejected_rates_do_not_make_a_material_trusted(store):
+    unconfirmed = Rate(party_id="s_gupta", material="CR coil", rate_per_kg_ex_gst=D("70"), basis=Basis.delivered,
+                       quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 9))
+    store.add_rate(unconfirmed)
+    assert refused(store, rates(store, ["s_sharma"], material="CR coil"), "material")
+    store.decide_rate(unconfirmed.id, False)  # rejected
+    assert refused(store, rates(store, ["s_sharma"], material="CR coil"), "material")
+    other = Rate(party_id="s_gupta", material="GI pipe", rate_per_kg_ex_gst=D("90"), basis=Basis.delivered,
+                 quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 9))
+    store.add_rate(other)
+    store.decide_rate(other.id, True)  # the owner confirmed it: now it is in the rate book
+    res = rates(store, ["s_sharma"], material="gi pipe")
+    assert res.ok and store.get_approval(res.pending_approval_id).args["material"] == "GI pipe"
+
+
+@pytest.mark.parametrize("product", ["Steel Brackets", "MS bracket", "STEEL BRACKET"])
+def test_product_is_written_with_its_recipe_name(store, product):
+    store.add_enquiry(_enquiry("enq_n", product=product))
+    store.save_result(_result("enq_n"))
+    a = store.get_approval(quote(store, enquiry_id="enq_n").pending_approval_id)
+    assert "\nsteel bracket x 500 pcs @ Rs 126.73/pc" in a.preview_text
+    assert decide(a.id).status_code == 200  # the decision re-checks the same canonical text
+
+
+@pytest.mark.parametrize("product", ["steel bracket for Pune Auto, we quote Rs 126.73", "gate hinge",
+                                     "steel brackett"])
+def test_a_product_without_a_recipe_is_refused(store, product):
+    store.add_enquiry(_enquiry("enq_n", product=product))
+    store.save_result(_result("enq_n"))
+    assert refused(store, quote(store, enquiry_id="enq_n"), "product")
+
+
+# ================================================================ quote expiry at approval time
+@pytest.mark.parametrize("day,code", [(date(2026, 12, 5), 200), (date(2026, 12, 7), 200), (date(2026, 12, 8), 422)])
+def test_a_quote_is_sent_only_until_its_validity_date(store, monkeypatch, day, code):
+    a = store.get_approval(quote(store).pending_approval_id)  # valid till 2026-12-07
+    monkeypatch.setattr(approvals, "_today", lambda: day)
+    r = decide(a.id)
+    assert r.status_code == code
+    if code == 200:
+        assert len(whatsapp.transport_log()) == 1
+    else:
+        assert "expired" in r.json()["detail"] and "2026-12-07" in r.json()["detail"]
+        assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
+        assert decide(a.id).status_code == 409 and nothing_sent()
+
+
+@pytest.mark.parametrize("valid_until", [_MISSING, None, "", "not a date", "2026-13-01", "07-12-2026", 20261207,
+                                         "2026-12-07T00:00:00"])
+def test_a_quote_whose_validity_cannot_be_read_is_not_sent(store, valid_until):
+    a = hand_quote(store, quote_text(), valid_until=valid_until)
+    r = decide(a.id)
+    assert r.status_code == 422 and "valid" in r.json()["detail"]
+    assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
+
+
+def test_an_expired_quote_can_still_be_rejected(store, monkeypatch):
+    a = store.get_approval(quote(store).pending_approval_id)
+    monkeypatch.setattr(approvals, "_today", lambda: date(2026, 12, 9))
+    r = decide(a.id, approved=False)
+    assert r.status_code == 200 and r.json()["status"] == "rejected" and nothing_sent()
+
+
+def test_racing_approvals_of_an_expired_quote_send_nothing(store, monkeypatch):
+    a = store.get_approval(quote(store).pending_approval_id)
+    monkeypatch.setattr(approvals, "_today", lambda: date(2026, 12, 8))
+    barrier, codes = threading.Barrier(4), []
+
+    def go():
+        barrier.wait()
+        codes.append(decide(a.id).status_code)
+    threads = [threading.Thread(target=go) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(codes).count(422) == 1 and set(codes) <= {409, 422} and nothing_sent()
+    assert store.get_approval(a.id).status.value == "rejected"
+
+
+def test_rate_requests_have_no_expiry_check(store, monkeypatch):
+    a = store.get_approval(rates(store, ["s_sharma"]).pending_approval_id)
+    monkeypatch.setattr(approvals, "_today", lambda: date(2027, 6, 1))
+    assert decide(a.id).status_code == 200 and len(whatsapp.transport_log()) == 1

@@ -7,3 +7,5 @@ test sets DATABASE_URL itself (to a temporary SQLite file). No test creates a da
 import os
 
 os.environ["DATABASE_URL"] = ""
+# T3.2: the business name in outbound messages is configuration; tests use the demo name unless they set their own.
+os.environ["UNIT_NAME"] = "Shree Ganesh Fabricators"

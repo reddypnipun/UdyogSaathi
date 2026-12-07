@@ -6,7 +6,7 @@ POST /approvals/{id}/decide      {"approved": true|false, "note": "..."}
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -40,6 +40,27 @@ def _send_failure_detail(outcome: str, reason: str) -> str:
             "It will not be resent automatically. Fix the problem, then send it yourself.")
 
 
+def _today() -> date:
+    """The decision date for quote expiry (tests pin it)."""
+    return date.today()
+
+
+def _quote_expiry_problem(args, today: date) -> str | None:
+    """Why a quote must not be sent today, or None. valid_until is the stored YYYY-MM-DD written by draft_quote;
+    valid until today is still valid today. Missing or unreadable (e.g. a record from before T3.2) = not sent:
+    its expiry cannot be established."""
+    from agent.tools.action_tools import parse_valid_until
+    raw = args.get("valid_until") if isinstance(args, dict) else None
+    until = parse_valid_until(raw)
+    if until is None:
+        return ("Not sent: this quote has no readable validity date, so it cannot be checked for expiry. "
+                "It is rejected; draft a new quote.")
+    if until < today:
+        return (f"Not sent: this quote expired on {until} (valid till {until}). It is rejected; draft a new quote "
+                "with a fresh validity date.")
+    return None
+
+
 class DecideIn(BaseModel):
     approved: bool
     note: str | None = None
@@ -58,7 +79,7 @@ def decide_route(approval_id: str, body: DecideIn):
 
 def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     from agent import guardrails
-    from agent.tools.action_tools import quote_secrets
+    from agent.tools.action_tools import check_quote_approval
     from api.deps import get_store, process_event
     from api.whatsapp import OutboundError, send_text
     s = get_store()
@@ -66,16 +87,21 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     if pending is None or pending.status != ApprovalStatus.pending:
         raise HTTPException(409, "not pending")  # also stops a second approval from sending again
     if approved:
-        # Last line of defence (G7): leak check on the exact stored text, before the approval is claimed, so a
-        # blocked message is stored as rejected and never approved. No store lock or transaction is held here.
-        # The same protected values and the same by-amount rule for the quoted price as draft_quote (T3.2).
-        r = s.get_result(pending.args.get("enquiry_id", "")) if pending.action == "send_quote" else None
-        secrets = quote_secrets(r, pending.args.get("price_per_piece")) if r else []
-        block = guardrails.check_outbound(pending.preview_text, secrets)
-        if block:
+        # Last lines of defence, on the exact stored record, before the approval is claimed: a refused message is
+        # stored as rejected and never approved, and nothing is sent. No store lock or transaction is held here.
+        refusal = None
+        if pending.action == "send_quote":
+            refusal = _quote_expiry_problem(pending.args, _today())  # T3.2: never send an expired quote
+            if refusal is None:
+                block = check_quote_approval(s, pending)  # G7, same inventory and field rules as the draft
+                refusal = f"blocked by {block.guardrail}: {block.reason}" if block else None
+        else:
+            block = guardrails.check_outbound(pending.preview_text, [])
+            refusal = f"blocked by {block.guardrail}: {block.reason}" if block else None
+        if refusal:
             if s.decide_approval(approval_id, ApprovalStatus.rejected, by, note) is None:
                 raise HTTPException(409, "not pending")  # another decision won meanwhile: it stands, untouched
-            raise HTTPException(422, f"blocked by {block.guardrail}: {block.reason}")
+            raise HTTPException(422, refusal)
     a = s.decide_approval(approval_id, ApprovalStatus.approved if approved else ApprovalStatus.rejected, by, note)
     if a is None:
         raise HTTPException(409, "not pending")  # another request decided first; only its decision can send

@@ -8,24 +8,36 @@ Refused, with no approval created (T3.2): a quote whose validity (enquiry date +
 event date, a quote with no real buyer or no usable buyer number, a price with fractions of a paisa, a rate request
 with no valid recipient or a qty_hint that is not just a quantity. Unknown stays unknown: no "Sir", no invented
 quantity.
+
+Phase B: the business name is configuration (UNIT_NAME), never a made-up default. Outbound text uses only trusted
+names: the product as the recipe book names it (find_recipe: case, plural and "MS" forms of a recipe name, no
+near-matches) and the material as the owner-confirmed rate book names it (case and spacing only). Free text from the
+model or an extraction never reaches a supplier or buyer. G7 uses the full confidential inventory of the costing
+(confidential_values) and the field-aware check: only the buyer's quantity, the selling price and the validity date,
+at their own place in the template, may contain numbers that equal an internal value.
 """
 from __future__ import annotations
 
+import os
 import re
-from datetime import datetime, timedelta
+import unicodedata
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any, Optional
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
 from agent import guardrails
 from agent.registry import ToolContext, ToolSpec
-from agent.templates import render
+from agent.templates import render, render_fields
 from shared.models import ApprovalRequest, EnquiryResult, PartyType, ToolResult
 
-UNIT_NAME = "Shree Ganesh Fabricators"  # demo unit name; set from settings later (T3.2 Phase B, needs Nipun)
 PAISA = Decimal("0.01")
 MAX_RATE_REQUESTS = 5
+UNIT_NAME_MAX = 80
+NAME_MAX = 120  # longest product or material text looked up at all
+QUOTE_PUBLIC_FIELDS = ("qty", "price", "valid_until")  # buyer-visible facts in quote_to_buyer
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 # A number WhatsApp can be sent to: the same rule the send path checks (api.whatsapp._RECIPIENT_RE).
 _USABLE_PHONE = re.compile(r"[0-9]{8,15}")
 # qty_hint: one positive amount (up to 6 digits, up to 3 decimals) and one unit, nothing else.
@@ -62,6 +74,20 @@ def usable_phone(party) -> bool:
     return isinstance(party.phone, str) and bool(_USABLE_PHONE.fullmatch(party.phone))
 
 
+def unit_name() -> tuple[Optional[str], Optional[str]]:
+    """(the business name from UNIT_NAME, None) or (None, why it cannot be used). Read on every use, so a fixed
+    configuration takes effect without a restart. Never a default: a quote or request without it is refused."""
+    v = (os.getenv("UNIT_NAME") or "").strip()
+    if not v:
+        return None, ("UNIT_NAME (the business name written in messages to buyers and suppliers) is not configured; "
+                      "ask the owner to set it in the server configuration")
+    if len(v) > UNIT_NAME_MAX or any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+                                     for c in v):
+        return None, (f"UNIT_NAME is not a usable business name (one line, at most {UNIT_NAME_MAX} characters, no "
+                      "control characters); ask the owner to fix the server configuration")
+    return v, None
+
+
 def _as_decimal(value) -> Optional[Decimal]:
     try:
         d = Decimal(str(value))
@@ -70,15 +96,134 @@ def _as_decimal(value) -> Optional[Decimal]:
     return d if d.is_finite() else None
 
 
-def quote_secrets(result: EnquiryResult, quoted_price: Any) -> list[Decimal]:
-    """The values G7 protects in a quote, for draft_quote AND api.approvals.decide (one list, one rule): walk-away,
-    expected cost, worst cost and the floor price point. A value equal IN AMOUNT to the quoted selling price is
-    left out (that price is disclosed on purpose); 119.270 and 119.27 are the same amount. A missing or unreadable
-    quoted price leaves nothing out."""
-    values = [result.walk_away, result.expected_cost, result.worst_cost]
-    values += [pp.price for pp in result.price_points if pp.name == "floor"]
-    price = _as_decimal(quoted_price) if quoted_price is not None else None
-    return [v for v in values if price is None or Decimal(v) != price]
+def confidential_values(result: EnquiryResult) -> list[Decimal]:
+    """Every internal number of a costing, each amount once (G7 inventory; draft_quote and api.approvals.decide use
+    this one list): expected cost (C), worst cost (W), walk-away; each cost line's per-piece value and buffer (as a
+    percentage) and the numbers in its label (supplier rates); the floor, suggested and stretch prices (our pricing
+    strategy); every price point's profit per piece and margin (as a percentage); the numbers in the owner-facing
+    reasons, options and warnings. Not included: the buyer price point's own price (the buyer's number). The
+    selling price actually quoted is exempt only in its own field (guardrails.check_outbound_fields)."""
+    values = [result.expected_cost, result.worst_cost, result.walk_away]
+    for line in result.breakdown:
+        values += [line.per_piece, line.buffer_pct, line.buffer_pct * 100, *guardrails.numbers_in(line.label)]
+    for pp in result.price_points:
+        if pp.name != "buyer":
+            values.append(pp.price)
+        values += [pp.profit_per_piece, pp.margin_pct, pp.margin_pct * 100]
+    for text in result.reasons + result.options + result.warnings:
+        values += guardrails.numbers_in(text)
+    out: list[Decimal] = []
+    for v in values:
+        v = abs(Decimal(v))
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def _short(text: str, n: int = 40) -> str:
+    t = " ".join(str(text).split())
+    return t if len(t) <= n else t[:n] + "..."
+
+
+def _canonical_product(store, product: str) -> tuple[Optional[str], Optional[str]]:
+    """The recipe book's name for the enquiry's product (math_tools.find_recipe: as written, tidied, singular,
+    "MS"/"mild steel" forms; no fuzzy matching), or why it is refused."""
+    from agent.tools.math_tools import find_recipe
+    recipe = find_recipe(store, product) if isinstance(product, str) and 0 < len(product) <= NAME_MAX else None
+    if recipe is None:
+        return None, (f"product {_short(product)!r} is not in the recipe book, so it cannot be written in a quote; "
+                      "ask the owner which recipe product this enquiry is for")
+    return recipe.product, None
+
+
+def _canonical_material(store, material: str) -> tuple[Optional[str], Optional[str]]:
+    """The rate book's name for a material that has at least one OWNER-CONFIRMED rate (case and spacing may
+    differ; nothing else), or why it is refused. Unconfirmed or rejected rates do not make a name trusted."""
+    m = " ".join((material or "").split())
+    confirmed = store.rates_for(m) if 0 < len(m) <= NAME_MAX else []
+    if not confirmed:
+        return None, (f"material {_short(material)!r} has no owner-confirmed rate in the rate book, so it cannot be "
+                      "written in a rate request; ask the owner for the exact material name (a new material needs "
+                      "one confirmed rate first)")
+    return confirmed[0].material, None
+
+
+def _quote_buyer(store, e):
+    """(buyer party, None) or (None, why): a real buyer with a usable WhatsApp number."""
+    if not e.buyer_id:
+        return None, "the enquiry has no buyer; ask the owner who the quote is for"
+    buyer = store.get_party(e.buyer_id)
+    if buyer is None:
+        return None, f"buyer {e.buyer_id} is not in the party book; ask the owner"
+    if buyer.type != PartyType.buyer:
+        return None, f"party {buyer.id} is a {buyer.type.value}, not a buyer; ask the owner"
+    if not usable_phone(buyer):
+        return None, f"buyer {buyer.id} has no usable WhatsApp number; ask the owner"
+    return buyer, None
+
+
+def _render_quote(store, e, buyer, price: Decimal, valid_until: date, unit: str):
+    """(text, public spans, None) or (None, None, why). The one way a quote's text is made, for the draft and for
+    the decision-time verification."""
+    product, problem = _canonical_product(store, e.product)
+    if problem:
+        return None, None, problem
+    text, spans = render_fields("quote_to_buyer", public=QUOTE_PUBLIC_FIELDS, buyer_name=buyer.name,
+                                unit_name=unit, product=product, qty=e.qty, price=price,
+                                basis="delivered" if e.freight_payer == "seller" else "ex-works",
+                                valid_until=valid_until)
+    return text, spans, None
+
+
+def parse_valid_until(value) -> Optional[date]:
+    """A stored quote's validity date: exactly YYYY-MM-DD, or None (missing or unreadable)."""
+    if not isinstance(value, str) or not _ISO_DAY.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _verified_quote_spans(store, approval, args: dict, result: EnquiryResult) -> Optional[list]:
+    """The public spans of a stored quote preview, ONLY if that preview is exactly the message its trusted data
+    renders today (enquiry, buyer, recipe name, UNIT_NAME, and a price at or above the walk-away and a validity
+    date read from args). Anything else (older wording, changed data, a price below the walk-away, unreadable args)
+    gives None, and check_quote_approval refuses the quote."""
+    e = store.get_enquiry(args.get("enquiry_id"))
+    if e is None or approval.to_party_id != e.buyer_id:
+        return None
+    buyer, problem = _quote_buyer(store, e)
+    unit, problem2 = unit_name()
+    price_text, until = args.get("price_per_piece"), parse_valid_until(args.get("valid_until"))
+    if problem or problem2 or until is None or not isinstance(price_text, str):
+        return None
+    given = _as_decimal(price_text)
+    price, problem = _selling_price(given) if given is not None else (None, "unreadable")
+    if problem or price < result.walk_away:
+        return None
+    text, spans, problem = _render_quote(store, e, buyer, price, until, unit)
+    return spans if not problem and text == approval.preview_text else None
+
+
+def check_quote_approval(store, approval) -> Optional[guardrails.Block]:
+    """G7 at decision time for a send_quote approval, on its exact stored preview, with the same inventory and the
+    same field-aware check as the draft. Fails closed: a preview that cannot be verified against its trusted data
+    (see _verified_quote_spans: older wording, changed data, a price below the walk-away, unreadable args) is
+    blocked even if no secret is found in it, and so is a quote whose costing result is missing."""
+    args = approval.args if isinstance(approval.args, dict) else {}
+    eid = args.get("enquiry_id")
+    result = store.get_result(eid) if isinstance(eid, str) else None
+    if result is None:
+        return guardrails.Block("G7", "the quote's costing result is missing, so it cannot be checked; "
+                                      "draft the quote again")
+    secrets = confidential_values(result)
+    spans = _verified_quote_spans(store, approval, args, result)
+    if spans is None:
+        return guardrails.Block("G7", "this quote cannot be verified against its enquiry, buyer, product, price "
+                                      "and validity (it may be older or its data changed); it is not sent. "
+                                      "Draft the quote again")
+    return guardrails.check_outbound_fields(approval.preview_text, secrets, spans)
 
 
 def _selling_price(price: Decimal) -> tuple[Optional[Decimal], Optional[str]]:
@@ -103,27 +248,24 @@ def draft_quote(args: DraftQuoteIn, ctx: ToolContext) -> ToolResult:
     price, problem = _selling_price(args.price_per_piece)
     if problem:
         return ToolResult(ok=False, error=problem)
-    block = guardrails.check_quote(r, price)
+    block = guardrails.check_quote(r, price)  # G5/G8 first: a missing UNIT_NAME never hides them
     if block:
         return ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
-    if not e.buyer_id:
-        return ToolResult(ok=False, error="the enquiry has no buyer; ask the owner who the quote is for")
-    buyer = s.get_party(e.buyer_id)
-    if buyer is None:
-        return ToolResult(ok=False, error=f"buyer {e.buyer_id} is not in the party book; ask the owner")
-    if buyer.type != PartyType.buyer:
-        return ToolResult(ok=False, error=f"party {buyer.id} is a {buyer.type.value}, not a buyer; ask the owner")
-    if not usable_phone(buyer):
-        return ToolResult(ok=False, error=f"buyer {buyer.id} has no usable WhatsApp number; ask the owner")
+    unit, problem = unit_name()
+    if problem:
+        return ToolResult(ok=False, error=problem)
+    buyer, problem = _quote_buyer(s, e)
+    if problem:
+        return ToolResult(ok=False, error=problem)
     today = ctx.event.created_at.date()  # the event date, as cost_enquiry uses it
     valid_until = e.created_at.date() + timedelta(days=args.valid_days)
     if valid_until < today:
         return ToolResult(ok=False, error=f"a {args.valid_days}-day quote for the enquiry of {e.created_at.date()} "
                                           f"was valid only until {valid_until}; ask the owner how long it is valid")
-    text = render("quote_to_buyer", buyer_name=buyer.name, unit_name=UNIT_NAME,
-                  product=e.product, qty=e.qty, price=price,
-                  basis="delivered" if e.freight_payer == "seller" else "ex-works", valid_until=valid_until)
-    leak = guardrails.check_outbound(text, quote_secrets(r, price))
+    text, spans, problem = _render_quote(s, e, buyer, price, valid_until, unit)
+    if problem:
+        return ToolResult(ok=False, error=problem)
+    leak = guardrails.check_outbound_fields(text, confidential_values(r), spans)
     if leak:
         return ToolResult(ok=False, error=f"[{leak.guardrail}] {leak.reason}")
     a = ApprovalRequest(id=s.new_id("appr"), run_id=ctx.run_id, action="send_quote", to_party_id=buyer.id,
@@ -151,7 +293,13 @@ def _quantity(hint: str) -> tuple[Optional[str], Optional[str]]:
 
 def request_rates(args: RequestRatesIn, ctx: ToolContext) -> ToolResult:
     s = ctx.store
+    unit, problem = unit_name()
+    if problem:
+        return ToolResult(ok=False, error=problem)
     qty, problem = _quantity(args.qty_hint)
+    if problem:
+        return ToolResult(ok=False, error=problem)
+    material, problem = _canonical_material(s, args.material)
     if problem:
         return ToolResult(ok=False, error=problem)
     seen: set[str] = set()
@@ -179,10 +327,9 @@ def request_rates(args: RequestRatesIn, ctx: ToolContext) -> ToolResult:
     texts = []
     for p in accepted:  # every preview is rendered and checked before any approval exists
         if qty:
-            text = render("request_rates", party_name=p.name, material=args.material, qty_hint=qty,
-                          unit_name=UNIT_NAME)
+            text = render("request_rates", party_name=p.name, material=material, qty_hint=qty, unit_name=unit)
         else:
-            text = render("request_rates_no_qty", party_name=p.name, material=args.material, unit_name=UNIT_NAME)
+            text = render("request_rates_no_qty", party_name=p.name, material=material, unit_name=unit)
         leak = guardrails.check_outbound(text, [])  # G7 word check on the exact text
         if leak:
             return ToolResult(ok=False, error=f"[{leak.guardrail}] {leak.reason}", data=report)
@@ -190,7 +337,7 @@ def request_rates(args: RequestRatesIn, ctx: ToolContext) -> ToolResult:
     ids = []
     for p, text in texts:
         a = ApprovalRequest(id=s.new_id("appr"), run_id=ctx.run_id, action="request_rates", to_party_id=p.id,
-                            args={"material": args.material, "qty_hint": qty}, preview_text=text,
+                            args={"material": material, "qty_hint": qty}, preview_text=text,
                             created_at=datetime.now())
         ids.append(s.add_approval(a))
     return ToolResult(ok=True, data={"status": "pending_owner_approval", "approvals": ids, **report},
@@ -202,8 +349,11 @@ def register(reg) -> None:
         "summaries). Every number in it must have come from a tool result.", NotifyIn, notify_owner,
         side_effect="owner_message", owner="Tarang"))
     reg.register(ToolSpec("draft_quote", "Prepare a quote to the buyer at a price per piece. It is NOT sent: it goes "
-        "to the owner for approval. Refused below the walk-away price or with stale rates.", DraftQuoteIn,
+        "to the owner for approval. Refused below the walk-away price, with stale rates, with a price in fractions "
+        "of a paisa, or when the product has no recipe or the buyer is unknown: then ask the owner.", DraftQuoteIn,
         draft_quote, side_effect="external", needs_approval=True, owner="Tarang"))
     reg.register(ToolSpec("request_rates", "Prepare fixed-template rate requests to up to 5 suppliers/transporters. "
-        "NOT sent until the owner approves.", RequestRatesIn, request_rates, side_effect="external",
+        "NOT sent until the owner approves. material = its name in the rate book (needs an owner-confirmed rate); "
+        "qty_hint = just an amount and unit like '2 tonne', or leave it out.", RequestRatesIn, request_rates,
+        side_effect="external",
         needs_approval=True, owner="Tarang"))

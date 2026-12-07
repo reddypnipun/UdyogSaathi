@@ -7,6 +7,7 @@ G4  only the owner can be messaged without approval   (action_tools.notify_owner
 G5  never draft a quote below the walk-away price     (here, uses engine.is_price_allowed)
 G6  number provenance: every number in owner text came from a tool result or the input
 G7  leak check: outbound text to a non-owner never contains floor/walk-away/cost/margin
+    (check_outbound: strict; check_outbound_fields: same, with exact public template fields exempt, T3.2)
 G8  stale rates block a quote                          (here)
 G9  budgets: max steps and tokens per run              (loop.py reads these)
 G10 untrusted input is wrapped and treated as data     (memory.py + system prompt);
@@ -138,21 +139,94 @@ def check_provenance(text: str, seen: set) -> Optional[Block]:
 LEAK_WORDS = ("floor", "walk-away", "walk away", "walkaway", "margin", "worst", "cost price", "our cost")
 
 
-def check_outbound(text: str, secret_values: list[Decimal]) -> Optional[Block]:
-    """G7. For ANY text that leaves to a non-owner. Templates should already pass this."""
+def _leak_word(text: str) -> Optional[Block]:
     low = text.lower()
     for w in LEAK_WORDS:
         if w in low:
             return Block("G7", f"outbound text mentions '{w}'")
-    written = []  # (value, decimals as written): "120.00" keeps 2 decimals so 119.50 never matches it
+    return None
+
+
+def _written_numbers(text: str) -> list[tuple[int, int, Decimal, int]]:
+    """(start, end, value, decimals as written) for every number in the text."""
+    out = []
     for m in _NUM.finditer(text or ""):
         try:
-            written.append((Decimal(m.group(0).replace(",", "")), len(m.group(2) or "")))
+            out.append((m.start(), m.end(), Decimal(m.group(0).replace(",", "")), len(m.group(2) or "")))
         except InvalidOperation:
             pass
+    return out
+
+
+def _contains_secret(written: list[tuple[int, int, Decimal, int]], secret_values, small_too: bool = False) -> bool:
+    """small_too=False (check_outbound): numbers <= 31 are never compared (dates, counts in free text).
+    small_too=True (check_outbound_fields): every number is compared; a zero secret is skipped (it reveals nothing)."""
     for v in secret_values:
         v = Decimal(v)
+        if small_too and v == 0:
+            continue
         # catches the exact value and any rounding of it: 119.27, 119.3, 119
-        if any(n > 31 and n == v.quantize(Decimal(1).scaleb(-d), rounding=ROUND_HALF_UP) for n, d in written):
-            return Block("G7", "outbound text contains an internal cost/floor value")
+        if any((small_too or n > 31) and n == v.quantize(Decimal(1).scaleb(-d), rounding=ROUND_HALF_UP)
+               for _, _, n, d in written):
+            return True
+    return False
+
+
+def check_outbound(text: str, secret_values: list[Decimal]) -> Optional[Block]:
+    """G7. For ANY text that leaves to a non-owner. Templates should already pass this."""
+    block = _leak_word(text)
+    if block:
+        return block
+    # (value, decimals as written): "120.00" keeps 2 decimals so 119.50 never matches it
+    if _contains_secret(_written_numbers(text), secret_values):
+        return Block("G7", "outbound text contains an internal cost/floor value")
+    return None
+
+
+_PUBLIC_VALUE = re.compile(r"[0-9][0-9,.\-]*")  # a number or a date, nothing else can be a public field
+
+
+def check_outbound_fields(text: str, secret_values: list[Decimal], public_spans) -> Optional[Block]:
+    """G7 for a message rendered from a fixed template (T3.2, approved by Nipun). public_spans: (start, end, value)
+    for each field whose value the caller rendered from trusted data and may show to this recipient (a buyer's own
+    quantity, the selling price, the validity date). A number is exempt only when it lies wholly inside such a span,
+    at that exact position; the same number anywhere else is checked as usual. Leak words are checked on the whole
+    text. A span that is not a list of (int, int, str), does not match the text, splits or covers more than a
+    number/date, or overlaps another span means the metadata cannot be trusted: blocked, never a silent pass.
+    Outside the spans every number is compared with the secrets, including numbers of 31 or less.
+    Callers that pass no spans should use check_outbound (strict, unchanged)."""
+    if not isinstance(text, str):
+        return Block("G7", "outbound text is not text")
+    block = _leak_word(text)
+    if block:
+        return block
+    bad = Block("G7", "public field metadata does not match the message; nothing is exempt")
+    if not isinstance(public_spans, (list, tuple)):
+        return bad
+    spans = []
+    for sp in public_spans:
+        if not isinstance(sp, (list, tuple)) or len(sp) != 3:
+            return bad
+        start, end, value = sp
+        if (isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int)
+                or not isinstance(end, int) or not isinstance(value, str)):
+            return bad
+        if not 0 <= start < end <= len(text) or text[start:end] != value or not _PUBLIC_VALUE.fullmatch(value):
+            return bad
+        spans.append((start, end))
+    spans.sort()
+    if any(a_end > b_start for (_, a_end), (b_start, _) in zip(spans, spans[1:])):
+        return bad
+    checked = []
+    for item in _written_numbers(text):
+        n_start, n_end = item[0], item[1]
+        inside = any(s <= n_start and n_end <= e for s, e in spans)
+        if not inside and any(n_start < e and s < n_end for s, e in spans):
+            return bad  # a span cuts a number in two
+        if not inside:
+            checked.append(item)
+    # Unlike check_outbound, small numbers count too (a 15% margin, a Rs 17.89 profit): the only numbers a fixed
+    # template legitimately writes are its public fields, and those are exempt by position above.
+    if _contains_secret(checked, secret_values, small_too=True):
+        return Block("G7", "outbound text contains an internal cost/floor value")
     return None
