@@ -28,8 +28,9 @@ Worked example: p=120, floor 15%, cushion 2 -> green up to W=99.60, amber to 102
 ## 3. Agent store - `agent/store.py` (Tarang implements SqlStore)
 `AgentStore` protocol: parties, raw inputs, rates, freight, recipes, settings, enquiries, results, notes, runs, steps,
 approvals, `outbox_owner`, `new_id`. Two implementations: `InMemoryStore` (reference, tests, evals, offline demo) and
-`SqlStore` (`api/store_sql.py`, SQLAlchemy 2.0: SQLite file locally, PostgreSQL later). The running app uses
-InMemoryStore until T3.1 switches `api/deps.get_store()`. The API and agent use protocol methods only.
+`SqlStore` (`api/store_sql.py`, SQLAlchemy 2.0: SQLite file locally, PostgreSQL on Supabase). Since T3.1 the
+running app uses SqlStore when `DATABASE_URL` is set and InMemoryStore when it is empty (`api/deps.get_store()`).
+The API and agent use protocol methods only.
 
 Reads and writes added in T2.3 (ordering is part of the contract):
 - `list_parties() -> Party[]`: in the order stored (seed order).
@@ -56,6 +57,23 @@ Reads and writes added in T2.3 (ordering is part of the contract):
   `outbox_owner(text, run_id)` is unchanged; SqlStore keeps the `run_id` with each message.
 - `save_settings(settings)`: stores the business settings; `settings.owner_phone` is ignored.
 
+Added in T3.3/T3.5 (approved by Nipun):
+- `list_enquiries() -> Enquiry[]`: newest first by `created_at`; equal times: the later stored first.
+- `save_settings_and_results(expected, settings, results) -> bool`: compare-and-set. Only if the stored settings
+  still equal `expected` (`owner_phone` not compared) are `settings` and every result written, together; otherwise
+  `False` and nothing is written. SqlStore: one write transaction (SQLite `BEGIN IMMEDIATE`; PostgreSQL the settings
+  row `FOR UPDATE`), rolled back as a whole on any error. InMemoryStore: one lock, also taken by `save_settings`.
+  Guarantee: two settings updates through this method never commit results computed for settings that are no
+  longer current. Not covered: an agent run that costs an enquiry with the settings it read just before an update
+  commits saves that result afterwards (`save_result` is not checked against the settings).
+- `materials() -> str[]`: each material name with a stored rate (any state), first spelling kept, sorted
+  case-insensitively.
+- `price_history() -> [{material, month "YYYY-MM", avg_rate_per_kg Decimal, source}]`: monthly averages, oldest
+  month first, exactly as loaded; `source` says where they came from (`"seed:steel_brackets.json"`). The shape
+  `engine.cost.price_moves` and `screen_suspicious` read. Both stores load it from the seed; there is no method to
+  add history yet. Side effect: `cost_enquiry` (which already looked for `price_history`) now screens rates 20% or
+  more under the 3-month average (N4.2); no seed rate is that low.
+
 Owner identity: the owner's number is configuration (`OWNER_PHONE`, passed to the store at start-up), never stored
 data. `settings().owner_phone` is that number; `save_settings` cannot change it; SqlStore has no owner column.
 
@@ -71,8 +89,13 @@ and `meta` (seed marker). Money and weights: `NUMERIC` without precision on Post
 (SQLite's own NUMERIC is floating point); exact both ways. Timestamps: ISO-8601 text (naive and timezone-aware values
 come back exactly). Ids: one counter, `prefix_N` like InMemoryStore; an id ending in `_N` that is stored moves the
 counter past N, so generated ids never repeat. `seed()` loads `engine/seed/steel_brackets.json` once, in one
-transaction, never overwriting a row (`price_history` and `deliveries` are not loaded, as in InMemoryStore). Schema:
-`create_all`, no migrations (a schema change means reset and reseed). Each method is one short transaction; nothing is
+transaction, never overwriting a row (`deliveries` are not loaded). Schema: `create_all`, which only adds missing
+tables; an existing table with missing columns is refused (`SchemaMismatchError`), never altered.
+Migration for T3.5 (automatic, non-destructive, no column changes): the new `price_history` table is created on the
+next start; `seed()` loads the seed's history once under its own marker (`seed_price_history:<file>` in `meta`)
+even when the database was seeded before, and re-seeds nothing else. New settings fields are stored in `meta`
+(`settings.price_move_threshold_pct`), not as `settings` columns, so older databases (Supabase included) open
+unchanged; no stored value = the default. Each method is one short transaction; nothing is
 held across a send or an agent run. PostgreSQL support is checked offline only (compiled schema and statements),
 not against a live server yet.
 
@@ -124,15 +147,17 @@ confirmed quote in use under the usual validity rules.
 | POST /rates/{id}/confirm | {ok}; 200 also when already confirmed, 409 if rejected, 404 unknown | Day 2 |
 | POST /rates/{id}/reject | {ok}; 200 also when already rejected, 409 if confirmed, 404 unknown. A new rejection starts one agent run that asks the owner what was wrong | T2.2 |
 | GET /parties | Party[] (no phone) | Day 1 |
-| POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id} | Day 2 |
-| GET /enquiries/{id}/result | EnquiryResult (mock until Day 3) | Day 1 mock / Day 3 real |
-| GET /enquiries/{id}/price?p= | PricePoint | Day 3 |
+| POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id}. Stores the enquiry once and starts one `enquiry_created` agent run on it (that run cannot create another enquiry). Nothing is defaulted: `product`, `qty` (> 0), `place`, `freight_payer` ("seller"/"buyer") are required; `buyer_id` and `buyer_price` (> 0) may be null. 422 when invalid, or `buyer_id` is not a buyer in the party book; nothing is stored then | Day 2; T3.3 |
+| GET /enquiries/{id}/result | EnquiryResult from the store, for that enquiry only. **404** unknown enquiry; **409** `{detail}` the enquiry exists but has no result (not costed yet, or the engine is waiting for missing data from the owner). Never a mock | T3.3 real |
+| GET /enquiries/{id}/price?p= | PricePoint = `engine.price_check` on the stored result. `p` must be a finite number > 0 (else 422); 404/409 as for /result. Read-only: a red price is reported, never drafted or sent | T3.3 |
+| GET /enquiries | Enquiry[] stored, newest first (`created_at`; ties: the later stored first); `[]` when none | T3.3 |
+| GET /alerts?material= | Alert[] ordered by (`created_at`, `id`); `[]` when there are none; never mocked, no market call. `material` optional (case-insensitive); without it every stored material. `stale_rate` (id `stale_rate:<rate id>`, `created_at` = the day after `valid_until`): each owner-confirmed, not rejected rate whose `valid_until` is before today, plus confirmed freight rates when no `material` is given. `price_move` (id `price_move:<material>:<YYYY-MM>`, `created_at` = the first day of the next month): `engine.cost.price_moves` on the stored `price_history`, when the month-on-month change is at or above `price_move_threshold_pct`, up or down; the message names both averages and the data's source. Limitation: the seed history has three months of MS angle only (moves +1.69%, -0.64%, so none at the 5% default) and there is no way to add history yet | T3.5 |
 | GET /approvals?status=pending | ApprovalRequest[] | Day 2 |
 | POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 G7 block (checked on the stored preview before the approval is claimed; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
 | GET /runs | AgentRun[] newest first | Day 2 |
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
-| GET/PUT /settings | Settings with `owner_phone` masked (last 4 digits, "" if none). PUT never changes `owner_phone`: the configured owner number (`OWNER_PHONE`) is kept, so sending the masked GET body back is safe. PUT saves through `save_settings` (SqlStore: survives a restart) | Day 3 |
+| GET/PUT /settings | Settings with `owner_phone` masked (last 4 digits, "" if none). PUT never changes `owner_phone`: the configured owner number (`OWNER_PHONE`) is kept, so sending the masked GET body back is safe. PUT saves through `save_settings` (SqlStore: survives a restart). PUT takes all fields or only the ones to change; the merged settings are validated as a whole by `Settings` (engine rules, 0 allowed where the rule allows it) and saved only if valid: else 422 with a readable `detail` string and nothing changes. Unknown keys = 422. New optional field `price_move_threshold_pct` (a fraction: 0.05 = 5%, default 0.05, above 0 and at most 1; a prototype policy, not an industry standard; not used in costing); a body without it keeps the stored value. When a costing setting changes (`floor_pct`, `cushion_pct`, `target_pct`, `stretch_pct`, `buffer_volatile`, `buffer_verbal_freight`, `draft_wastage`; not `cost_of_money`, which the engine does not use, nor the threshold), every enquiry that has a result is re-costed with the new settings and today's rate book through the agent's `cost_enquiry` tool (no LLM, approval, message or new enquiry; uncosted enquiries stay uncosted), and the settings and new results are saved together (`save_settings_and_results`). **422** "Settings not changed" naming each enquiry that could not be re-costed and why: nothing is saved. **409** when the settings were changed by another update meanwhile: nothing is saved; reload and save again. Pending approvals are never changed: their price is re-checked against the current floor and stale rates at approval time in T3.4 | Day 3; T3.5 |
 | GET /market?symbol= | {symbol, rate, unit, currency, as_of, rs_per_kg or null, note; when converted also inr_per_<currency>, fx_source} (503 if not configured) | Day 2 |
 | POST /simulate/message {from_phone, text?, media_id?} | {raw_input_id, run_id, status} | Day 2 |
 | GET /simulate/outbox | `[{seq, at, to (masked), kind: "text"/"buttons", body, buttons: [{id, title}]}]`, dry-run sends only, oldest first, at most 200. 404 unless `SIMULATE_ENABLED=1` and dry run (`WHATSAPP_DRY_RUN` not "0"). Local and demo use only: the flags are not authentication | T2.2 |

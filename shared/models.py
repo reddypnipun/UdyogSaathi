@@ -213,6 +213,9 @@ class Settings(BaseModel):
     buffer_verbal_freight: Decimal = Decimal("0.05")
     draft_wastage: Decimal = Decimal("0.05")
     cost_of_money: Decimal = Decimal("0.18")  # per year; terms cost is 0 in the hackathon
+    # T3.5: a month-on-month change of the average rate at or above this fraction is a price_move alert
+    # (0.05 = 5%). A prototype policy, not an industry standard. Not used in costing.
+    price_move_threshold_pct: Decimal = Decimal("0.05")
     owner_phone: str = ""
 
     @model_validator(mode="after")
@@ -232,6 +235,10 @@ class Settings(BaseModel):
             raise ValueError(f"stretch_pct ({self.stretch_pct}) must be above target_pct ({self.target_pct})")
         if self.stretch_pct >= Decimal("1"):
             raise ValueError(f"stretch_pct must be below 1, got {self.stretch_pct}")
+        if not self.price_move_threshold_pct.is_finite() or \
+                not (Decimal("0") < self.price_move_threshold_pct <= Decimal("1")):
+            raise ValueError(f"price_move_threshold_pct must be above 0 and at most 100% (a fraction, 0.05 = 5%), "
+                             f"got {self.price_move_threshold_pct}")
         return self
 
 

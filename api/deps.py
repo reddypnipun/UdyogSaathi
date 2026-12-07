@@ -20,7 +20,7 @@ from pathlib import Path
 
 from agent.loop import run_agent
 from agent.registry import build_registry
-from agent.store import InMemoryStore
+from agent.store import InMemoryStore, seed_price_history
 from shared.models import FreightRate, Party, Rate, Recipe, Settings
 
 SEED = Path(__file__).parent.parent / "engine" / "seed" / "steel_brackets.json"
@@ -34,6 +34,7 @@ def _seeded_store() -> InMemoryStore:
         parties=[Party(**clean(p)) for p in d["parties"]],
         recipes=[Recipe(**r) for r in d["recipes"]],
         settings=Settings(**d["settings"], owner_phone=os.getenv("OWNER_PHONE", "")),
+        price_history=seed_price_history(d.get("price_history", []), f"seed:{SEED.name}"),
     )
     for r in d["rates"]:
         s.add_rate(Rate(**clean(r)))

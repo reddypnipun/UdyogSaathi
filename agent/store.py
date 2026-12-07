@@ -16,8 +16,10 @@ Rules every store keeps:
 from __future__ import annotations
 
 import itertools
+import re
 import threading
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional, Protocol
 
 from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, Enquiry, EnquiryResult, FreightRate,
@@ -48,6 +50,25 @@ def check_rate_decision(rate) -> None:
         raise ValueError("a rate cannot be both confirmed and rejected by the owner")
 
 
+_MONTH = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
+
+
+def seed_price_history(rows: list[dict], source: str) -> list[dict]:
+    """The seed's price_history rows as stored: material, month and value exactly as written (the value as a
+    Decimal from its text), plus where they came from. A malformed row raises ValueError: never guessed."""
+    out = []
+    for h in rows:
+        material, month = str(h.get("material", "")).strip(), str(h.get("month", ""))
+        try:
+            value = Decimal(str(h["avg_rate_per_kg"]))
+        except (KeyError, InvalidOperation) as e:
+            raise ValueError(f"price_history row {h!r} has no readable avg_rate_per_kg") from e
+        if not material or not _MONTH.fullmatch(month) or not value.is_finite() or value <= 0:
+            raise ValueError(f"price_history row {h!r} is not a material, a YYYY-MM month and a positive rate")
+        out.append({"material": material, "month": month, "avg_rate_per_kg": value, "source": source})
+    return out
+
+
 class AgentStore(Protocol):
     # parties and inputs
     def get_party(self, party_id: str) -> Optional[Party]: ...
@@ -73,9 +94,21 @@ class AgentStore(Protocol):
     def settings(self) -> Settings: ...  # owner_phone = the configured owner number (OWNER_PHONE)
     # Stores the business settings. Never changes the owner number: settings.owner_phone is ignored.
     def save_settings(self, settings: Settings) -> None: ...
+    # T3.5 compare-and-set: only if the stored settings still equal `expected` (owner_phone not compared), store
+    # `settings` and every result in `results` together, all or nothing. False = the settings changed meanwhile:
+    # nothing was written. Only callers of this method are checked against each other; see docs/CONTRACTS.md.
+    def save_settings_and_results(self, expected: Settings, settings: Settings,
+                                  results: list[EnquiryResult]) -> bool: ...
+    # Each material name that has a stored rate (any state), first spelling kept, sorted case-insensitively.
+    def materials(self) -> list[str]: ...
+    # Monthly average rates, oldest month first: [{"material", "month" ("YYYY-MM"), "avg_rate_per_kg" (Decimal),
+    # "source" (where it came from, e.g. "seed:steel_brackets.json")}]. engine.cost.price_moves reads this shape.
+    def price_history(self) -> list[dict]: ...
     # enquiries
     def add_enquiry(self, enquiry: Enquiry) -> str: ...
     def get_enquiry(self, enquiry_id: str) -> Optional[Enquiry]: ...
+    # Newest first (created_at); equal times: the later stored first.
+    def list_enquiries(self) -> list[Enquiry]: ...
     def save_result(self, result: EnquiryResult) -> None: ...
     def get_result(self, enquiry_id: str) -> Optional[EnquiryResult]: ...
     # memory
@@ -107,7 +140,8 @@ class AgentStore(Protocol):
 class InMemoryStore:
     """Good enough for tests, evals and the offline demo."""
 
-    def __init__(self, parties=(), rates=(), freight=(), recipes=(), settings: Settings | None = None):
+    def __init__(self, parties=(), rates=(), freight=(), recipes=(), settings: Settings | None = None,
+                 price_history=()):
         self.parties = {p.id: p for p in parties}
         self.raw: dict[str, RawInput] = {}
         self.rates: list = list(rates)
@@ -124,6 +158,8 @@ class InMemoryStore:
         self._ids = itertools.count(1)
         self._rate_lock = threading.Lock()  # decide_rate: one decision per rate, process-local
         self._approval_lock = threading.Lock()  # decide_approval: one decision per approval, process-local
+        self._settings_lock = threading.Lock()  # save_settings / save_settings_and_results, process-local
+        self.history: list[dict] = sorted((dict(h) for h in price_history), key=lambda h: h["month"])  # stable
 
     def new_id(self, prefix): return f"{prefix}_{next(self._ids)}"
     def get_party(self, party_id): return self.parties.get(party_id)
@@ -175,10 +211,32 @@ class InMemoryStore:
 
     def save_settings(self, settings):
         # the owner number stays the configured one (set at construction from OWNER_PHONE)
-        self._settings = settings.model_copy(update={"owner_phone": self._settings.owner_phone})
+        with self._settings_lock:
+            self._settings = settings.model_copy(update={"owner_phone": self._settings.owner_phone})
+
+    def save_settings_and_results(self, expected, settings, results):
+        with self._settings_lock:
+            if self._settings.model_copy(update={"owner_phone": ""}) != expected.model_copy(update={"owner_phone": ""}):
+                return False
+            for r in results:
+                self.results[r.enquiry_id] = r
+            self._settings = settings.model_copy(update={"owner_phone": self._settings.owner_phone})
+            return True
+
+    def materials(self):
+        first: dict[str, str] = {}
+        for r in self.rates:
+            first.setdefault(r.material.lower(), r.material)
+        return [first[k] for k in sorted(first)]
+
+    def price_history(self):
+        return [dict(h) for h in self.history]
 
     def add_enquiry(self, e): self.enquiries[e.id] = e; return e.id
     def get_enquiry(self, eid): return self.enquiries.get(eid)
+
+    def list_enquiries(self):
+        return sorted(reversed(list(self.enquiries.values())), key=lambda e: e.created_at, reverse=True)
     def save_result(self, r): self.results[r.enquiry_id] = r
     def get_result(self, eid): return self.results.get(eid)
     def notes_for(self, party_id): return [n for n in self.notes if n.party_id == party_id]
