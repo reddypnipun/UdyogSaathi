@@ -16,12 +16,28 @@ Rules every store keeps:
 from __future__ import annotations
 
 import itertools
+import re
 import threading
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional, Protocol
 
-from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, Enquiry, EnquiryResult, FreightRate,
-                           MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, DeliveryStatus, Enquiry,
+                           EnquiryResult, FreightRate, MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+
+DELIVERY_FIELDS = ("delivery_status", "delivery_message_id", "delivery_error", "delivery_updated_at")
+_FINAL_FROM_SENDING = (DeliveryStatus.dry_run, DeliveryStatus.accepted, DeliveryStatus.failed, DeliveryStatus.unknown)
+
+
+def delivery_move_allowed(approval_status, current, target) -> bool:
+    """The one rule for record_delivery, shared by both stores."""
+    target = DeliveryStatus(target)
+    if target in (DeliveryStatus.sending, DeliveryStatus.not_attempted):
+        return current is None and ApprovalStatus(approval_status) == ApprovalStatus.approved
+    if target == DeliveryStatus.refused:
+        return current is None and ApprovalStatus(approval_status) == ApprovalStatus.rejected
+    return (target in _FINAL_FROM_SENDING and current is not None
+            and DeliveryStatus(current) == DeliveryStatus.sending)
 
 # Owner decision on a staged rate. Only an awaiting rate (neither flag) changes: "confirmed" / "rejected".
 # The same decision again changes nothing ("already_*"); the opposite one is refused ("conflict").
@@ -46,6 +62,25 @@ def check_rate_decision(rate) -> None:
     """Refuse a rate that is both confirmed and rejected (e.g. built with model_construct, skipping validation)."""
     if rate.confirmed_by_owner and rate.rejected_by_owner:
         raise ValueError("a rate cannot be both confirmed and rejected by the owner")
+
+
+_MONTH = re.compile(r"\d{4}-(0[1-9]|1[0-2])")
+
+
+def seed_price_history(rows: list[dict], source: str) -> list[dict]:
+    """The seed's price_history rows as stored: material, month and value exactly as written (the value as a
+    Decimal from its text), plus where they came from. A malformed row raises ValueError: never guessed."""
+    out = []
+    for h in rows:
+        material, month = str(h.get("material", "")).strip(), str(h.get("month", ""))
+        try:
+            value = Decimal(str(h["avg_rate_per_kg"]))
+        except (KeyError, InvalidOperation) as e:
+            raise ValueError(f"price_history row {h!r} has no readable avg_rate_per_kg") from e
+        if not material or not _MONTH.fullmatch(month) or not value.is_finite() or value <= 0:
+            raise ValueError(f"price_history row {h!r} is not a material, a YYYY-MM month and a positive rate")
+        out.append({"material": material, "month": month, "avg_rate_per_kg": value, "source": source})
+    return out
 
 
 class AgentStore(Protocol):
@@ -73,9 +108,21 @@ class AgentStore(Protocol):
     def settings(self) -> Settings: ...  # owner_phone = the configured owner number (OWNER_PHONE)
     # Stores the business settings. Never changes the owner number: settings.owner_phone is ignored.
     def save_settings(self, settings: Settings) -> None: ...
+    # T3.5 compare-and-set: only if the stored settings still equal `expected` (owner_phone not compared), store
+    # `settings` and every result in `results` together, all or nothing. False = the settings changed meanwhile:
+    # nothing was written. Only callers of this method are checked against each other; see docs/CONTRACTS.md.
+    def save_settings_and_results(self, expected: Settings, settings: Settings,
+                                  results: list[EnquiryResult]) -> bool: ...
+    # Each material name that has a stored rate (any state), first spelling kept, sorted case-insensitively.
+    def materials(self) -> list[str]: ...
+    # Monthly average rates, oldest month first: [{"material", "month" ("YYYY-MM"), "avg_rate_per_kg" (Decimal),
+    # "source" (where it came from, e.g. "seed:steel_brackets.json")}]. engine.cost.price_moves reads this shape.
+    def price_history(self) -> list[dict]: ...
     # enquiries
     def add_enquiry(self, enquiry: Enquiry) -> str: ...
     def get_enquiry(self, enquiry_id: str) -> Optional[Enquiry]: ...
+    # Newest first (created_at); equal times: the later stored first.
+    def list_enquiries(self) -> list[Enquiry]: ...
     def save_result(self, result: EnquiryResult) -> None: ...
     def get_result(self, enquiry_id: str) -> Optional[EnquiryResult]: ...
     # memory
@@ -99,6 +146,12 @@ class AgentStore(Protocol):
     # SqlStore: UPDATE approvals SET ... WHERE id = :id AND status = 'pending'; 1 row = won, committed first.
     def decide_approval(self, approval_id: str, status: ApprovalStatus, by: str,
                         note: Optional[str] = None) -> Optional[ApprovalRequest]: ...
+    # T3.4 delivery record of an approval (kept apart from the approval: preview, recipient, args and decision never
+    # change). Atomic and one-way: "sending" (the one send claim) only on an APPROVED approval with no record yet;
+    # "not_attempted" likewise; "refused" only on a REJECTED one with no record; dry_run | accepted | failed |
+    # unknown only from "sending". Returns True if this call made the change, False otherwise (nothing changed).
+    def record_delivery(self, approval_id: str, status: DeliveryStatus, message_id: Optional[str] = None,
+                        error: Optional[str] = None) -> bool: ...
     def outbox_owner(self, text: str, run_id: str) -> None: ...  # message to the owner (no approval)
     def owner_messages(self, limit: int = 50) -> list[str]: ...  # the last `limit` owner messages, oldest first
     def new_id(self, prefix: str) -> str: ...
@@ -107,7 +160,8 @@ class AgentStore(Protocol):
 class InMemoryStore:
     """Good enough for tests, evals and the offline demo."""
 
-    def __init__(self, parties=(), rates=(), freight=(), recipes=(), settings: Settings | None = None):
+    def __init__(self, parties=(), rates=(), freight=(), recipes=(), settings: Settings | None = None,
+                 price_history=()):
         self.parties = {p.id: p for p in parties}
         self.raw: dict[str, RawInput] = {}
         self.rates: list = list(rates)
@@ -124,6 +178,8 @@ class InMemoryStore:
         self._ids = itertools.count(1)
         self._rate_lock = threading.Lock()  # decide_rate: one decision per rate, process-local
         self._approval_lock = threading.Lock()  # decide_approval: one decision per approval, process-local
+        self._settings_lock = threading.Lock()  # save_settings / save_settings_and_results, process-local
+        self.history: list[dict] = sorted((dict(h) for h in price_history), key=lambda h: h["month"])  # stable
 
     def new_id(self, prefix): return f"{prefix}_{next(self._ids)}"
     def get_party(self, party_id): return self.parties.get(party_id)
@@ -175,10 +231,32 @@ class InMemoryStore:
 
     def save_settings(self, settings):
         # the owner number stays the configured one (set at construction from OWNER_PHONE)
-        self._settings = settings.model_copy(update={"owner_phone": self._settings.owner_phone})
+        with self._settings_lock:
+            self._settings = settings.model_copy(update={"owner_phone": self._settings.owner_phone})
+
+    def save_settings_and_results(self, expected, settings, results):
+        with self._settings_lock:
+            if self._settings.model_copy(update={"owner_phone": ""}) != expected.model_copy(update={"owner_phone": ""}):
+                return False
+            for r in results:
+                self.results[r.enquiry_id] = r
+            self._settings = settings.model_copy(update={"owner_phone": self._settings.owner_phone})
+            return True
+
+    def materials(self):
+        first: dict[str, str] = {}
+        for r in self.rates:
+            first.setdefault(r.material.lower(), r.material)
+        return [first[k] for k in sorted(first)]
+
+    def price_history(self):
+        return [dict(h) for h in self.history]
 
     def add_enquiry(self, e): self.enquiries[e.id] = e; return e.id
     def get_enquiry(self, eid): return self.enquiries.get(eid)
+
+    def list_enquiries(self):
+        return sorted(reversed(list(self.enquiries.values())), key=lambda e: e.created_at, reverse=True)
     def save_result(self, r): self.results[r.enquiry_id] = r
     def get_result(self, eid): return self.results.get(eid)
     def notes_for(self, party_id): return [n for n in self.notes if n.party_id == party_id]
@@ -190,7 +268,7 @@ class InMemoryStore:
     # Approvals are kept as private copies: the caller's object and every returned object are separate, so nothing
     # but decide_approval can change a stored approval (and it changes only the four decision fields).
     def add_approval(self, a):
-        stored = a.model_copy(deep=True)
+        stored = a.model_copy(deep=True, update=dict.fromkeys(DELIVERY_FIELDS))  # delivery: only record_delivery
         with self._approval_lock:  # check and insert together: one creator per id
             if a.id in self.approvals:
                 raise ValueError(f"approval {a.id} already exists; a revised message needs a new approval id")
@@ -216,6 +294,16 @@ class InMemoryStore:
                 return None
             a.status, a.decided_at, a.decided_by, a.owner_note = target, now(), by, note
             return a.model_copy(deep=True)
+
+    def record_delivery(self, approval_id, status, message_id=None, error=None):
+        status = DeliveryStatus(status)
+        with self._approval_lock:  # check and change together; only the four delivery fields change
+            a = self.approvals.get(approval_id)
+            if a is None or not delivery_move_allowed(a.status, a.delivery_status, status):
+                return False
+            a.delivery_status, a.delivery_message_id, a.delivery_error = status, message_id, error
+            a.delivery_updated_at = now()
+            return True
 
     def outbox_owner(self, text, run_id): self.owner_outbox.append(text)
     def owner_messages(self, limit=50): return self.owner_outbox[-limit:] if limit > 0 else []

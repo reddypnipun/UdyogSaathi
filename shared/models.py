@@ -213,6 +213,9 @@ class Settings(BaseModel):
     buffer_verbal_freight: Decimal = Decimal("0.05")
     draft_wastage: Decimal = Decimal("0.05")
     cost_of_money: Decimal = Decimal("0.18")  # per year; terms cost is 0 in the hackathon
+    # T3.5: a month-on-month change of the average rate at or above this fraction is a price_move alert
+    # (0.05 = 5%). A prototype policy, not an industry standard. Not used in costing.
+    price_move_threshold_pct: Decimal = Decimal("0.05")
     owner_phone: str = ""
 
     @model_validator(mode="after")
@@ -232,6 +235,10 @@ class Settings(BaseModel):
             raise ValueError(f"stretch_pct ({self.stretch_pct}) must be above target_pct ({self.target_pct})")
         if self.stretch_pct >= Decimal("1"):
             raise ValueError(f"stretch_pct must be below 1, got {self.stretch_pct}")
+        if not self.price_move_threshold_pct.is_finite() or \
+                not (Decimal("0") < self.price_move_threshold_pct <= Decimal("1")):
+            raise ValueError(f"price_move_threshold_pct must be above 0 and at most 100% (a fraction, 0.05 = 5%), "
+                             f"got {self.price_move_threshold_pct}")
         return self
 
 
@@ -370,6 +377,19 @@ class ApprovalStatus(str, Enum):
     expired = "expired"
 
 
+class DeliveryStatus(str, Enum):
+    """What happened to an approval's external message (T3.4). Only `accepted` means WhatsApp took it, and even that
+    is not proof that the recipient got it. `sending` = the one send was claimed and its outcome never recorded
+    (e.g. a crash): it may have been sent. `refused` = an approve was turned into a rejection by a check."""
+    not_attempted = "not_attempted"  # approved, but no recipient to send to: nothing sent
+    sending = "sending"
+    dry_run = "dry_run"  # simulated: nothing left the machine
+    accepted = "accepted"
+    failed = "failed"  # known not accepted
+    unknown = "unknown"  # may or may not have been delivered
+    refused = "refused"  # a decision-time check refused it: nothing sent
+
+
 class ApprovalRequest(BaseModel):
     """Created by the agent for EVERY external side effect. Executed only by api/approvals.py
     after a human decides. The LLM never executes the action itself."""
@@ -384,6 +404,13 @@ class ApprovalRequest(BaseModel):
     decided_at: Optional[datetime] = None
     decided_by: Optional[str] = None
     owner_note: Optional[str] = None
+    # T3.4 delivery record, READ-ONLY: filled by the store from its delivery record (AgentStore.record_delivery);
+    # add_approval ignores whatever is passed here. None = no record (pending, an owner rejection, or an approval
+    # from before T3.4 / interrupted before its send was claimed: then it is NOT known whether anything was sent).
+    delivery_status: Optional[DeliveryStatus] = None
+    delivery_message_id: Optional[str] = None  # WhatsApp's message id once Meta accepted it (not proof of delivery)
+    delivery_error: Optional[str] = None  # short, sanitised reason (no body, phone, token or URL)
+    delivery_updated_at: Optional[datetime] = None
 
 
 class MemoryNote(BaseModel):

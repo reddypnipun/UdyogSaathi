@@ -4,6 +4,8 @@
 Parties/inputs: `Party`, `RawInput`. LLM output: `QuoteDraft`, `EnquiryDraft`. Engine: `Rate`, `FreightRate`, `Recipe`,
 `Settings`, `Enquiry`, `CostLine`, `PricePoint`, `EnquiryResult`, `Missing`. Business: `Quote`, `Delivery`, `Alert`.
 Agent: `AgentEvent`, `EventKind`, `AgentRun`, `AgentStep`, `StepType`, `ApprovalRequest`, `MemoryNote`, `ToolResult`.
+T3.4: `DeliveryStatus` (enum) and read-only `ApprovalRequest.delivery_status`, `delivery_message_id`,
+`delivery_error`, `delivery_updated_at` (filled by the store; `add_approval` ignores them).
 Money/weight: `Decimal`, serialised as strings in JSON.
 
 ## 2. Engine API - `engine/__init__.py` (Nipun)
@@ -57,6 +59,32 @@ Reads and writes added in T2.3 (ordering is part of the contract):
   `outbox_owner(text, run_id)` is unchanged; SqlStore keeps the `run_id` with each message.
 - `save_settings(settings)`: stores the business settings; `settings.owner_phone` is ignored.
 
+Added in T3.3/T3.5 (approved by Nipun):
+- `list_enquiries() -> Enquiry[]`: newest first by `created_at`; equal times: the later stored first.
+- `save_settings_and_results(expected, settings, results) -> bool`: compare-and-set. Only if the stored settings
+  still equal `expected` (`owner_phone` not compared) are `settings` and every result written, together; otherwise
+  `False` and nothing is written. SqlStore: one write transaction (SQLite `BEGIN IMMEDIATE`; PostgreSQL the settings
+  row `FOR UPDATE`), rolled back as a whole on any error. InMemoryStore: one lock, also taken by `save_settings`.
+  Guarantee: two settings updates through this method never commit results computed for settings that are no
+  longer current. Not covered: an agent run that costs an enquiry with the settings it read just before an update
+  commits saves that result afterwards (`save_result` is not checked against the settings).
+- `materials() -> str[]`: each material name with a stored rate (any state), first spelling kept, sorted
+  case-insensitively.
+- `price_history() -> [{material, month "YYYY-MM", avg_rate_per_kg Decimal, source}]`: monthly averages, oldest
+  month first, exactly as loaded; `source` says where they came from (`"seed:steel_brackets.json"`). The shape
+  `engine.cost.price_moves` and `screen_suspicious` read. Both stores load it from the seed; there is no method to
+  add history yet. Side effect: `cost_enquiry` (which already looked for `price_history`) now screens rates 20% or
+  more under the 3-month average (N4.2); no seed rate is that low.
+
+Added in T3.4 (approved by Nipun):
+- `record_delivery(approval_id, status, message_id=None, error=None) -> bool`: an approval's delivery record, kept
+  apart from the approval (its preview, recipient, args and decision never change). Atomic, one-way:
+  `sending` (the one send claim) or `not_attempted` only on an approved approval with no record; `refused` only on a
+  rejected one with no record; `dry_run` / `accepted` / `failed` / `unknown` only from `sending`. True = this call
+  made the change. SqlStore: one transaction; the first record is an INSERT on the `approval_id` primary key, later
+  ones a guarded `UPDATE ... WHERE delivery_status = 'sending'`. InMemoryStore: the approval lock.
+- Approvals read back with their record (`delivery_*` fields; `None` = no record).
+
 Owner identity: the owner's number is configuration (`OWNER_PHONE`, passed to the store at start-up), never stored
 data. `settings().owner_phone` is that number; `save_settings` cannot change it; SqlStore has no owner column.
 
@@ -72,10 +100,22 @@ and `meta` (seed marker). Money and weights: `NUMERIC` without precision on Post
 (SQLite's own NUMERIC is floating point); exact both ways. Timestamps: ISO-8601 text (naive and timezone-aware values
 come back exactly). Ids: one counter, `prefix_N` like InMemoryStore; an id ending in `_N` that is stored moves the
 counter past N, so generated ids never repeat. `seed()` loads `engine/seed/steel_brackets.json` once, in one
-transaction, never overwriting a row (`price_history` and `deliveries` are not loaded, as in InMemoryStore). Schema:
-`create_all`, no migrations (a schema change means reset and reseed). Each method is one short transaction; nothing is
-held across a send or an agent run. PostgreSQL support is checked offline only (compiled schema and statements),
-not against a live server yet.
+transaction, never overwriting a row (`deliveries` are not loaded). Schema: `create_all`, which only adds missing
+tables; an existing table with missing columns is refused (`SchemaMismatchError`), never altered.
+Migration for T3.5 (automatic, non-destructive, no column changes): the new `price_history` table is created on the
+next start; `seed()` loads the seed's history once under its own marker (`seed_price_history:<file>` in `meta`)
+even when the database was seeded before, and re-seeds nothing else. New settings fields are stored in `meta`
+(`settings.price_move_threshold_pct`), not as `settings` columns, so older databases (Supabase included) open
+unchanged; no stored value = the default.
+Migration for T3.4 (automatic, non-destructive): the new `approval_deliveries` table is created on the next start; no
+existing table or row changes. Approvals decided before T3.4 have no record: `delivery_status` null, reported as
+"not known", never as sent. Each method is one short transaction; nothing is
+held across a send or an agent run. PostgreSQL: the T3.1 store (schema, seed, protocol methods) passed live
+verification on Supabase. T3.5 at commit 751fd51 also passed live on Supabase: schema initialisation (the
+`price_history` table on an existing database), the backfill of exactly the three seed history rows, and repeated
+seeding (no duplicates). Still unverified on a live PostgreSQL server (tested offline on SQLite only): the atomic
+`save_settings_and_results` (settings row `FOR UPDATE`, compare-and-set) and its rollback; the T3.4
+`approval_deliveries` table initialisation and `record_delivery`.
 
 Tests: `api/tests/test_store_contract.py` runs every protocol method on both stores; `api/tests/test_store_flows.py`
 runs the app flows (webhook/simulate, agent runs, read-backs, buttons, approvals and send failures, settings,
@@ -152,6 +192,43 @@ Outbound action tools (T3.2). Each refusal is a tool error; no approval is creat
 - Approval args: `send_quote` keeps `{enquiry_id, price_per_piece, valid_until}`; `request_rates` is
   `{material (rate book name), qty_hint (validated quantity or null)}`.
 
+Approval-time checks added in T3.4 (all fail closed; a refusal is 422, the approval is stored as rejected through
+`decide_approval`, its delivery record is `refused` with the reason, nothing is sent; a new draft and approval are
+needed; the stored preview is never rewritten, repriced or regenerated):
+- `send_quote`: expiry (above); the enquiry's saved `EnquiryResult` must exist; `valid_until` must be 1-7 days
+  after the enquiry date; G5/G8 on the saved result; then the enquiry is costed again NOW (today's confirmed rates,
+  current settings, today's date) through `api.main.recost_enquiries` (the agent's `cost_enquiry` tool, nothing
+  written): not costable = refused; G8 (a stale rate that would have been best) and G5 (price below the CURRENT
+  walk-away) on that result; G7 field-aware on the exact preview with the confidential values of BOTH results. The
+  saved result is the latest saved costing, NOT an immutable snapshot from drafting time: a settings change re-costs
+  and replaces it (T3.5). Only the approval's preview and args are fixed at drafting.
+- Unsupported actions: only `send_quote` and `request_rates` are created by a tool (`agent/tools/action_tools.py`).
+  Any other action allowed by the model (`send_message`, `award_order`) has no verifier and is refused the same way
+  (422, rejected, `refused`); it never reaches `send_text`.
+- `request_rates`: the recipient is a supplier/transporter with a usable number; args are exactly
+  `{material, qty_hint}`; the material still has an owner-confirmed rate and is written as the rate book names it;
+  `qty_hint` is a valid quantity or null; the preview is exactly the fixed template rendered from those, the party's
+  name and the current `UNIT_NAME`; G7 word check. Older or hand-made requests are refused.
+- Race windows (not closed): settings, rates or `UNIT_NAME` changing between these checks and the send; the send is
+  not inside a transaction (none is held across the network call).
+
+Delivery record and run status (T3.4):
+- After an approve, the winner records `not_attempted` (no recipient on file) or claims `sending` BEFORE the one
+  send attempt, then records `dry_run`, `accepted` (with WhatsApp's message id; not proof of delivery), `failed` or
+  `unknown` (with a short sanitised reason: no body, phone, token or URL). A crash during the send leaves `sending`:
+  "may have been sent", never "nothing sent". Nothing is ever resent automatically.
+- A run in `waiting_approval` is settled once every approval of it is resolved: not pending, and no approved one
+  still `sending` or without a record (the moment between the decision and the send claim). Then `error` if any
+  approved message is not `accepted`/`dry_run` (failed, unknown, `not_attempted`), else `blocked` if a check
+  refused one, else `done` (including owner rejections). Each decision settles after recording its own outcome, so
+  the last one to finish settles the run. A refusal is written in two steps (rejected, then `refused`), so a later
+  settlement may raise the status (done -> blocked -> error) but never lowers it. Steps are unchanged; the
+  `approval_decided` event still runs and its failure never undoes the decision or causes a send.
+- Limitations: settlement is serialised by one in-process lock (enough for the single-process demo); two API
+  processes on one database can still interleave a read-and-save. A crash during a send leaves `sending`, and a
+  crash between the decision and the send claim leaves an approved approval with no record: the run then stays
+  `waiting_approval` (honest: the outcome is unknown); there is no automatic recovery or retry.
+
 ## 5. REST API - `api/main.py` (Tarang) used by `web/` (Priyanshu)
 | Method + path | Returns | Ready |
 |---|---|---|
@@ -160,19 +237,27 @@ Outbound action tools (T3.2). Each refusal is a tool error; no approval is creat
 | POST /rates/{id}/confirm | {ok}; 200 also when already confirmed, 409 if rejected, 404 unknown | Day 2 |
 | POST /rates/{id}/reject | {ok}; 200 also when already rejected, 409 if confirmed, 404 unknown. A new rejection starts one agent run that asks the owner what was wrong | T2.2 |
 | GET /parties | Party[] (no phone) | Day 1 |
-| POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id} | Day 2 |
-| GET /enquiries/{id}/result | EnquiryResult (mock until Day 3) | Day 1 mock / Day 3 real |
-| GET /enquiries/{id}/price?p= | PricePoint | Day 3 |
-| GET /approvals?status=pending | ApprovalRequest[] | Day 2 |
-| POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 G7 block or an expired quote / quote with no readable validity date (checked on the stored record before the approval is claimed, see section 4; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
+| POST /enquiries {buyer_id, product, qty, place, freight_payer, buyer_price} | {enquiry_id, run_id}. Stores the enquiry once and starts one `enquiry_created` agent run on it (that run cannot create another enquiry). Nothing is defaulted: `product`, `qty` (> 0), `place`, `freight_payer` ("seller"/"buyer") are required; `buyer_id` and `buyer_price` (> 0) may be null. 422 when invalid, or `buyer_id` is not a buyer in the party book; nothing is stored then | Day 2; T3.3 |
+| GET /enquiries/{id}/result | EnquiryResult from the store, for that enquiry only. **404** unknown enquiry; **409** `{detail}` the enquiry exists but has no result (not costed yet, or the engine is waiting for missing data from the owner). Never a mock | T3.3 real |
+| GET /enquiries/{id}/price?p= | PricePoint = `engine.price_check` on the stored result. `p` must be a finite number > 0 (else 422); 404/409 as for /result. Read-only: a red price is reported, never drafted or sent | T3.3 |
+| GET /enquiries | Enquiry[] stored, newest first (`created_at`; ties: the later stored first); `[]` when none | T3.3 |
+| GET /alerts?material= | Alert[] ordered by (`created_at`, `id`); `[]` when there are none; never mocked, no market call. `material` optional (case-insensitive); without it every stored material. `stale_rate` (id `stale_rate:<rate id>`, `created_at` = the day after `valid_until`): each owner-confirmed, not rejected rate whose `valid_until` is before today, plus confirmed freight rates when no `material` is given. `price_move` (id `price_move:<material>:<YYYY-MM>`, `created_at` = the first day of the next month): `engine.cost.price_moves` on the stored `price_history`, when the month-on-month change is at or above `price_move_threshold_pct`, up or down; the message names both averages and the data's source. Limitation: the seed history has three months of MS angle only (moves +1.69%, -0.64%, so none at the 5% default) and there is no way to add history yet | T3.5 |
+| GET /approvals?status=pending | ApprovalRequest[] oldest first, each with its read-only `delivery_status` (`not_attempted`, `sending`, `dry_run`, `accepted`, `failed`, `unknown`, `refused`, or null = no record), `delivery_message_id`, `delivery_error`, `delivery_updated_at` | Day 2; T3.4 |
+| GET /quotes | Quote[] oldest first, derived from `send_quote` approvals and their delivery records (no separate store), each plus `delivery_status`, `delivery_message_id`, `delivery_error`. `id` = `approval_id`. `status`: `pending_approval` (`expired` once `valid_until` has passed), `rejected` (owner or a check), `sent` ONLY when WhatsApp accepted it, otherwise `approved` (dry run = simulated, failed, unknown or no record: see `delivery_status`). Approvals that cannot be read as a quote are left out | T3.4 |
+| POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 a refused message (G3/G5/G7/G8, expired or no readable validity, not costable today, an unverifiable quote or rate request; checked on the stored record before the approval is claimed, see section 4; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
 | GET /runs | AgentRun[] newest first | Day 2 |
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
-| GET/PUT /settings | Settings with `owner_phone` masked (last 4 digits, "" if none). PUT never changes `owner_phone`: the configured owner number (`OWNER_PHONE`) is kept, so sending the masked GET body back is safe. PUT saves through `save_settings` (SqlStore: survives a restart) | Day 3 |
+| GET/PUT /settings | Settings with `owner_phone` masked (last 4 digits, "" if none). PUT never changes `owner_phone`: the configured owner number (`OWNER_PHONE`) is kept, so sending the masked GET body back is safe. PUT saves through `save_settings` (SqlStore: survives a restart). PUT takes all fields or only the ones to change; the merged settings are validated as a whole by `Settings` (engine rules, 0 allowed where the rule allows it) and saved only if valid: else 422 with a readable `detail` string and nothing changes. Unknown keys = 422. New optional field `price_move_threshold_pct` (a fraction: 0.05 = 5%, default 0.05, above 0 and at most 1; a prototype policy, not an industry standard; not used in costing); a body without it keeps the stored value. When a costing setting changes (`floor_pct`, `cushion_pct`, `target_pct`, `stretch_pct`, `buffer_volatile`, `buffer_verbal_freight`, `draft_wastage`; not `cost_of_money`, which the engine does not use, nor the threshold), every enquiry that has a result is re-costed with the new settings and today's rate book through the agent's `cost_enquiry` tool (no LLM, approval, message or new enquiry; uncosted enquiries stay uncosted), and the settings and new results are saved together (`save_settings_and_results`). **422** "Settings not changed" naming each enquiry that could not be re-costed and why: nothing is saved. **409** when the settings were changed by another update meanwhile: nothing is saved; reload and save again. Pending approvals are never changed: their price is re-checked against the current floor and stale rates at approval time in T3.4 | Day 3; T3.5 |
 | GET /market?symbol= | {symbol, rate, unit, currency, as_of, rs_per_kg or null, note; when converted also inr_per_<currency>, fx_source} (503 if not configured) | Day 2 |
-| POST /simulate/message {from_phone, text?, media_id?} | {raw_input_id, run_id, status} | Day 2 |
-| GET /simulate/outbox | `[{seq, at, to (masked), kind: "text"/"buttons", body, buttons: [{id, title}]}]`, dry-run sends only, oldest first, at most 200. 404 unless `SIMULATE_ENABLED=1` and dry run (`WHATSAPP_DRY_RUN` not "0"). Local and demo use only: the flags are not authentication | T2.2 |
+| POST /simulate/message {from_phone, text?, media_id?} | {raw_input_id, run_id, status}. The webhook's own path (`handle_inbound` -> `process_event`) with the configured LLM; a voice `media_id` gets a fake transcript only when `STT_PROVIDER=fake`. 404 unless simulation is enabled (below) | Day 2; T4.1 |
+| POST /simulate/button {from_phone, button_id} | The WhatsApp button handler (`whatsapp.handle_button`): `button_id` is `confirm_rate:<id>`, `reject_rate:<id>`, `approve:<id>` or `reject:<id>`. 200: `{ok, button, outcome}` for a rate (`confirmed`, `rejected`, `already_confirmed`, `already_rejected`), `{ok, button, status, sent}` for an approval (as /decide; `decided_by` = `owner_whatsapp`). 403 not the owner (`OWNER_PHONE`), 422 unsupported button id or a refused message, 404 unknown rate, 409 rate conflict or approval not pending, 502 approved but not sent (the owner is also told by text, once). 404 unless simulation is enabled | T4.1 |
+| GET /simulate/outbox | `[{seq, at, to (masked), kind: "text"/"buttons", body, buttons: [{id, title}]}]`, dry-run sends only, oldest first, at most 200 | T2.2 |
 | GET/POST /webhook/whatsapp | Meta webhook | Day 1-2 |
+
+Simulation gate (every `/simulate` route): 404 unless `SIMULATE_ENABLED=1` AND dry run (`WHATSAPP_DRY_RUN` not "0").
+Simulated transport, real workflow: same handlers, checks, decisions and stores. Local and demo use only: the flags
+are not authentication and the API has no login, so it must not be exposed publicly.
 
 ## 6. WhatsApp button ids (deterministic, no LLM, owner only)
 `confirm_rate:<rate_id>`, `reject_rate:<rate_id>`, `approve:<approval_id>`, `reject:<approval_id>`. Each rate read-back has
