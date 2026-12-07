@@ -404,7 +404,9 @@ def test_a_missing_unit_name_does_not_stop_anything_else(store, monkeypatch):
                         args={"material": "MS angle", "qty_hint": None}, created_at=ENQ_AT,
                         preview_text="Namaste Sharma Steel ji. Please share today's rate for MS angle.")
     store.add_approval(a)
-    assert decide(a.id).status_code == 200 and len(whatsapp.transport_log()) == 1  # already-approved text still goes
+    # T3.4: a rate request is verified against its fixed template at approval, and that needs UNIT_NAME: refused
+    r = decide(a.id)
+    assert r.status_code == 422 and "Draft the rate request again" in r.json()["detail"] and nothing_sent()
 
 
 # ================================================================ field-aware G7 (guardrails.check_outbound_fields)
@@ -569,7 +571,8 @@ def test_a_below_floor_price_cannot_get_through_the_decision(store):
     assert D("110") not in confidential_values(_result())  # not a secret itself: only the floor rule stops it
     a = hand_quote(store, quote_text(price="110.00"), price_per_piece="110.00")
     r = decide(a.id)
-    assert r.status_code == 422 and "Draft the quote again" in r.json()["detail"]
+    # T3.4: G5 (walk-away) is checked at decision time before the preview, so the refusal names it
+    assert r.status_code == 422 and "G5" in r.json()["detail"] and "draft it again" in r.json()["detail"]
     assert store.get_approval(a.id).status.value == "rejected" and nothing_sent()
 
 

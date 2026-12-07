@@ -22,8 +22,22 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional, Protocol
 
-from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, Enquiry, EnquiryResult, FreightRate,
-                           MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, DeliveryStatus, Enquiry,
+                           EnquiryResult, FreightRate, MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+
+DELIVERY_FIELDS = ("delivery_status", "delivery_message_id", "delivery_error", "delivery_updated_at")
+_FINAL_FROM_SENDING = (DeliveryStatus.dry_run, DeliveryStatus.accepted, DeliveryStatus.failed, DeliveryStatus.unknown)
+
+
+def delivery_move_allowed(approval_status, current, target) -> bool:
+    """The one rule for record_delivery, shared by both stores."""
+    target = DeliveryStatus(target)
+    if target in (DeliveryStatus.sending, DeliveryStatus.not_attempted):
+        return current is None and ApprovalStatus(approval_status) == ApprovalStatus.approved
+    if target == DeliveryStatus.refused:
+        return current is None and ApprovalStatus(approval_status) == ApprovalStatus.rejected
+    return (target in _FINAL_FROM_SENDING and current is not None
+            and DeliveryStatus(current) == DeliveryStatus.sending)
 
 # Owner decision on a staged rate. Only an awaiting rate (neither flag) changes: "confirmed" / "rejected".
 # The same decision again changes nothing ("already_*"); the opposite one is refused ("conflict").
@@ -132,6 +146,12 @@ class AgentStore(Protocol):
     # SqlStore: UPDATE approvals SET ... WHERE id = :id AND status = 'pending'; 1 row = won, committed first.
     def decide_approval(self, approval_id: str, status: ApprovalStatus, by: str,
                         note: Optional[str] = None) -> Optional[ApprovalRequest]: ...
+    # T3.4 delivery record of an approval (kept apart from the approval: preview, recipient, args and decision never
+    # change). Atomic and one-way: "sending" (the one send claim) only on an APPROVED approval with no record yet;
+    # "not_attempted" likewise; "refused" only on a REJECTED one with no record; dry_run | accepted | failed |
+    # unknown only from "sending". Returns True if this call made the change, False otherwise (nothing changed).
+    def record_delivery(self, approval_id: str, status: DeliveryStatus, message_id: Optional[str] = None,
+                        error: Optional[str] = None) -> bool: ...
     def outbox_owner(self, text: str, run_id: str) -> None: ...  # message to the owner (no approval)
     def owner_messages(self, limit: int = 50) -> list[str]: ...  # the last `limit` owner messages, oldest first
     def new_id(self, prefix: str) -> str: ...
@@ -248,7 +268,7 @@ class InMemoryStore:
     # Approvals are kept as private copies: the caller's object and every returned object are separate, so nothing
     # but decide_approval can change a stored approval (and it changes only the four decision fields).
     def add_approval(self, a):
-        stored = a.model_copy(deep=True)
+        stored = a.model_copy(deep=True, update=dict.fromkeys(DELIVERY_FIELDS))  # delivery: only record_delivery
         with self._approval_lock:  # check and insert together: one creator per id
             if a.id in self.approvals:
                 raise ValueError(f"approval {a.id} already exists; a revised message needs a new approval id")
@@ -274,6 +294,16 @@ class InMemoryStore:
                 return None
             a.status, a.decided_at, a.decided_by, a.owner_note = target, now(), by, note
             return a.model_copy(deep=True)
+
+    def record_delivery(self, approval_id, status, message_id=None, error=None):
+        status = DeliveryStatus(status)
+        with self._approval_lock:  # check and change together; only the four delivery fields change
+            a = self.approvals.get(approval_id)
+            if a is None or not delivery_move_allowed(a.status, a.delivery_status, status):
+                return False
+            a.delivery_status, a.delivery_message_id, a.delivery_error = status, message_id, error
+            a.delivery_updated_at = now()
+            return True
 
     def outbox_owner(self, text, run_id): self.owner_outbox.append(text)
     def owner_messages(self, limit=50): return self.owner_outbox[-limit:] if limit > 0 else []

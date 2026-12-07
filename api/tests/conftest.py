@@ -9,3 +9,5 @@ import os
 os.environ["DATABASE_URL"] = ""
 # T3.2: the business name in outbound messages is configuration; tests use the demo name unless they set their own.
 os.environ["UNIT_NAME"] = "Shree Ganesh Fabricators"
+# T4.1: every /simulate route needs SIMULATE_ENABLED=1 (and dry run); tests that check the gate set it themselves.
+os.environ["SIMULATE_ENABLED"] = "1"

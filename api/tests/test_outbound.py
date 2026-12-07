@@ -23,6 +23,12 @@ from agent.store import InMemoryStore
 from api import whatsapp
 from shared.models import (AgentEvent, ApprovalRequest, ApprovalStatus, Basis, EventKind, FreightRate, Party,
                            PartyType, Rate)
+import os as _os  # noqa: E402
+from agent.templates import render as _render  # noqa: E402
+
+# T3.4: a rate request exactly as request_rates renders it (approval-time checks refuse anything else)
+RATE_REQUEST = _render("request_rates_no_qty", party_name="Sharma Steel", material="MS angle",
+                       unit_name=_os.environ["UNIT_NAME"])
 
 TOKEN = "placeholder-token-not-real"
 PHONE_ID = "123456789012345"
@@ -318,9 +324,15 @@ def staged(s, party_id="s_sharma", rate="84.20", **kw) -> Rate:
     return r
 
 
-def approval(s, preview="Namaste Sharma Steel ji. Please share today's rate for MS angle.", status=None):
-    a = ApprovalRequest(id=s.new_id("appr"), run_id="run_x", action="request_rates", args={"material": "MS angle"},
-                        preview_text=preview, to_party_id="s_sharma", created_at=datetime(2026, 12, 6, 10),
+def approval(s, preview=None, status=None, qty_hint=None):
+    """T3.4: a real fixed-template rate request (decision-time checks refuse anything else). qty_hint puts a
+    recognisable number in the body (e.g. "126.73 kg") for the never-logged checks."""
+    text = preview or (_render("request_rates", party_name="Sharma Steel", material="MS angle", qty_hint=qty_hint,
+                               unit_name=_os.environ["UNIT_NAME"]) if qty_hint else RATE_REQUEST)
+    a = ApprovalRequest(id=s.new_id("appr"), run_id="run_x", action="request_rates",
+                        args={"material": "MS angle", "qty_hint": qty_hint},
+                        preview_text=text, to_party_id="s_sharma",
+                        created_at=datetime(2026, 12, 6, 10),
                         status=status or ApprovalStatus.pending)  # stored as given: add_approval is insert-only
     s.add_approval(a)
     return a
@@ -922,7 +934,7 @@ def test_send_failure_is_502_keeps_the_approval_and_never_resends(monkeypatch, c
                                                                    outcome, response):
     caplog.set_level(logging.DEBUG)
     g = live_graph(monkeypatch, response)
-    a = approval(app_store, preview="Namaste Sharma Steel ji. Confidential quote Rs 126.73 per piece.")
+    a = approval(app_store, qty_hint="126.73 kg")
     r = decide(a.id)
     assert r.status_code == 502
     detail = r.json()["detail"]
@@ -1114,8 +1126,8 @@ def test_whatsapp_approve_failure_tells_the_owner_once(monkeypatch, caplog, app_
                                                        words):
     caplog.set_level(logging.DEBUG)
     g = live_graph(monkeypatch, response, httpx.Response(200, json=OK))
-    a = approval(app_store, preview="Namaste Sharma Steel ji. Confidential quote Rs 126.73.")
-    assert whatsapp.handle_button(OWNER, f"approve:{a.id}") is None  # never raises into the webhook task
+    a = approval(app_store, qty_hint="126.73 kg")
+    assert whatsapp.handle_button(OWNER, f"approve:{a.id}")["status_code"] == 502  # never raises into the webhook
     sent = _sent_to(g)
     assert [to for to, _ in sent] == [SUPPLIER, OWNER]
     note = sent[1][1]
@@ -1130,7 +1142,7 @@ def test_failed_owner_notification_is_not_retried_or_looped(monkeypatch, caplog,
     caplog.set_level(logging.DEBUG)
     g = live_graph(monkeypatch, httpx.Response(400, json={}), httpx.Response(400, json={}))
     a = approval(app_store)
-    assert whatsapp.handle_button(OWNER, f"approve:{a.id}") is None
+    assert whatsapp.handle_button(OWNER, f"approve:{a.id}")["status_code"] == 502
     assert [to for to, _ in _sent_to(g)] == [SUPPLIER, OWNER]  # one owner attempt, nothing more
     assert app_store.approvals[a.id].status == ApprovalStatus.approved
     assert "owner could not be told" in caplog.text and TOKEN not in caplog.text and SUPPLIER not in caplog.text

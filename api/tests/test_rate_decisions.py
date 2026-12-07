@@ -402,7 +402,7 @@ def test_dashboard_rejection_stands_when_the_agent_run_fails(caplog, crashing_ag
 def test_whatsapp_wrong_stands_when_the_agent_run_fails(caplog, crashing_agent, store, make):
     caplog.set_level("DEBUG")
     r = make(store)
-    assert whatsapp.handle_button(OWNER, f"reject_rate:{r.id}") is None  # nothing raised into the webhook task
+    assert whatsapp.handle_button(OWNER, f"reject_rate:{r.id}")["outcome"] == "rejected"  # nothing raised
     assert r.rejected_by_owner and not r.confirmed_by_owner and len(crashing_agent) == 1
     _check_safe_log(caplog, r)
     whatsapp.handle_button(OWNER, f"reject_rate:{r.id}")

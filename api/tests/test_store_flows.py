@@ -24,6 +24,12 @@ from agent.llm import FakeLLM
 from api import approvals, whatsapp
 from shared.models import (AgentEvent, ApprovalRequest, ApprovalStatus, Basis, Channel, EventKind, GstMode,
                            QuoteDraft, RawInput, Rate, StepType, Unit)
+import os as _os  # noqa: E402
+from agent.templates import render as _render  # noqa: E402
+
+# T3.4: a rate request exactly as request_rates renders it (approval-time checks refuse anything else)
+RATE_REQUEST = _render("request_rates_no_qty", party_name="Sharma Steel", material="MS angle",
+                       unit_name=_os.environ["UNIT_NAME"])
 
 OWNER = "910000000099"  # fake demo numbers
 SUPPLIER = "910000000001"  # s_sharma in the seed
@@ -137,9 +143,10 @@ def sent(to_phone=None, kind=None):
             if (to_phone is None or e["to"] == whatsapp.mask_phone(to_phone)) and (kind is None or e["kind"] == kind)]
 
 
-def add_approval(store, preview="Namaste Sharma Steel ji. Please share today's rate for MS angle.", **kw):
+def add_approval(store, preview=None, **kw):
     a = ApprovalRequest(**{"id": store.new_id("appr"), "run_id": "run_x", "action": "request_rates",
-                           "args": {"material": "MS angle"}, "preview_text": preview, "to_party_id": "s_sharma",
+                           "args": {"material": "MS angle", "qty_hint": None},
+                           "preview_text": preview or RATE_REQUEST, "to_party_id": "s_sharma",
                            "created_at": datetime(2026, 12, 6, 10), **kw})
     store.add_approval(a)
     return a

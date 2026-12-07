@@ -206,24 +206,73 @@ def _verified_quote_spans(store, approval, args: dict, result: EnquiryResult) ->
     return spans if not problem and text == approval.preview_text else None
 
 
-def check_quote_approval(store, approval) -> Optional[guardrails.Block]:
-    """G7 at decision time for a send_quote approval, on its exact stored preview, with the same inventory and the
-    same field-aware check as the draft. Fails closed: a preview that cannot be verified against its trusted data
-    (see _verified_quote_spans: older wording, changed data, a price below the walk-away, unreadable args) is
-    blocked even if no secret is found in it, and so is a quote whose costing result is missing."""
+VALID_DAYS = (1, 7)  # DraftQuoteIn.valid_days: a quote is valid 1 to 7 days from its enquiry's date
+
+
+def check_quote_approval(store, approval, current: Optional[EnquiryResult] = None) -> Optional[guardrails.Block]:
+    """Decision-time checks for a send_quote approval, on its exact stored preview. Fails closed.
+    - The enquiry's currently saved result must exist (the latest saved costing: a settings change re-costs and
+      replaces it, so it is not a drafting-time snapshot); the validity date must be 1-7 days after the enquiry date.
+    - `current` (T3.4): the enquiry costed again NOW (current rates, settings and date; the caller computes it,
+      writes nothing). G8 (stale rates) and G5 (price at or above the CURRENT walk-away) are checked on it.
+    - G7: the preview must be exactly what its trusted data renders (else refused, even with no secret in it), and
+      it is checked field-aware against the confidential values of BOTH the stored and the current result."""
     args = approval.args if isinstance(approval.args, dict) else {}
     eid = args.get("enquiry_id")
     result = store.get_result(eid) if isinstance(eid, str) else None
     if result is None:
         return guardrails.Block("G7", "the quote's costing result is missing, so it cannot be checked; "
                                       "draft the quote again")
+    e, until = store.get_enquiry(eid), parse_valid_until(args.get("valid_until"))
+    if e is None or until is None or not (
+            VALID_DAYS[0] <= (until - e.created_at.date()).days <= VALID_DAYS[1]):
+        return guardrails.Block("G7", "this quote's validity date is not 1 to 7 days after its enquiry date; "
+                                      "it is not sent. Draft the quote again")
     secrets = confidential_values(result)
-    spans = _verified_quote_spans(store, approval, args, result)
+    price = _as_decimal(args.get("price_per_piece")) if isinstance(args.get("price_per_piece"), str) else None
+    if price is None:
+        return guardrails.Block("G5", "this quote's price cannot be read; draft the quote again")
+    block = guardrails.check_quote(current or result, price)  # G8 stale rates, G5 walk-away (current if given)
+    if block:
+        when = "with today's rates and settings" if current is not None else "on its stored costing"
+        return guardrails.Block(block.guardrail, f"{when}: {block.reason}. The quote is not sent; draft it again")
+    if current is not None:
+        secrets = secrets + [v for v in confidential_values(current) if v not in secrets]
+    spans = _verified_quote_spans(store, approval, args, result)  # the current walk-away is G5 above
     if spans is None:
         return guardrails.Block("G7", "this quote cannot be verified against its enquiry, buyer, product, price "
                                       "and validity (it may be older or its data changed); it is not sent. "
                                       "Draft the quote again")
     return guardrails.check_outbound_fields(approval.preview_text, secrets, spans)
+
+
+def check_rates_approval(store, approval) -> Optional[guardrails.Block]:
+    """Decision-time checks for a request_rates approval (T3.4), on its exact stored preview. Fails closed: the
+    recipient must be a supplier or transporter with a usable number; args must be {material, qty_hint} with a
+    material that still has an owner-confirmed rate (written as the rate book names it) and a valid quantity or
+    null; the preview must be exactly the fixed template rendered from those and the configured UNIT_NAME; then the
+    G7 word check. Anything else (older records, changed data) is refused: draft the request again."""
+    redraft = "it is not sent. Draft the rate request again"
+    args = approval.args if isinstance(approval.args, dict) else {}
+    p = store.get_party(approval.to_party_id) if approval.to_party_id else None
+    if p is None or p.type not in (PartyType.supplier, PartyType.transporter) or not usable_phone(p):
+        return guardrails.Block("G3", f"the recipient is not a supplier or transporter with a usable number; {redraft}")
+    material, qty_hint = args.get("material"), args.get("qty_hint")
+    if set(args) != {"material", "qty_hint"} or not isinstance(material, str) or \
+            not (qty_hint is None or isinstance(qty_hint, str)):
+        return guardrails.Block("G7", f"this rate request's stored details cannot be verified; {redraft}")
+    canonical, problem = _canonical_material(store, material)
+    qty, qty_problem = _quantity(qty_hint) if qty_hint is not None else (None, None)
+    unit, unit_problem = unit_name()
+    if problem or canonical != material or qty_problem or qty != qty_hint:
+        return guardrails.Block("G7", f"the material or quantity is no longer valid; {redraft}")
+    if unit_problem:
+        return guardrails.Block("G7", f"{unit_problem}; {redraft}")
+    text = (render("request_rates", party_name=p.name, material=material, qty_hint=qty, unit_name=unit) if qty
+            else render("request_rates_no_qty", party_name=p.name, material=material, unit_name=unit))
+    if text != approval.preview_text:
+        return guardrails.Block("G7", f"this rate request is not exactly the fixed template for its data; {redraft}")
+    return guardrails.check_outbound(text, [])
 
 
 def _selling_price(price: Decimal) -> tuple[Optional[Decimal], Optional[str]]:
