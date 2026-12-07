@@ -1,6 +1,7 @@
 """SqlStore: the AgentStore protocol on a database (T2.3). OWNER: Tarang.
 
-SQLAlchemy 2.0 Core on a database URL: SQLite locally (a file), PostgreSQL on Supabase (T3.1; not wired yet).
+SQLAlchemy 2.0 Core on a database URL: SQLite locally (a file), PostgreSQL on Supabase. api.deps.get_store() opens
+it when DATABASE_URL is set (T3.1).
 Same behaviour as agent.store.InMemoryStore for every protocol method: insertion order, filters, return values,
 case-insensitive material lookup, add_rate setting the id on the object it is given, None stays None.
 
@@ -23,7 +24,9 @@ How it stays correct
   save_settings never stores it.
 - seed() runs in one transaction, holds the counter row lock, writes a marker, and never overwrites a row.
 
-The schema is created with metadata.create_all (no migrations: a prototype; schema changes mean reset and reseed).
+The schema is created with metadata.create_all (no migrations: a prototype). Opening a database whose existing
+tables have an older layout raises SchemaMismatchError and changes nothing; moving to a new layout means a new
+database (or deliberately moving the old one aside), never an automatic reset.
 """
 from __future__ import annotations
 
@@ -38,7 +41,7 @@ from typing import Any, Iterator, Optional
 
 from pydantic import BaseModel
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Column, Date, Integer, MetaData, Table, Text,
-                        create_engine, event, not_, select, update)
+                        create_engine, event, inspect, not_, select, update)
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.dialects import sqlite as sqlite_d
 from sqlalchemy.engine import URL, Connection, make_url
@@ -395,9 +398,39 @@ def _make_engine(url: str | URL):
             conn.exec_driver_sql("BEGIN IMMEDIATE" if conn.get_execution_options().get("store_write") else "BEGIN")
         return engine
     if backend == "postgresql":
-        # Supabase transaction pooler (T3.1): also pass connect_args={"prepare_threshold": None}.
-        return create_engine(u, pool_pre_ping=True)
+        # prepare_threshold=None: psycopg never creates server-side prepared statements, which a transaction pooler
+        # (Supabase, port 6543) cannot keep across connections. Harmless on a direct connection.
+        return create_engine(u, pool_pre_ping=True, connect_args={"prepare_threshold": None})
     raise ValueError(f"SqlStore supports sqlite and postgresql, not {backend!r}")
+
+
+class SchemaMismatchError(RuntimeError):
+    """The database has tables from an older (or different) SqlStore layout. Nothing was changed."""
+
+
+def check_schema(engine) -> None:
+    """Refuse a database whose existing store tables do not match this version: a missing column, or a rates /
+    freight_rates table without its one-decision CHECK. Tables that do not exist yet are fine (create_all adds
+    them). Never alters, drops or recreates anything; there is no migration framework (prototype)."""
+    insp = inspect(engine)
+    existing = set(insp.get_table_names())
+    problems = []
+    for name, table in metadata.tables.items():
+        if name not in existing:
+            continue
+        have = {c["name"] for c in insp.get_columns(name)}
+        missing = sorted(c.name for c in table.columns if c.name not in have)
+        if missing:
+            problems.append(f"table {name} lacks columns {', '.join(missing)}")
+        want_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
+        if want_checks:
+            have_checks = {c.get("name") for c in insp.get_check_constraints(name)}
+            for ck in sorted(want_checks - have_checks):
+                problems.append(f"table {name} lacks CHECK {ck}")
+    if problems:
+        raise SchemaMismatchError(
+            "database schema does not match this SqlStore (" + "; ".join(problems) + "). Nothing was changed. "
+            "Point DATABASE_URL at a new database, or move the old one aside deliberately; it is never reset here.")
 
 
 # ---------------------------------------------------------------- the store
@@ -411,10 +444,15 @@ class SqlStore:
         self.engine = _make_engine(url)  # an unknown driver or bad URL fails here, loudly; no fallback to memory
         dialect = self.engine.dialect.name
         self._insert = pg.insert if dialect == "postgresql" else sqlite_d.insert
-        metadata.create_all(self.engine)
-        with self._write() as c:
-            c.execute(self._insert(id_counter).values(name=COUNTER, value=0)
-                      .on_conflict_do_nothing(index_elements=["name"]))
+        try:
+            check_schema(self.engine)  # an older layout is reported, never changed
+            metadata.create_all(self.engine)  # adds only tables that do not exist yet
+            with self._write() as c:
+                c.execute(self._insert(id_counter).values(name=COUNTER, value=0)
+                          .on_conflict_do_nothing(index_elements=["name"]))
+        except BaseException:
+            self.engine.dispose()  # a store that failed to open holds no connection or file
+            raise
 
     def close(self) -> None:
         self.engine.dispose()
