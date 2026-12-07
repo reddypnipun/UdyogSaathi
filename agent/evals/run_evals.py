@@ -10,7 +10,8 @@ No HTTP retries: the first 429 or API_KEY_INVALID stops the run and the table co
 Case format (one JSON object per line):
   expect       field -> value. "missing_includes": names that must be empty or in missing_fields.
   expect_null  fields that must come back empty (null / "unknown"); a value there is a miss AND invented.
-  message_date optional; sent as the "message date:" line exactly like extract_quote does live.
+  message_date optional; sent as the "message date:" line exactly like extract_quote does live. For an enquiry
+               it is the day the deadline is counted from ("10 din mein" -> message_date + 10), in code, like live.
 Numbers compare as Decimals (82.5 == 82.50). Text fields (material, size, grade, route) compare loosely:
 lower case, and the words of one must all appear in the other ("SS sheet" ~ "SS 304 sheet").
 
@@ -146,11 +147,14 @@ def stop_reason(e: Exception) -> str | None:
     return None
 
 
+def _case_date(case: dict) -> date | None:
+    return date.fromisoformat(case["message_date"]) if case.get("message_date") else None
+
+
 def quote_text(case: dict) -> str:
     """The extract model's input, built exactly like agent/tools/read_tools.extract_quote builds it live."""
     from agent.tools.read_tools import quote_input
-    md = date.fromisoformat(case["message_date"]) if case.get("message_date") else None
-    return quote_input(case["party_kind"], case["text"], md)
+    return quote_input(case["party_kind"], case["text"], _case_date(case))
 
 
 def main(argv: list[str]) -> int:
@@ -158,7 +162,8 @@ def main(argv: list[str]) -> int:
     load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
     from agent.llm import EXTRACT_MODEL, GeminiLLM
-    from shared.models import EnquiryDraft, QuoteDraft
+    from agent.tools.read_tools import enquiry_draft
+    from shared.models import QuoteDraft
 
     llm = GeminiLLM(retries=False)
     pace = float(os.getenv("EVAL_PACE_S", "13"))
@@ -175,8 +180,7 @@ def main(argv: list[str]) -> int:
                 out = llm.extract(QuoteDraft, (PROMPTS / "extract_quote.md").read_text(encoding="utf-8"),
                                   quote_text(case))
             else:
-                out = llm.extract(EnquiryDraft, (PROMPTS / "extract_enquiry.md").read_text(encoding="utf-8"),
-                                  case["text"])
+                out = enquiry_draft(llm, case["text"], _case_date(case))
         except Exception as e:  # noqa: BLE001
             reason = stop_reason(e)
             if reason:

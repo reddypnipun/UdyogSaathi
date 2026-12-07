@@ -86,3 +86,44 @@ def test_text_and_photo_messages_are_written():
 def test_no_stored_message_keeps_the_model_value():
     assert run_extract(None, model_says=True) is True
     assert run_extract(None, model_says=False) is False
+
+
+# ---------------------------------------------------------------- enquiry deadline: model reads days, code adds them
+from agent.tools.read_tools import (EnquiryRead, ExtractEnquiryIn, deadline_from_days,  # noqa: E402
+                                    extract_enquiry)
+
+
+class DaysLLM:
+    """Returns an EnquiryRead with the given deadline_days; records which schema and text it was asked for."""
+
+    def __init__(self, days):
+        self.days, self.asked = days, []
+
+    def extract(self, model, system, text):
+        self.asked.append((model, text))
+        return EnquiryRead(product="MS brackets", qty=500, place="Pune", buyer_price=D("120"), deadline_days=self.days)
+
+
+def test_deadline_from_days_counts_from_the_message_date():
+    assert deadline_from_days(10, date(2026, 12, 8)) == date(2026, 12, 18)  # "10 din mein"
+    assert deadline_from_days(7, date(2026, 12, 28)) == date(2027, 1, 4)  # "ek hafte mein", across the year
+    assert deadline_from_days(0, date(2026, 12, 8)) == date(2026, 12, 8)  # "aaj hi"
+    assert deadline_from_days(None, date(2026, 12, 8)) is None  # no deadline said
+    assert deadline_from_days(10, None) is None  # no date to count from: unknown, not today
+
+
+def test_extract_enquiry_turns_deadline_days_into_a_date_in_code():
+    llm = DaysLLM(14)  # "within 2 weeks"
+    c = SimpleNamespace(llm=llm, store=InMemoryStore(), event=ev(datetime(2026, 12, 8, 10)))
+    res = extract_enquiry(ExtractEnquiryIn(text="1000 brackets to Pune within 2 weeks, 120 per piece"), c)
+    assert res.ok and res.data["deadline"] == "2026-12-22"
+    assert "deadline_days" not in res.data  # the result is the EnquiryDraft contract
+    assert llm.asked[0][0] is EnquiryRead  # the model is asked for days, never a date
+    assert "deadline" not in EnquiryRead.model_fields
+
+
+def test_extract_enquiry_without_days_or_date_leaves_deadline_empty():
+    for days, event in ((None, ev(datetime(2026, 12, 8, 10))),
+                        (10, SimpleNamespace(raw_input_id=None, created_at=None))):
+        c = SimpleNamespace(llm=DaysLLM(days), store=InMemoryStore(), event=event)
+        assert extract_enquiry(ExtractEnquiryIn(text="500 brackets Pune"), c).data["deadline"] is None

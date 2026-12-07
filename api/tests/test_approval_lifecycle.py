@@ -88,6 +88,21 @@ def quote_run(s, price="suggested", valid_days=3):
     def chosen():
         r = s.get_result(eid)
         return str(r.walk_away if price == "walk_away" else next(p.price for p in r.price_points if p.name == price))
+    if price == "walk_away":
+        # G14 (agent/loop.py): only a price the owner named may replace the suggested one, so the owner asks for it
+        # after the enquiry is costed.
+        run_agent(s, EventKind.enquiry_created, [{"tool": "cost_enquiry", "input": {"enquiry_id": eid}},
+                                                 {"text": "costed"}], enquiry_id=eid)
+        walk_away = chosen()
+        run = run_agent(s, EventKind.owner_message, [
+            {"tool": "notify_owner", "input": {"text": "Drafting the quote at your price."}},
+            {"tool": "draft_quote", "input": {"enquiry_id": eid, "price_per_piece": walk_away,
+                                              "valid_days": valid_days}}],
+            text=f"quote {walk_away} per piece")
+        assert run.status == "waiting_approval", run.final_text
+        (a,) = [x for x in s.list_approvals("pending") if x.action == "send_quote" and x.args["enquiry_id"] == eid]
+        assert a.args["price_per_piece"] == walk_away
+        return run, a
     run = run_agent(s, EventKind.enquiry_created, [
         {"tool": "cost_enquiry", "input": {"enquiry_id": eid}},
         {"tool": "notify_owner", "input": {"text": "Enquiry costed. Drafting the quote."}},

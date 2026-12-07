@@ -19,7 +19,7 @@ from agent import guardrails
 from agent.memory import build_context
 from agent.registry import ToolContext, ToolRegistry
 from agent.store import now
-from shared.models import AgentEvent, AgentRun, AgentStep, StepType, ToolResult
+from shared.models import AgentEvent, AgentRun, AgentStep, EventKind, StepType, ToolResult
 
 SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
 
@@ -94,6 +94,38 @@ def check_owner_told(name: str, notified: bool) -> guardrails.Block | None:
                                    "the suggested price and the main reason, then draft_quote")
 
 
+def owner_prices(event: AgentEvent) -> set:
+    """Prices the owner may have named for a quote: the numbers in the owner's own message. Empty for any other
+    event (a buyer's message, a dashboard enquiry): a buyer's number is never the owner's price."""
+    if event.kind != EventKind.owner_message or not event.text:
+        return set()
+    return guardrails.numbers_in(event.text)
+
+
+def set_quote_price(name: str, args: dict, store, owner_named: set) -> tuple[dict, str | None]:
+    """G14: draft_quote is at the engine's suggested price unless the owner named another price in this message.
+    A different price from the model is replaced by the suggested one, in code (the owner was told the suggested
+    price, and approves the quote). The floor check (G5, in draft_quote) still applies to the owner's price.
+    Found live: the agent drafted at 120, the buyer's price, instead of the suggested 126.73.
+    Returns (args, note); note says what was changed, for the trace."""
+    from decimal import Decimal, InvalidOperation
+    if name != "draft_quote":
+        return args, None
+    result = store.get_result(args.get("enquiry_id", ""))
+    suggested = next((pp.price for pp in result.price_points if pp.name == "suggested"), None) if result else None
+    if suggested is None:
+        return args, None  # draft_quote refuses it: cost_enquiry must run first
+    try:
+        asked = Decimal(str(args.get("price_per_piece"))).normalize()
+    except (InvalidOperation, ValueError):
+        asked = None
+    if asked is not None and (asked == suggested.normalize() or asked in owner_named):
+        return args, None
+    return ({**args, "price_per_piece": str(suggested)},
+            f"[G14] price {args.get('price_per_piece')} replaced by the suggested price {suggested}: "
+            "only the owner can name another price")
+
+
 def llm_error_summary(e: Exception) -> str:
     """Trace line for a failed Gemini call: type and HTTP status (google-genai APIError.code), never the message
     (it can echo request content). Found live: ServerError alone did not say 504 timeout vs 503 overload."""
@@ -165,6 +197,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
     notified = False  # notify_owner succeeded in this run (G13)
     approvals: list[str] = []  # what waits for the owner, for the closing line
     enquiry_drafts: list[dict] = []  # EnquiryDrafts extract_enquiry returned in this run (fill create_enquiry)
+    owner_named = owner_prices(event)  # prices the owner named in this message: the only non-suggested quote (G14)
 
     for _ in range(guardrails.MAX_STEPS):
         try:
@@ -196,7 +229,9 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         for use in turn.tool_uses:  # parallel calls: run all, return all results in ONE user message
             use = dict(use)
             use["input"], filled = fill_enquiry_args(use["name"], use["input"] or {}, enquiry_drafts)
-            payload = {"input": use["input"]} | ({"filled_from_extract_enquiry": filled} if filled else {})
+            use["input"], price_note = set_quote_price(use["name"], use["input"], store, owner_named)
+            payload = ({"input": use["input"]} | ({"filled_from_extract_enquiry": filled} if filled else {})
+                       | ({"price_set": price_note} if price_note else {}))
             step(StepType.tool_call, f"{use['name']}({json.dumps(use['input'], default=str)[:200]})",
                  name=use["name"], payload=payload)
             block = (guardrails.before_tool(use["name"], use["input"], allowed)

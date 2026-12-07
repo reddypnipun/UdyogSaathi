@@ -9,7 +9,8 @@ from agent.llm import FakeLLM
 from agent.loop import final_text, run_agent
 from agent.registry import build_registry
 from api.deps import _seeded_store
-from shared.models import AgentEvent, EnquiryDraft, EventKind, GstMode, QuoteDraft, StepType
+from agent.tools.read_tools import EnquiryRead
+from shared.models import AgentEvent, EventKind, GstMode, QuoteDraft, StepType
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +41,7 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
     sent = []
     monkeypatch.setattr(whatsapp, "send_text", lambda to, body: sent.append((to, body)))
     s = _seeded_store()
-    draft = EnquiryDraft(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
+    draft = EnquiryRead(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
     enq = lambda: next(iter(s.enquiries))  # noqa: E731 - the enquiry create_enquiry made in this run
     llm = LazyLLM([
         {"tool": "extract_enquiry", "input": {"text": BUYER_MSG}},
@@ -50,7 +51,7 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
         {"tool": "notify_owner", "input": {"text": "Pune Auto: 500 brackets at Rs 120 is GREEN. "
                                                    "Suggested Rs 124.20. Drafting quote at 120."}},
         {"tool": "draft_quote", "input": {"enquiry_id": enq, "price_per_piece": "120"}},
-    ], extractions={"EnquiryDraft": [draft]})
+    ], extractions={"EnquiryRead": [draft]})
     run = run_agent(buyer_event(), s, llm, build_registry())
 
     steps = [st for st in s.steps if st.run_id == run.id]
@@ -60,7 +61,8 @@ def test_buyer_enquiry_flow_ends_in_approval_and_sends_nothing(monkeypatch):
     assert run.status == "waiting_approval"
     (a,) = s.approvals.values()
     assert a.status.value == "pending" and a.to_party_id == "b_auto" and a.action == "send_quote"
-    assert a.args["price_per_piece"] == "120"
+    assert a.args["price_per_piece"] == str(next(p.price for p in s.get_result(enq()).price_points
+                                                 if p.name == "suggested"))  # not the buyer's 120 (G14)
     assert len(s.owner_outbox) == 1 and "GREEN" in s.owner_outbox[0]
     assert sent == []  # nothing went to the buyer: only the owner's approval sends it
     # closing line written in code, no Gemini turn after draft_quote
@@ -108,13 +110,13 @@ def test_final_text_unchanged_when_a_rate_was_staged_or_none_refused():
 def test_create_enquiry_fills_buyer_price_the_model_left_out():
     """Found live: extract_enquiry read buyer_price 120, create_enquiry was called without it."""
     s = _seeded_store()
-    draft = EnquiryDraft(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
+    draft = EnquiryRead(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
     llm = LazyLLM([
         {"tool": "extract_enquiry", "input": {"text": BUYER_MSG}},
         {"tool": "create_enquiry", "input": {"product": "MS brackets", "qty": 500, "place": "Pune",
                                              "freight_payer": "buyer", "spec": None}},  # no buyer_price
         {"tool": "cost_enquiry", "input": {"enquiry_id": lambda: next(iter(s.enquiries))}},
-        {"text": "costed"}], extractions={"EnquiryDraft": [draft]})
+        {"text": "costed"}], extractions={"EnquiryRead": [draft]})
     run = run_agent(buyer_event(), s, llm, build_registry())
     (e,) = s.enquiries.values()
     assert e.buyer_price == D("120") and e.spec is None

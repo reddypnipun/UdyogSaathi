@@ -1,13 +1,15 @@
 """Read tools: turn messy input into strict JSON. OWNER: Pallavi.
 
-The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryDraft, never a computed number.
+The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryRead, never a computed number:
+an enquiry's deadline comes back as a number of days, and code turns it into a date (enquiry_draft).
 """
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from decimal import Decimal
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
@@ -31,6 +33,22 @@ class ExtractIn(BaseModel):
 
 class ExtractEnquiryIn(BaseModel):
     text: str
+
+
+class EnquiryRead(BaseModel):
+    """What the extract model fills for a buyer enquiry: EnquiryDraft's fields, but the deadline as a number of
+    days ("10 din mein" -> 10). enquiry_draft() turns it into EnquiryDraft.deadline from the message date, in code.
+    Found live: "10 din mein" came back deadline null (the model had no date to count from)."""
+    product: Optional[str] = None
+    qty: Optional[int] = None
+    spec: Optional[str] = None
+    deadline_days: Optional[int] = Field(default=None, ge=0, le=366, description=(
+        "days the buyer gave to deliver, counted from the message: '10 din mein' 10, 'ek hafte mein' 7, "
+        "'within 2 weeks' 14. Null if no number of days or weeks was said."))
+    place: Optional[str] = None
+    freight_payer: Optional[Literal["seller", "buyer"]] = None
+    buyer_price: Optional[Decimal] = None  # per piece, if the buyer named one
+    missing_fields: list[str] = Field(default_factory=list)
 
 
 def _download_media(media_id: str) -> tuple[bytes, str]:
@@ -131,9 +149,23 @@ def extract_quote(args: ExtractIn, ctx: ToolContext) -> ToolResult:
                       ask_owner=("Missing: " + ", ".join(missing)) if missing else None)
 
 
-def extract_enquiry(args: ExtractEnquiryIn, ctx: ToolContext) -> ToolResult:
+def deadline_from_days(days: Optional[int], msg_date: Optional[date]) -> Optional[date]:
+    """'10 din mein' on 2026-12-08 -> 2026-12-18. None when either is unknown (never today's date as a guess)."""
+    if days is None or msg_date is None:
+        return None
+    return msg_date + timedelta(days=days)
+
+
+def enquiry_draft(llm, text: str, msg_date: Optional[date]) -> EnquiryDraft:
+    """The extract model reads the enquiry (EnquiryRead); code computes the deadline date. run_evals uses this too."""
     system = (PROMPTS / "extract_enquiry.md").read_text(encoding="utf-8")
-    d: EnquiryDraft = ctx.llm.extract(EnquiryDraft, system, args.text)
+    r: EnquiryRead = llm.extract(EnquiryRead, system, text)
+    return EnquiryDraft(**r.model_dump(exclude={"deadline_days"}),
+                        deadline=deadline_from_days(r.deadline_days, msg_date))
+
+
+def extract_enquiry(args: ExtractEnquiryIn, ctx: ToolContext) -> ToolResult:
+    d = enquiry_draft(ctx.llm, args.text, message_date(ctx))
     missing = sorted(set(d.missing_fields) | {f for f in ("product", "qty", "place") if getattr(d, f) in (None, "")})
     d.missing_fields = missing
     return ToolResult(ok=True, data=d.model_dump(mode="json"))
