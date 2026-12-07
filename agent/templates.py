@@ -19,6 +19,11 @@ TEMPLATES = {
         "Namaste {party_name} ji. Please share today's rate for {material} ({qty_hint}): "
         "Rs per kg, GST extra or included, delivered or ex-works, valid till which date. Dhanyavaad, {unit_name}."
     ),
+    # the same request when no quantity is known: the clause is left out, never filled with a guess
+    "request_rates_no_qty": (
+        "Namaste {party_name} ji. Please share today's rate for {material}: "
+        "Rs per kg, GST extra or included, delivered or ex-works, valid till which date. Dhanyavaad, {unit_name}."
+    ),
     "ack_rate": "Dhanyavaad {party_name} ji, rate received. {unit_name}",
 }
 

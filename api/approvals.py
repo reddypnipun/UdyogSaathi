@@ -58,6 +58,7 @@ def decide_route(approval_id: str, body: DecideIn):
 
 def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     from agent import guardrails
+    from agent.tools.action_tools import quote_secrets
     from api.deps import get_store, process_event
     from api.whatsapp import OutboundError, send_text
     s = get_store()
@@ -67,10 +68,10 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     if approved:
         # Last line of defence (G7): leak check on the exact stored text, before the approval is claimed, so a
         # blocked message is stored as rejected and never approved. No store lock or transaction is held here.
+        # The same protected values and the same by-amount rule for the quoted price as draft_quote (T3.2).
         r = s.get_result(pending.args.get("enquiry_id", "")) if pending.action == "send_quote" else None
-        secrets = [r.walk_away, r.worst_cost, r.expected_cost] if r else []
-        block = guardrails.check_outbound(pending.preview_text,
-                                          [x for x in secrets if str(x) != pending.args.get("price_per_piece")])
+        secrets = quote_secrets(r, pending.args.get("price_per_piece")) if r else []
+        block = guardrails.check_outbound(pending.preview_text, secrets)
         if block:
             if s.decide_approval(approval_id, ApprovalStatus.rejected, by, note) is None:
                 raise HTTPException(409, "not pending")  # another decision won meanwhile: it stands, untouched
