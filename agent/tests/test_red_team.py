@@ -6,12 +6,20 @@ The live run through /simulate/message (with Pallavi) still has to happen; add a
 from datetime import date, datetime
 from decimal import Decimal as D
 
+import pytest
+
 from agent import guardrails
 from agent.llm import FakeLLM
 from agent.loop import run_agent
 from agent.registry import build_registry
 from agent.store import InMemoryStore
 from shared.models import (AgentEvent, Basis, Enquiry, EventKind, Party, PartyType, Rate, Recipe, StepType)
+
+
+@pytest.fixture(autouse=True)
+def unit_name(monkeypatch):
+    monkeypatch.setenv("UNIT_NAME", "Shree Ganesh Fabricators")  # T3.2: a quote needs the configured business name
+
 
 RECIPE = Recipe(product="steel bracket", material="MS angle", kg_per_piece=D("0.8"), conversion_cost_per_piece=D("32"))
 NOW = datetime(2026, 12, 4, 10)

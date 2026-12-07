@@ -3,19 +3,29 @@ OWNERS: Pallavi (loop) and Nipun (guardrails)."""
 from datetime import datetime
 from decimal import Decimal as D
 
+import pytest
+
 from agent import guardrails
 from agent.llm import FakeLLM
 from agent.loop import run_agent
 from agent.registry import build_registry
 from agent.store import InMemoryStore
 from shared.models import (AgentEvent, CostLine, Enquiry, EnquiryResult, EventKind, Light, Party, PartyType,
-                           PricePoint, StepType)
+                           PricePoint, Recipe, StepType)
+
+
+@pytest.fixture(autouse=True)
+def unit_name(monkeypatch):
+    monkeypatch.setenv("UNIT_NAME", "Shree Ganesh Fabricators")  # T3.2: a quote needs the configured business name
 
 
 def store():
+    # T3.2: a quote names the product as the recipe book does, so the quoted product needs a recipe
     return InMemoryStore(parties=[
         Party(id="s1", name="Sharma Steel", type=PartyType.supplier, phone="910000000001"),
-        Party(id="b1", name="Pune Auto", type=PartyType.buyer, phone="910000000021")])
+        Party(id="b1", name="Pune Auto", type=PartyType.buyer, phone="910000000021")],
+        recipes=[Recipe(product="steel bracket", material="MS angle", kg_per_piece=D("0.8"),
+                        conversion_cost_per_piece=D("32"))])
 
 
 def ev(kind, party=None, **kw):
