@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Sidebar } from "@/components/sidebar";
+import { SimulateBox } from "@/components/simulate-box";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -13,6 +14,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       <body className="min-h-full flex">
         <Sidebar />
         <main className="flex-1 min-w-0 p-6">{children}</main>
+        <SimulateBox />
       </body>
     </html>
   );

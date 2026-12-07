@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { RunList } from "@/components/activity/run-list";
 import { StepTimeline } from "@/components/activity/step-timeline";
 import { OwnerChatPanel } from "@/components/owner-chat-panel";
@@ -14,24 +14,30 @@ export default function ActivityPage() {
   const [pinned, setPinned] = useState<string | null>(null);
   const selectedId = pinned ?? runs.data?.[0]?.id ?? null;
 
+  // Keyed by the run: switching runs loads the new run at once, shows "Loading" instead of the old run's steps, and
+  // drops late answers for the old run. Each answer also remembers its run, as a second check.
   const steps = usePoll(
-    () => (selectedId ? api.get<AgentStep[]>(`/runs/${encodeURIComponent(selectedId)}/steps`) : Promise.resolve([])),
+    async () => {
+      const id = selectedId;
+      const list = id ? await api.get<AgentStep[]>(`/runs/${encodeURIComponent(id)}/steps`) : [];
+      return { runId: id, list };
+    },
     2000,
-    true
+    true,
+    selectedId
   );
-  const refreshSteps = steps.refresh;
-  useEffect(() => {
-    refreshSteps(); // load the newly selected run at once instead of waiting for the next poll
-  }, [selectedId, refreshSteps]);
-  const shownSteps = (steps.data ?? []).filter((s) => s.run_id === selectedId);
+  const stepsReady = steps.data?.runId === selectedId;
+  const shownSteps = stepsReady ? (steps.data?.list ?? []).filter((s) => s.run_id === selectedId) : [];
 
   return (
     <div className="flex flex-col gap-4 h-full">
-      <div className="flex items-center gap-3">
+      {/* Wraps on a narrow screen: the status keeps its fixed width (no jump between Live and Reconnecting) but moves
+          under the title instead of pushing past the edge. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h1 className="text-3xl font-bold">Agent activity</h1>
         <LiveDot ok={!runs.error && !steps.error} />
       </div>
-      <div className="grid gap-6 grid-cols-1 xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
+      <div className="grid gap-6 grid-cols-1 lg:grid-cols-[13rem_minmax(0,1fr)_19rem] 2xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
         <section>
           <div className="flex items-center justify-between mb-2">
             <h2 className="font-semibold text-muted-foreground">Runs</h2>
@@ -41,8 +47,8 @@ export default function ActivityPage() {
               </button>
             )}
           </div>
-          {runs.loading && <Loading />}
-          {runs.error && <ErrorNote message={runs.error} />}
+          {runs.loading && !runs.error && <Loading />}
+          {runs.error && <ErrorNote message={runs.data ? `Not refreshed: ${runs.error}` : runs.error} />}
           {runs.data?.length === 0 && <Empty>No runs yet. Send a WhatsApp message or use Simulate.</Empty>}
           {runs.data && runs.data.length > 0 && (
             <RunList runs={runs.data} selectedId={selectedId} onSelect={setPinned} />
@@ -54,8 +60,9 @@ export default function ActivityPage() {
             What the agent did {selectedId ? `(${selectedId})` : ""}
           </h2>
           {steps.error && <ErrorNote message={steps.error} />}
-          {selectedId && steps.loading && <Loading />}
-          {!steps.loading && selectedId && shownSteps.length === 0 && <Empty>No steps yet.</Empty>}
+          {!runs.loading && !selectedId && <Empty>Pick a run to see its steps.</Empty>}
+          {selectedId && !stepsReady && !steps.error && <Loading label="Loading steps" />}
+          {selectedId && stepsReady && shownSteps.length === 0 && <Empty>No steps yet. The agent is starting.</Empty>}
           {shownSteps.length > 0 && <StepTimeline steps={shownSteps} />}
         </section>
 
@@ -71,7 +78,10 @@ export default function ActivityPage() {
 // Shows the screen is polling (every 2 s). Colour + word, never colour alone.
 function LiveDot({ ok }: { ok: boolean }) {
   return (
-    <span className={ok ? "flex items-center gap-1.5 text-sm text-emerald-700" : "flex items-center gap-1.5 text-sm text-red-700"}>
+    <span
+      role="status"
+      className={ok ? "flex min-w-32 items-center gap-1.5 text-sm text-emerald-700" : "flex min-w-32 items-center gap-1.5 text-sm text-red-700"}
+    >
       <span className={ok ? "size-2.5 rounded-full bg-emerald-500 animate-pulse" : "size-2.5 rounded-full bg-red-500"} />
       {ok ? "Live" : "Reconnecting"}
     </span>

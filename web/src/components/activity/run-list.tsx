@@ -27,11 +27,11 @@ export function RunList({
                 r.id === selectedId ? "border-primary bg-accent ring-2 ring-primary/20" : "bg-card hover:bg-accent"
               )}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-x-2">
                 <span className="font-semibold">{r.id}</span>
                 <span className="text-sm text-muted-foreground">{timeOf(r.started_at)}</span>
               </div>
-              <Badge variant="outline" className={cn("mt-1.5 text-sm", st.className)}>
+              <Badge variant="outline" className={cn("mt-1.5 max-w-full whitespace-normal text-sm", st.className)}>
                 {st.label}
               </Badge>
               {r.final_text && <p className="mt-1.5 text-sm text-muted-foreground line-clamp-2">{r.final_text}</p>}

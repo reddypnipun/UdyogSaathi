@@ -1,14 +1,15 @@
 "use client";
-import { CheckCircle2, Clock, Hand, Loader2, Trophy } from "lucide-react";
+import { Ban, CheckCircle2, Clock, Hand, Loader2, Trophy } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { dateOf } from "@/lib/format";
 import type { Basis, Party, RateRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export type RateStatus = "confirmed" | "awaiting" | "stale";
+export type RateStatus = "rejected" | "confirmed" | "awaiting" | "stale";
 
 export function rateStatus(r: RateRow): RateStatus {
+  if (r.rejected_by_owner) return "rejected"; // wins over everything: never confirmable, never used for costing
   if (r.stale) return "stale";
   return r.confirmed_by_owner ? "confirmed" : "awaiting";
 }
@@ -18,6 +19,7 @@ const STATUS: Record<RateStatus, { label: string; icon: typeof CheckCircle2; cla
   confirmed: { label: "Confirmed", icon: CheckCircle2, className: "bg-emerald-100 text-emerald-800 border-emerald-300" },
   awaiting: { label: "Awaiting your OK", icon: Hand, className: "bg-amber-100 text-amber-900 border-amber-300" },
   stale: { label: "Stale", icon: Clock, className: "bg-slate-200 text-slate-700 border-slate-400" },
+  rejected: { label: "Rejected", icon: Ban, className: "bg-red-100 text-red-800 border-red-300" },
 };
 
 const BASIS: Record<Basis, string> = { delivered: "Delivered", ex_works: "Ex-works" };
@@ -65,7 +67,7 @@ export function RateTable({
             const replaced = replacedIds.has(r.id);
             const busy = confirming.has(r.id);
             return (
-              <tr key={r.id} className={cn("border-t", best && "bg-emerald-50/70", (rateStatus(r) === "stale" || replaced) && "text-muted-foreground")}>
+              <tr key={r.id} className={cn("border-t", best && "bg-emerald-50/70", (rateStatus(r) === "stale" || rateStatus(r) === "rejected" || replaced) && "text-muted-foreground")}>
                 <td className="px-3 py-3 font-semibold">
                   <div className="flex items-center gap-2">
                     {r.party_name ?? party?.name ?? r.party_id}
@@ -100,10 +102,9 @@ export function RateTable({
                   </div>
                 </td>
                 <td className="px-3 py-3">
-                  {reliability === null ? (
-                    <span className="text-muted-foreground">new, no data</span>
-                  ) : reliability === undefined ? (
-                    "-"
+                  {reliability == null ? (
+                    // "new" only when the party is marked new; otherwise the API simply has no score for it.
+                    <span className="text-muted-foreground">{party?.is_new ? "new, no data" : "not available"}</span>
                   ) : (
                     <span className="tabular-nums">{reliability}</span>
                   )}
