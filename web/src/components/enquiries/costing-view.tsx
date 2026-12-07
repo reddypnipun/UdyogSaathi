@@ -1,10 +1,10 @@
 "use client";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Clock, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Clock, SearchX, TriangleAlert } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ErrorNote, Loading } from "@/components/state";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { EnquiryResult, Party, PricePoint } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 import { BreakdownBar } from "./breakdown-bar";
@@ -16,17 +16,23 @@ import { PriceSlider } from "./price-slider";
 const DEBOUNCE_MS = 200;
 
 export function CostingView({ id }: { id: string }) {
-  // Until the engine has costed this enquiry, the API answers /result with its demo mock (another enquiry_id),
-  // so keep polling every 2 s until the result is for this enquiry, then stop.
-  const [costed, setCosted] = useState(false);
+  // GET /result: 409 = the enquiry exists but is not costed yet (keep polling every 2 s), 404 = no such enquiry (stop).
+  // Older APIs answered an uncosted enquiry with their demo mock (another enquiry_id): treated as not costed too.
+  const [state, setState] = useState<"waiting" | "costed" | "unknown">("waiting");
   const res = usePoll(
     async () => {
-      const r = await api.get<EnquiryResult>(`/enquiries/${encodeURIComponent(id)}/result`);
-      if (r.enquiry_id === id) setCosted(true);
-      return r;
+      try {
+        const r = await api.get<EnquiryResult>(`/enquiries/${encodeURIComponent(id)}/result`);
+        if (r.enquiry_id === id) setState("costed");
+        return r;
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) return undefined; // not costed yet
+        if (e instanceof ApiError && e.status === 404) setState("unknown");
+        throw e;
+      }
     },
     2000,
-    !costed
+    state === "waiting"
   );
   const result = res.data && res.data.enquiry_id === id ? res.data : undefined;
 
@@ -38,6 +44,25 @@ export function CostingView({ id }: { id: string }) {
       .catch(() => {});
   }, []);
 
+  if (state === "unknown") {
+    return (
+      <Shell id={id}>
+        <div className="flex items-start gap-3 rounded-lg border border-slate-300 bg-slate-50 px-4 py-4 text-slate-900">
+          <SearchX className="size-6 shrink-0" />
+          <div>
+            <div className="text-lg font-semibold">No such enquiry</div>
+            <div>
+              There is no enquiry {id}. Check the link, or start one on{" "}
+              <Link className="underline" href="/enquiries">
+                Enquiries
+              </Link>
+              .
+            </div>
+          </div>
+        </div>
+      </Shell>
+    );
+  }
   if (!result) {
     return (
       <Shell id={id}>

@@ -100,7 +100,12 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
       return mockMarket as T;
     }
     if (p === "/parties") return mockParties as T;
-    if (/^\/enquiries\/[^/]+\/result$/.test(p)) return enquiryResultMock as T;
+    if ((m = p.match(/^\/enquiries\/([^/]+)\/result$/))) {
+      // Like the API: 409 while not costed, 404 for an unknown id. Mock ids: enq_demo (costed), enq_pending (not yet).
+      if (m[1] === enquiryResultMock.enquiry_id) return enquiryResultMock as T;
+      if (m[1] === "enq_pending") throw new ApiError(409, "not costed yet");
+      throw new ApiError(404, "unknown enquiry");
+    }
   }
 
   if (method === "POST" && (m = p.match(/^\/approvals\/([^/]+)\/decide$/))) {
