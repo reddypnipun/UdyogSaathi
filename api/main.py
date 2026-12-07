@@ -2,21 +2,20 @@
 
 Run locally:  uvicorn api.main:app --reload --port 8000
 Every route below is a contract Priyanshu's dashboard builds against (docs/CONTRACTS.md).
-Routes marked TODO return mock data until the day noted.
+No route serves mock data: what is not stored yet is a 404/409, never a stand-in.
 """
 from __future__ import annotations
 
-import json
 import os
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
+from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 load_dotenv()
 
@@ -40,8 +39,6 @@ app = FastAPI(title="UdyogSaathi API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(whatsapp.router)
 app.include_router(approvals.router)
-
-MOCK = Path(__file__).parent.parent / "web" / "mock"
 
 
 @app.get("/health")
@@ -109,40 +106,71 @@ def parties():
 
 # ---------------- enquiries
 class EnquiryIn(BaseModel):
+    """What the owner typed. Nothing is defaulted for them (unknown stays unknown): product, quantity, place and who
+    pays freight are required; buyer and buyer price may be left out (null)."""
     buyer_id: str | None = None
-    product: str = "steel bracket"
-    qty: int
-    place: str
-    freight_payer: str = "seller"
-    buyer_price: Decimal | None = None
+    product: str = Field(min_length=1, max_length=120)
+    qty: int = Field(gt=0)
+    place: str = Field(min_length=1, max_length=120)
+    freight_payer: Literal["seller", "buyer"]
+    buyer_price: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @field_validator("product", "place")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("must not be blank")
+        return v
 
 
 @app.post("/enquiries")
 def create_enquiry(body: EnquiryIn):
-    from shared.models import Enquiry
+    """Stores the enquiry once, then hands it to the agent (enquiry_created: the agent costs it with the engine; it
+    cannot create another enquiry, create_enquiry is not allowed for this event). run_id = that agent run."""
+    from shared.models import Enquiry, PartyType
     s = get_store()
+    if body.buyer_id is not None:
+        buyer = s.get_party(body.buyer_id)
+        if not buyer or buyer.type != PartyType.buyer:
+            raise HTTPException(422, f"buyer_id {body.buyer_id!r} is not a buyer in the party book")
     e = Enquiry(id=s.new_id("enq"), created_at=datetime.now(), **body.model_dump())
     s.add_enquiry(e)
     run = process_event(AgentEvent(id=s.new_id("ev"), kind=EventKind.enquiry_created, enquiry_id=e.id,
-                                   created_at=datetime.now()))
+                                   created_at=e.created_at))
     return {"enquiry_id": e.id, "run_id": run.id if run else None}
+
+
+@app.get("/enquiries")
+def list_enquiries():
+    """Stored enquiries, newest first ([] when none)."""
+    return [e.model_dump(mode="json") for e in get_store().list_enquiries()]
+
+
+def _costed_result(store, enquiry_id: str):
+    """The stored result of this enquiry. 404 = no such enquiry; 409 = it exists but is not costed (yet, or the
+    engine could not cost it: the agent asks the owner for what is missing). Never a stand-in result."""
+    if store.get_enquiry(enquiry_id) is None:
+        raise HTTPException(404, f"unknown enquiry {enquiry_id}")
+    r = store.get_result(enquiry_id)
+    if r is None or r.enquiry_id != enquiry_id:
+        raise HTTPException(409, "not costed yet: the agent is still working on it or is waiting for the owner")
+    return r
 
 
 @app.get("/enquiries/{enquiry_id}/result")
 def enquiry_result(enquiry_id: str):
-    r = get_store().get_result(enquiry_id)
-    if not r:  # until Day 3 the dashboard can use the mock
-        return json.loads((MOCK / "enquiry_result.json").read_text(encoding="utf-8"))
+    r = _costed_result(get_store(), enquiry_id)
     return r.model_dump(mode="json", exclude={"walk_away"}) | {"walk_away": str(r.walk_away)}
 
 
 @app.get("/enquiries/{enquiry_id}/price")
-def price_at(enquiry_id: str, p: Decimal):
+def price_at(enquiry_id: str, p: Decimal = Query(gt=0, allow_inf_nan=False)):
+    """engine.price_check at price p on the stored result. Read-only: it evaluates a price (a red one too), it never
+    drafts, approves or sends anything."""
     from engine import price_check
     s = get_store()
-    r = s.get_result(enquiry_id)
-    if not r:
-        raise HTTPException(404, "cost the enquiry first")
+    r = _costed_result(s, enquiry_id)
     return price_check(r, p, s.settings()).model_dump(mode="json")
 
 
@@ -186,16 +214,134 @@ def get_settings():
     return _settings_out(get_store().settings())
 
 
+# Settings the engine reads when it costs an enquiry (engine/cost.py). cost_of_money is not used yet (terms cost 0).
+COSTING_FIELDS = ("floor_pct", "cushion_pct", "target_pct", "stretch_pct", "buffer_volatile",
+                  "buffer_verbal_freight", "draft_wastage")
+
+
+def costing_changed(old: Settings, new: Settings) -> list[str]:
+    """The costing settings whose value changed (compared as Decimal: "0.20" == "0.2")."""
+    return [f for f in COSTING_FIELDS if getattr(old, f) != getattr(new, f)]
+
+
 @app.put("/settings")
-def put_settings(body: Settings):
-    """Updates the pricing settings. owner_phone is never taken from the request: the store keeps the configured
+def put_settings(body: dict = Body(...)):
+    """Updates the pricing settings. The body may hold all fields (GET's body) or only the ones to change; the
+    result is validated as a whole with the engine's rules (Settings) and saved only if valid: a 422 changes
+    nothing. Unknown keys are refused. owner_phone is never taken from the request: the store keeps the configured
     owner number (OWNER_PHONE), so the masked value from GET can be sent back. Not authentication: the API is
     local-only."""
     s = get_store()
-    if not (Decimal("0") < body.floor_pct < Decimal("0.6")):
-        raise HTTPException(422, "floor must be between 0 and 60%")
-    s.save_settings(body)
+    unknown = sorted(set(body) - set(Settings.model_fields))
+    if unknown:
+        raise HTTPException(422, f"unknown setting(s): {', '.join(unknown)}")
+    current = s.settings()
+    changes = {k: v for k, v in body.items() if k != "owner_phone"}
+    try:
+        new = Settings.model_validate(current.model_dump() | changes)
+    except ValidationError as e:
+        raise HTTPException(422, "; ".join(f"{'.'.join(map(str, err['loc'])) or 'settings'}: "
+                                           f"{err['msg'].removeprefix('Value error, ')}" for err in e.errors()))
+    results = []
+    if costing_changed(current, new):  # every costed enquiry is re-costed with the new settings first
+        costed = [e.id for e in s.list_enquiries() if s.get_result(e.id) is not None]
+        out = recost_enquiries(s, costed, _today(), new)
+        if out["failed"]:
+            raise HTTPException(422, "Settings not changed: these costed enquiries could not be re-costed with "
+                                     "them, so their results would be out of date: " +
+                                     "; ".join(f"{eid}: {why}" for eid, why in out["failed"].items()) +
+                                     ". Fix what is missing (e.g. confirm a fresh rate) and save again.")
+        results = list(out["results"].values())
+    if not s.save_settings_and_results(current, new, results):
+        raise HTTPException(409, "Settings not changed: they were changed by someone else meanwhile. "
+                                 "Reload the settings and save again.")
     return _settings_out(s.settings())
+
+
+class _Prospective:
+    """The store as cost_enquiry_tool sees it during a re-cost: proposed settings in, results kept here instead of
+    being saved. Every other read goes to the real store; nothing is written to it."""
+
+    def __init__(self, store, settings: Settings):
+        self._store, self._settings, self.saved = store, settings, {}
+
+    def settings(self):
+        return self._settings
+
+    def save_result(self, result):
+        self.saved[result.enquiry_id] = result
+
+    def __getattr__(self, name):
+        if name in ("save_settings", "save_settings_and_results", "add_enquiry", "add_approval", "add_rate",
+                    "decide_rate", "decide_approval", "outbox_owner", "save_run", "add_step", "add_note"):
+            raise AttributeError(f"a re-cost never calls {name}")
+        return getattr(self._store, name)
+
+
+def recost_enquiries(store, enquiry_ids, today: date, settings: Settings | None = None) -> dict:
+    """Cost stored enquiries again with `settings` (default: the stored ones) and today's rate book, through the
+    agent's own cost_enquiry tool (the same recipe lookup, rate screening and party names; no LLM, extraction,
+    approval or message). Writes nothing: returns {"results": {id: EnquiryResult}, "failed": {id: reason}}."""
+    from agent.registry import ToolContext
+    from agent.tools.math_tools import CostIn, cost_enquiry_tool
+    view = _Prospective(store, settings or store.settings())
+    ev = AgentEvent(id="settings_recost", kind=EventKind.enquiry_created,
+                    created_at=datetime.combine(today, datetime.min.time()))
+    ctx = ToolContext(run_id="settings_recost", event=ev, store=view, llm=None, settings=view.settings(),
+                      seen_numbers=set())
+    failed = {}
+    for eid in enquiry_ids:
+        res = cost_enquiry_tool(CostIn(enquiry_id=eid), ctx)
+        if not res.ok:
+            failed[eid] = res.error
+    return {"results": {eid: view.saved[eid] for eid in enquiry_ids if eid in view.saved}, "failed": failed}
+
+
+# ---------------- alerts
+def _month_after(month: str) -> datetime:
+    y, m = map(int, month.split("-"))
+    return datetime(y + m // 12, m % 12 + 1, 1)
+
+
+@app.get("/alerts")
+def alerts(material: str | None = None):
+    """Alerts from stored data, oldest first (then by id). Never mocked, no market API call.
+    stale_rate: each owner-confirmed, not rejected rate (every stored material, or only `material`) and, without a
+    material filter, each confirmed freight rate whose valid_until is before today; created_at = the day it became
+    stale. price_move: engine.cost.price_moves on the stored monthly price history; a change at or above
+    Settings.price_move_threshold_pct (either direction); created_at = the first day after that month."""
+    from engine.cost import price_moves
+    from shared.models import Alert
+    s, today = get_store(), _today()
+    names = s.materials() if material is None else [material]
+    out = []
+    threshold = s.settings().price_move_threshold_pct
+    history = s.price_history()
+    for m in sorted({h["material"] for h in history if material is None or h["material"].lower() == material.lower()},
+                    key=str.lower):
+        source = {h["month"]: h["source"] for h in history if h["material"] == m}
+        prev = None
+        for mv in price_moves(history, m):
+            if mv["change_pct"] is not None and abs(mv["change_pct"]) >= threshold:
+                out.append(Alert(
+                    id=f"price_move:{m}:{mv['month']}", kind="price_move", created_at=_month_after(mv["month"]),
+                    message=f"{m}: average rate {'up' if mv['change_pct'] > 0 else 'down'} "
+                            f"{abs(mv['change_pct']) * 100:.2f}% in {mv['month']} (Rs {prev}/kg to "
+                            f"Rs {mv['avg_rate_per_kg']}/kg; source {source[mv['month']]})."))
+            prev = mv["avg_rate_per_kg"]
+    stale_pool = [r for n in names for r in s.rates_for(n)] + (s.freight_rates() if material is None else [])
+    for r in stale_pool:
+        if r.valid_until >= today:
+            continue
+        party = s.get_party(r.party_id)
+        who = party.name if party else r.party_id
+        what = (f"{r.material} rate Rs {r.rate_per_kg_ex_gst}/kg" if hasattr(r, "material")
+                else f"freight rate {r.route_from} to {r.route_to}")
+        out.append(Alert(id=f"stale_rate:{r.id}", kind="stale_rate",
+                         message=f"{who}: {what} expired on {r.valid_until}. Ask for a fresh rate before quoting.",
+                         created_at=datetime.combine(r.valid_until + timedelta(days=1), datetime.min.time())))
+    out.sort(key=lambda a: (a.created_at, a.id))
+    return [a.model_dump(mode="json") for a in out]
 
 
 # ---------------- demo fallback (T4.1)

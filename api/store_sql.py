@@ -41,7 +41,7 @@ from typing import Any, Iterator, Optional
 
 from pydantic import BaseModel
 from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Column, Date, Integer, MetaData, Table, Text,
-                        create_engine, event, inspect, not_, select, update)
+                        UniqueConstraint, create_engine, event, inspect, not_, select, update)
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.dialects import sqlite as sqlite_d
 from sqlalchemy.engine import URL, Connection, make_url
@@ -49,7 +49,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.types import Numeric, TypeDecorator
 
-from agent.store import InMemoryStore, RateDecision, check_rate_decision, decision_target, status_value
+from agent.store import (InMemoryStore, RateDecision, check_rate_decision, decision_target, seed_price_history,
+                         status_value)
 from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, Enquiry, EnquiryResult, FreightRate,
                            MemoryNote, Party, RawInput, Rate, Recipe, Settings)
 
@@ -203,7 +204,11 @@ recipes = Table(
     Column("confidence", Text, nullable=False),
 )
 
-SETTINGS_FIELDS = [f for f in Settings.model_fields if f != "owner_phone"]  # owner number: config, never stored
+# Settings added after T3.1 live in `meta` (key "settings.<field>"), not as settings columns, so databases created
+# before them (Supabase included) open unchanged; a missing key = the model's default.
+META_SETTINGS = ("price_move_threshold_pct",)
+SETTINGS_FIELDS = [f for f in Settings.model_fields  # owner number: config, never stored
+                   if f != "owner_phone" and f not in META_SETTINGS]
 settings_t = Table(
     "settings", metadata,
     Column("id", Integer, primary_key=True, autoincrement=False),  # one row, id = 1
@@ -295,6 +300,15 @@ owner_outbox = Table(
     Column("text", Text, nullable=False),
     Column("run_id", Text),  # the protocol passes a str; the column does not refuse what InMemoryStore accepts
     Column("created_at", TS, nullable=False),
+)
+
+price_history = Table(  # T3.5. A new table: create_all adds it to an existing database, nothing else changes
+    "price_history", metadata, _seq(),
+    Column("material", Text, nullable=False),
+    Column("month", Text, nullable=False),  # "YYYY-MM", as written in the source
+    Column("avg_rate_per_kg", DEC, nullable=False),
+    Column("source", Text, nullable=False),
+    UniqueConstraint("material", "month", "source", name="uq_price_history_row"),
 )
 
 id_counter = Table(
@@ -595,18 +609,57 @@ class SqlStore:
             row = c.execute(select(recipes).where(recipes.c.product == product)).first()
         return _model(Recipe, row) if row else None
 
+    def _settings_in(self, c: Connection, lock: bool = False) -> Settings:
+        q = select(settings_t).where(settings_t.c.id == 1)
+        row = c.execute(q.with_for_update() if lock else q).first()  # FOR UPDATE: PostgreSQL row lock; SQLite: no-op
+        extra = {r.key.removeprefix("settings."): Decimal(r.value) for r in c.execute(
+            select(meta).where(meta.c.key.in_([f"settings.{f}" for f in META_SETTINGS]))).all()}
+        if row is None:
+            return Settings(owner_phone=self._owner_phone, **extra)
+        return _model(Settings, row, owner_phone=self._owner_phone, **extra)
+
     def settings(self):
         with self._read() as c:
-            row = c.execute(select(settings_t).where(settings_t.c.id == 1)).first()
-        if row is None:
-            return Settings(owner_phone=self._owner_phone)
-        return _model(Settings, row, owner_phone=self._owner_phone)
+            return self._settings_in(c)
+
+    def _write_settings(self, c: Connection, settings: Settings) -> None:
+        self._upsert(c, settings_t, {"id": 1, **_values(settings, exclude=("owner_phone", *META_SETTINGS))}, "id")
+        for f in META_SETTINGS:
+            self._upsert(c, meta, {"key": f"settings.{f}", "value": str(getattr(settings, f))}, "key")
 
     def save_settings(self, settings: Settings) -> None:
-        """The business settings, row id 1. settings.owner_phone is ignored: the owner number is configuration."""
-        values = {"id": 1, **_values(settings, exclude=("owner_phone",))}
+        """The business settings, row id 1 (+ META_SETTINGS in meta). settings.owner_phone is ignored: the owner
+        number is configuration."""
         with self._write() as c:
-            self._upsert(c, settings_t, values, "id")
+            self._write_settings(c, settings)
+
+    def save_settings_and_results(self, expected, settings, results) -> bool:
+        """One write transaction: compare the stored settings with `expected` (owner_phone not compared), then
+        write the settings and every result, or nothing. SQLite: BEGIN IMMEDIATE (one writer at a time);
+        PostgreSQL: the settings row is locked FOR UPDATE until commit, so two of these run one after the other."""
+        values = [_result_values(r) for r in results]  # a bad result fails before anything is written
+        blank = {"owner_phone": ""}
+        with self._write() as c:
+            if self._settings_in(c, lock=True).model_copy(update=blank) != expected.model_copy(update=blank):
+                return False
+            for v in values:
+                self._upsert(c, enquiry_results, v, "enquiry_id")
+            self._write_settings(c, settings)
+        return True
+
+    def materials(self):
+        with self._read() as c:
+            rows = c.execute(select(rates.c.material_key, rates.c.material).order_by(rates.c.seq)).all()
+        first: dict[str, str] = {}
+        for key, name in rows:
+            first.setdefault(key, name)
+        return [first[k] for k in sorted(first)]
+
+    def price_history(self):
+        with self._read() as c:
+            rows = c.execute(select(price_history).order_by(price_history.c.month, price_history.c.seq)).all()
+        return [{"material": r.material, "month": r.month, "avg_rate_per_kg": Decimal(r.avg_rate_per_kg),
+                 "source": r.source} for r in rows]
 
     # -------------------------------------------------- enquiries
     def add_enquiry(self, e):
@@ -619,6 +672,10 @@ class SqlStore:
         with self._read() as c:
             row = c.execute(select(enquiries).where(enquiries.c.id == eid)).first()
         return _model(Enquiry, row) if row else None
+
+    def list_enquiries(self):
+        found = [_model(Enquiry, r) for r in reversed(self._rows(enquiries))]  # later stored first, then a stable
+        return sorted(found, key=lambda e: e.created_at, reverse=True)  # sort: the same order as InMemoryStore
 
     def save_result(self, r):
         values = _result_values(r)
@@ -712,7 +769,8 @@ class SqlStore:
         product or settings row) are kept as they are, decisions included. A marker row makes a second call,
         from this or any other store on the same database, a no-op. The counter row is locked first, so two
         stores seeding at once queue (SQLite: BEGIN IMMEDIATE; PostgreSQL: SELECT ... FOR UPDATE).
-        Not loaded: price_history and deliveries (no protocol method reads them; InMemoryStore skips them too)."""
+        price_history (T3.5) has its own marker, so a database seeded before it existed (Supabase included) gets the
+        seed's history once on its next start, without anything else being re-seeded. Not loaded: deliveries."""
         path = Path(path)
         data = json.loads(path.read_text(encoding="utf-8"))
         clean = lambda row: {k: v for k, v in row.items() if not k.startswith("_")}  # noqa: E731
@@ -721,19 +779,26 @@ class SqlStore:
         seed_settings = Settings(**data["settings"])
         seed_rates = [Rate(**clean(r)) for r in data["rates"]]
         seed_freight = [FreightRate(**clean(f)) for f in data["freight_rates"]]
-        marker = f"seed:{path.name}"
+        seed_history = seed_price_history(data.get("price_history", []), f"seed:{path.name}")
+        marker, history_marker = f"seed:{path.name}", f"seed_price_history:{path.name}"
         with self._write() as c:
             c.execute(select(id_counter.c.value).where(id_counter.c.name == COUNTER).with_for_update()).scalar_one()
-            if c.execute(select(meta.c.key).where(meta.c.key == marker)).first():
-                return
-            for p in seed_parties:
-                self._insert_ignore(c, parties, _values(p), "id")
-            for r in seed_recipes:
-                self._insert_ignore(c, recipes, _values(r), "product")
-            self._insert_ignore(c, settings_t, {"id": 1, **_values(seed_settings, exclude=("owner_phone",))}, "id")
-            self._seed_rates(c, seed_rates)
-            self._seed_freight(c, seed_freight)
-            c.execute(meta.insert().values(key=marker, value=datetime.now().isoformat()))
+            done = lambda key: c.execute(select(meta.c.key).where(meta.c.key == key)).first() is not None  # noqa
+            if not done(marker):
+                for p in seed_parties:
+                    self._insert_ignore(c, parties, _values(p), "id")
+                for r in seed_recipes:
+                    self._insert_ignore(c, recipes, _values(r), "product")
+                self._insert_ignore(c, settings_t, {"id": 1, **_values(
+                    seed_settings, exclude=("owner_phone", *META_SETTINGS))}, "id")
+                self._seed_rates(c, seed_rates)
+                self._seed_freight(c, seed_freight)
+                c.execute(meta.insert().values(key=marker, value=datetime.now().isoformat()))
+            if not done(history_marker):
+                for h in seed_history:  # a row already there (same material, month, source) is kept as it is
+                    c.execute(self._insert(price_history).values(**h).on_conflict_do_nothing(
+                        index_elements=["material", "month", "source"]))
+                c.execute(meta.insert().values(key=history_marker, value=datetime.now().isoformat()))
 
     def _seed_rates(self, c: Connection, items: list[Rate]) -> None:
         for r in items:
