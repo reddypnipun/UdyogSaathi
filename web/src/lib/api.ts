@@ -6,7 +6,7 @@ import approvalsMock from "../../mock/approvals.json";
 import enquiryResultMock from "../../mock/enquiry_result.json";
 import ratesMock from "../../mock/rates.json";
 import runStepsMock from "../../mock/run_steps.json";
-import { mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
+import { mockAlerts, mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
 import { type MockWorld, mockApprovalRun, mockSimulateButton, mockSimulateMessage } from "./mock-simulate";
 import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, RateRow } from "./types";
 
@@ -100,8 +100,10 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
       return mockMarket as T;
     }
     if (p === "/parties") return mockParties as T;
+    if (p === "/alerts") return mockAlerts as T;
     if ((m = p.match(/^\/enquiries\/([^/]+)\/result$/))) {
       // Like the API: 409 while not costed, 404 for an unknown id. Mock ids: enq_demo (costed), enq_pending (not yet).
+      // (GET /enquiries and /price are in mock-costing.ts.)
       if (m[1] === enquiryResultMock.enquiry_id) return enquiryResultMock as T;
       if (m[1] === "enq_pending") throw new ApiError(409, "not costed yet");
       throw new ApiError(404, "unknown enquiry");

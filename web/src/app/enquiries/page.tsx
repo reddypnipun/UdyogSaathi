@@ -5,6 +5,7 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ErrorNote } from "@/components/state";
+import { EnquiryList } from "@/components/enquiries/enquiry-list";
 import { api } from "@/lib/api";
 import type { EnquiryCreated, EnquiryIn, Party } from "@/lib/types";
 
@@ -125,6 +126,7 @@ export default function EnquiriesPage() {
           </form>
         </CardContent>
       </Card>
+      <EnquiryList buyers={Object.fromEntries(buyers.map((b) => [b.id, b]))} />
     </div>
   );
 }

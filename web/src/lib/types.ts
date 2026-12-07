@@ -171,6 +171,21 @@ export interface EnquiryIn {
   freight_payer: "seller" | "buyer";
   buyer_price?: Money | null;
 }
+// GET /enquiries (T3.3): stored enquiries, newest first
+export interface Enquiry {
+  id: string;
+  buyer_id: string | null;
+  product: string;
+  qty: number;
+  spec?: string | null;
+  deadline?: IsoDate | null;
+  place?: string | null;
+  freight_payer: "seller" | "buyer";
+  outbound_freight_per_piece?: Money | null;
+  buyer_price?: Money | null;
+  created_at: IsoDateTime;
+}
+
 export interface EnquiryCreated {
   enquiry_id: string;
   run_id: string | null;
@@ -186,7 +201,19 @@ export interface Settings {
   buffer_verbal_freight: Money;
   draft_wastage: Money;
   cost_of_money: Money;
+  price_move_threshold_pct?: Money; // T3.5: a month-on-month average move at or above this is an alert (0.05 = 5%)
   owner_phone: string; // masked by the API (e.g. "91******0021"); read-only, never sent back in PUT /settings
+}
+
+// GET /alerts?material= (T3.5): oldest first. stale_rate: a confirmed rate past its validity; price_move: the monthly
+// average moved at least price_move_threshold_pct. The message is written by the API; the screen shows it as is.
+export type AlertKind = "price_move" | "stale_rate" | "guardrail" | "info";
+export interface Alert {
+  id: string; // "stale_rate:<rate id>" | "price_move:<material>:<YYYY-MM>"
+  kind: AlertKind;
+  message: string;
+  created_at: IsoDateTime;
+  seen: boolean;
 }
 
 // GET /owner/outbox -> string[]

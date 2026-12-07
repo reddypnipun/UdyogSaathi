@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
+import { AlertsCard } from "@/components/rates/alerts-card";
 import { MarketCard } from "@/components/rates/market-card";
 import { RateTable, rateStatus } from "@/components/rates/rate-table";
 import { Empty, ErrorNote, Loading } from "@/components/state";
@@ -75,6 +76,8 @@ export default function RatesPage() {
           Every supplier rate the agent has filed, cheapest landed cost first. Only confirmed rates are used for quotes; rejected ones never are.
         </p>
       </div>
+
+      <AlertsCard />
 
       <MarketCard />
 
