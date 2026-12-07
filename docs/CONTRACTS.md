@@ -96,8 +96,10 @@ next start; `seed()` loads the seed's history once under its own marker (`seed_p
 even when the database was seeded before, and re-seeds nothing else. New settings fields are stored in `meta`
 (`settings.price_move_threshold_pct`), not as `settings` columns, so older databases (Supabase included) open
 unchanged; no stored value = the default. Each method is one short transaction; nothing is
-held across a send or an agent run. PostgreSQL support is checked offline only (compiled schema and statements),
-not against a live server yet.
+held across a send or an agent run. PostgreSQL: the T3.1 store (schema, seed, protocol methods) passed live
+verification on Supabase. Still to verify on a live PostgreSQL server (tested offline on SQLite only): the T3.5
+migration (`price_history` table created and the seed history loaded once on an existing database, the threshold
+in `meta`) and the atomic `save_settings_and_results` (settings row `FOR UPDATE`, rollback, compare-and-set).
 
 Tests: `api/tests/test_store_contract.py` runs every protocol method on both stores; `api/tests/test_store_flows.py`
 runs the app flows (webhook/simulate, agent runs, read-backs, buttons, approvals and send failures, settings,
@@ -137,7 +139,42 @@ confirmed quote in use under the usual validity rules.
 | market_price | Tarang (+Nipun `engine/market.py`) | none (read-only benchmark) | no; not offered on supplier/transporter/buyer messages |
 | notify_owner | Tarang | owner message | no (G4, G6) |
 | draft_quote | Tarang | external | YES (G3, G5, G7, G8) |
-| request_rates | Tarang | external | YES (G3) |
+| request_rates | Tarang | external | YES (G3, G7) |
+
+Outbound action tools (T3.2). Each refusal is a tool error; no approval is created.
+- Business name: `UNIT_NAME` configuration (one line, at most 80 characters, no control characters). Missing or
+  invalid: `draft_quote` and `request_rates` are refused; nothing else is affected. Never a default name.
+- Trusted names only. `draft_quote` writes the product as the recipe book names it (`find_recipe`: as written,
+  tidied, singular, "MS"/"mild steel" forms; no near-matches); no recipe = refused. `request_rates` writes the
+  material as the rate book names it, only if it has at least one OWNER-CONFIRMED rate (case and spacing may
+  differ); unconfirmed or rejected rates do not count. Party names come from the party book. Limitation: a material
+  with no confirmed rate yet cannot be requested; the owner confirms one rate first.
+- `draft_quote`: validity = enquiry date + `valid_days` (default 3, 1-7), refused if already over on the event date;
+  a real buyer with a usable number; a price in whole paise and at or above the walk-away (G5), no stale rates (G8).
+  `request_rates`: up to 5 unique valid suppliers/transporters; `qty_hint` only "<amount> <unit>" or left out;
+  result `data` lists `skipped` (with reason), `duplicates`, `over_limit`.
+- G7 inventory (`action_tools.confidential_values`, one list for the draft and the decision): expected cost,
+  worst cost, walk-away; every cost line's per-piece value, buffer (as %) and the numbers in its label (supplier
+  rates); the floor, suggested and stretch prices; every price point's profit per piece and margin (as %); the
+  numbers in reasons, options and warnings. Not secret: the buyer price point's own price.
+- Field-aware G7 (`guardrails.check_outbound_fields`). A quote's preview is rendered with exact spans for its
+  public fields: the buyer's quantity, the selling price and the validity date. A number is exempt only inside
+  such a span at that exact position; every other number is checked, including numbers of 31 or less (small
+  profits, costs, percentages; a zero value is ignored). Leak words are checked on the whole text. Malformed spans
+  (not matching the text, splitting a number, covering words, overlapping) block. `check_outbound` (no spans) is
+  unchanged: strict, and it still ignores numbers of 31 or less.
+- At decision time (`POST /approvals/{id}/decide`, approve) a quote is checked on its exact stored preview, and is
+  sent only if that preview is exactly what its trusted data renders now (enquiry, buyer, recipe name, `UNIT_NAME`,
+  a price at or above the walk-away and the validity date from args) and passes the field-aware check. A preview
+  that cannot be verified (older wording, changed data, a below-walk-away price, unreadable args) is refused even if
+  no secret is found in it: 422, stored as rejected, "draft the quote again". A quote whose costing result is
+  missing is refused the same way. The preview is never regenerated: the stored text is what is sent.
+- Expiry: a quote is sent only until its `args.valid_until` (YYYY-MM-DD; valid until today = still valid today;
+  the decision date is the server date). Expired, or no readable `valid_until` (e.g. a record from before T3.2) =
+  422, the approval is stored as rejected, nothing is sent. Rejecting an expired quote works as usual. Rate
+  requests have no expiry. No new status or field: `args` already held `valid_until`.
+- Approval args: `send_quote` keeps `{enquiry_id, price_per_piece, valid_until}`; `request_rates` is
+  `{material (rate book name), qty_hint (validated quantity or null)}`.
 
 ## 5. REST API - `api/main.py` (Tarang) used by `web/` (Priyanshu)
 | Method + path | Returns | Ready |
@@ -153,7 +190,7 @@ confirmed quote in use under the usual validity rules.
 | GET /enquiries | Enquiry[] stored, newest first (`created_at`; ties: the later stored first); `[]` when none | T3.3 |
 | GET /alerts?material= | Alert[] ordered by (`created_at`, `id`); `[]` when there are none; never mocked, no market call. `material` optional (case-insensitive); without it every stored material. `stale_rate` (id `stale_rate:<rate id>`, `created_at` = the day after `valid_until`): each owner-confirmed, not rejected rate whose `valid_until` is before today, plus confirmed freight rates when no `material` is given. `price_move` (id `price_move:<material>:<YYYY-MM>`, `created_at` = the first day of the next month): `engine.cost.price_moves` on the stored `price_history`, when the month-on-month change is at or above `price_move_threshold_pct`, up or down; the message names both averages and the data's source. Limitation: the seed history has three months of MS angle only (moves +1.69%, -0.64%, so none at the 5% default) and there is no way to add history yet | T3.5 |
 | GET /approvals?status=pending | ApprovalRequest[] | Day 2 |
-| POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 G7 block (checked on the stored preview before the approval is claimed; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
+| POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 G7 block or an expired quote / quote with no readable validity date (checked on the stored record before the approval is claimed, see section 4; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
 | GET /runs | AgentRun[] newest first | Day 2 |
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
