@@ -351,17 +351,41 @@ class SimIn(BaseModel):
     media_id: str | None = None  # use a key of agent.evals.fixtures.FAKE_TRANSCRIPTS for voice
 
 
+def _require_simulation() -> None:
+    """Every /simulate route: 404 unless SIMULATE_ENABLED=1 AND WhatsApp dry run (WHATSAPP_DRY_RUN is not "0").
+    These flags are not authentication: the API is unauthenticated, run it locally / privately only."""
+    if os.getenv("SIMULATE_ENABLED") != "1" or not whatsapp.is_dry_run():
+        raise HTTPException(404)
+
+
 @app.post("/simulate/message")
 def simulate(body: SimIn):
-    """Same path as a real WhatsApp message, minus Meta. The demo's safety net."""
+    """Same path as a real WhatsApp message (handle_inbound -> process_event), minus Meta. Text, or a voice note by
+    media_id (fake transcript only when STT_PROVIDER=fake). The LLM is whatever is configured."""
+    _require_simulation()
     return whatsapp.handle_inbound(body.from_phone, body.text, body.media_id, channel="simulate")
+
+
+class SimButtonIn(BaseModel):
+    from_phone: str
+    button_id: str  # confirm_rate:<rate id> | reject_rate:<rate id> | approve:<approval id> | reject:<approval id>
+
+
+@app.post("/simulate/button")
+def simulate_button(body: SimButtonIn):
+    """The owner tapping a WhatsApp button, through the same deterministic handler (owner check, atomic decisions,
+    every approval-time check, one send at most). Errors mirror the real outcome: 403 not the owner, 422 unsupported
+    button or a refused message, 404 unknown rate, 409 already decided / conflict, 502 approved but not sent."""
+    _require_simulation()
+    out = whatsapp.handle_button(body.from_phone, body.button_id)  # 409/422 from approvals.decide are raised as-is
+    if out["status_code"] != 200:
+        raise HTTPException(out["status_code"], out.get("detail") or out.get("outcome") or "refused")
+    return {k: v for k, v in out.items() if k != "status_code"}
 
 
 @app.get("/simulate/outbox")
 def simulate_outbox():
     """What the app would have sent on WhatsApp (dry-run sends only, oldest first, at most 200), for local work and
-    the demo. 404 unless SIMULATE_ENABLED=1 AND dry run (WHATSAPP_DRY_RUN is not "0"): live sends are never shown.
-    These flags are not authentication: run the API locally only."""
-    if os.getenv("SIMULATE_ENABLED") != "1" or not whatsapp.is_dry_run():
-        raise HTTPException(404)
+    the demo. Live sends are never shown."""
+    _require_simulation()
     return whatsapp.simulated_outbox()

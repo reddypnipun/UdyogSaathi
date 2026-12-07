@@ -87,9 +87,13 @@ def test_bad_values_are_still_422_and_change_nothing(store):
 def test_after_an_overwrite_attempt_owner_checks_and_messages_use_the_real_number(monkeypatch, store):
     c.put("/settings", json=c.get("/settings").json() | {"owner_phone": ATTACKER})
     monkeypatch.setattr(api.deps, "process_event", lambda ev: None)
-    a = ApprovalRequest(id=store.new_id("appr"), run_id="run_x", action="request_rates", args={},
-                        preview_text="Namaste Sharma Steel ji. Please share today's rate.", to_party_id="s_sharma",
-                        created_at=datetime(2026, 12, 6, 10))
+    import os
+    from agent.templates import render  # T3.4: a real fixed-template request (decision-time checks)
+    a = ApprovalRequest(id=store.new_id("appr"), run_id="run_x", action="request_rates",
+                        args={"material": "MS angle", "qty_hint": None},
+                        preview_text=render("request_rates_no_qty", party_name="Sharma Steel", material="MS angle",
+                                            unit_name=os.environ["UNIT_NAME"]),
+                        to_party_id="s_sharma", created_at=datetime(2026, 12, 6, 10))
     store.add_approval(a)
     whatsapp.handle_button(ATTACKER, f"approve:{a.id}")
     assert store.approvals[a.id].status == ApprovalStatus.pending  # the attacker is not the owner

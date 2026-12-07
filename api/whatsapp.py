@@ -301,31 +301,45 @@ def decide_rate(rate_id: str, confirm: bool) -> str:
     return outcome
 
 
-def handle_button(from_phone: str, button_id: str):
-    """Deterministic, no LLM: confirm_rate:<id>, reject_rate:<id>, approve:<approval_id>, reject:<approval_id>."""
+BUTTON_ACTIONS = ("confirm_rate", "reject_rate", "approve", "reject")
+_RATE_CODES = {"confirmed": 200, "rejected": 200, "already_confirmed": 200, "already_rejected": 200,
+               "conflict": 409, "not_found": 404}
+
+
+def handle_button(from_phone: str, button_id: str) -> dict:
+    """Deterministic, no LLM: confirm_rate:<id>, reject_rate:<id>, approve:<approval_id>, reject:<approval_id>.
+    The one handler for WhatsApp button replies and POST /simulate/button. Returns what happened:
+    {"ok", "status_code", "button", ...}: a rate decision adds "outcome"; an approval adds decide()'s result, or
+    its 502 "detail" (the owner is then told once by text). A 409 / 422 from decide() is raised unchanged."""
     from api.approvals import decide
     from api.deps import get_store
     s = get_store()
     if not _is_owner(from_phone, s):
         log.warning("button reply from non-owner %s ignored", mask_phone(from_phone))
-        return  # only the owner can confirm or approve
-    action, _, ident = button_id.partition(":")
+        return {"ok": False, "status_code": 403, "button": button_id, "detail": "only the owner can use buttons"}
+    action, _, ident = button_id.partition(":") if isinstance(button_id, str) else ("", "", "")
+    if action not in BUTTON_ACTIONS or not ident or not _BUTTON_ID_RE.fullmatch(button_id):
+        log.info("unsupported button id ignored")
+        return {"ok": False, "status_code": 422, "button": button_id, "detail": "unsupported button id"}
     if action in ("confirm_rate", "reject_rate"):
-        decide_rate(ident, confirm=action == "confirm_rate")
-    elif action in ("approve", "reject"):
-        from fastapi import HTTPException
+        outcome = decide_rate(ident, confirm=action == "confirm_rate")
+        code = _RATE_CODES.get(outcome, 409)
+        return {"ok": code == 200, "status_code": code, "button": button_id, "outcome": outcome}
+    from fastapi import HTTPException
+    try:
+        result = decide(ident, approved=action == "approve", by="owner_whatsapp")
+    except HTTPException as e:
+        if e.status_code != 502:
+            raise  # 409 / 422: unchanged (logged by the webhook task)
+        # The approval stands and nothing is resent; on WhatsApp nobody sees the 502, so tell the owner once.
+        # One attempt only: if this fails too, it is logged and nothing else is sent (no retry, no loop).
         try:
-            decide(ident, approved=action == "approve", by="owner_whatsapp")
-        except HTTPException as e:
-            if e.status_code != 502:
-                raise  # 409 / 422: unchanged (logged by the webhook task)
-            # The approval stands and nothing is resent; on WhatsApp nobody sees the 502, so tell the owner once.
-            # One attempt only: if this fails too, it is logged and nothing else is sent (no retry, no loop).
-            try:
-                send_text(from_phone, str(e.detail))  # the owner, already checked above; detail has no body/phone
-            except Exception as err:  # noqa: BLE001
-                log.warning("approval %s send failure: the owner could not be told (%s)", ident,
-                            type(err).__name__)
+            send_text(from_phone, str(e.detail))  # the owner, already checked above; detail has no body/phone
+        except Exception as err:  # noqa: BLE001
+            log.warning("approval %s send failure: the owner could not be told (%s)", ident,
+                        type(err).__name__)
+        return {"ok": False, "status_code": 502, "button": button_id, "detail": str(e.detail)}
+    return {"status_code": 200, "button": button_id, **result}
 
 
 # ---------------------------------------------------------------- voice-note media (T2.1)

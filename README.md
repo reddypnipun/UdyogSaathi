@@ -33,6 +33,9 @@ Gemini API: get a key at https://aistudio.google.com/apikey and put it in `.env`
 Live steel prices (optional): put a CommodityPriceAPI key in `.env` as `COMMODITY_PRICE_API_KEY`
 (https://commoditypriceapi.com, trial or paid plan). Without it the `market_price` tool and `GET /market` say "not configured".
 Set `USE_FAKE_LLM=1` to work with no API calls at all.
+Demo without WhatsApp: set `SIMULATE_ENABLED=1` and keep `WHATSAPP_DRY_RUN=1` in `.env`; then `/simulate/message`,
+`/simulate/button` and `/simulate/outbox` work (otherwise they answer 404). The flag is not authentication: the API
+has no login, so never expose it publicly.
 
 ## CI
 

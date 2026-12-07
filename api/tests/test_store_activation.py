@@ -254,9 +254,12 @@ def test_restarts_keep_every_record_and_never_reseed(db, monkeypatch):
                                 gst_pct=D("18"), basis=Basis.delivered, quoted_on=date.today(),
                                 valid_until=date.today() + timedelta(days=5)))
         assert c.post(f"/rates/{wrong}/reject").status_code == 200
+        from agent.templates import render  # T3.4: a real fixed-template request (decision-time checks)
         aid = s.add_approval(ApprovalRequest(id=s.new_id("appr"), run_id="run_x", action="request_rates",
-                                             args={"material": "MS angle"}, to_party_id="s_sharma",
-                                             preview_text="Namaste Sharma Steel ji. Please share today's rate.",
+                                             args={"material": "MS angle", "qty_hint": None}, to_party_id="s_sharma",
+                                             preview_text=render("request_rates_no_qty", party_name="Sharma Steel",
+                                                                 material="MS angle",
+                                                                 unit_name=os.environ["UNIT_NAME"]),
                                              created_at=datetime.now()))
         r = c.post(f"/approvals/{aid}/decide", json={"approved": True, "note": "ok"})
         assert r.status_code == 200 and r.json()["sent"] == {"dry_run": True}

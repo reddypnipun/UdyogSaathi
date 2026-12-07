@@ -377,6 +377,19 @@ class ApprovalStatus(str, Enum):
     expired = "expired"
 
 
+class DeliveryStatus(str, Enum):
+    """What happened to an approval's external message (T3.4). Only `accepted` means WhatsApp took it, and even that
+    is not proof that the recipient got it. `sending` = the one send was claimed and its outcome never recorded
+    (e.g. a crash): it may have been sent. `refused` = an approve was turned into a rejection by a check."""
+    not_attempted = "not_attempted"  # approved, but no recipient to send to: nothing sent
+    sending = "sending"
+    dry_run = "dry_run"  # simulated: nothing left the machine
+    accepted = "accepted"
+    failed = "failed"  # known not accepted
+    unknown = "unknown"  # may or may not have been delivered
+    refused = "refused"  # a decision-time check refused it: nothing sent
+
+
 class ApprovalRequest(BaseModel):
     """Created by the agent for EVERY external side effect. Executed only by api/approvals.py
     after a human decides. The LLM never executes the action itself."""
@@ -391,6 +404,13 @@ class ApprovalRequest(BaseModel):
     decided_at: Optional[datetime] = None
     decided_by: Optional[str] = None
     owner_note: Optional[str] = None
+    # T3.4 delivery record, READ-ONLY: filled by the store from its delivery record (AgentStore.record_delivery);
+    # add_approval ignores whatever is passed here. None = no record (pending, an owner rejection, or an approval
+    # from before T3.4 / interrupted before its send was claimed: then it is NOT known whether anything was sent).
+    delivery_status: Optional[DeliveryStatus] = None
+    delivery_message_id: Optional[str] = None  # WhatsApp's message id once Meta accepted it (not proof of delivery)
+    delivery_error: Optional[str] = None  # short, sanitised reason (no body, phone, token or URL)
+    delivery_updated_at: Optional[datetime] = None
 
 
 class MemoryNote(BaseModel):

@@ -20,6 +20,12 @@ import api.main
 from engine.landed import landed_per_kg
 from engine.money import r2
 from shared.models import ApprovalRequest, Basis, FreightRate, Missing, Rate, StepType
+import os as _os  # noqa: E402
+from agent.templates import render as _render  # noqa: E402
+
+# T3.4: a rate request exactly as request_rates renders it (approval-time checks refuse anything else)
+RATE_REQUEST = _render("request_rates_no_qty", party_name="Sharma Steel", material="MS angle",
+                       unit_name=_os.environ["UNIT_NAME"])
 
 MOCK = Path(__file__).resolve().parents[2] / "web" / "mock"
 TODAY = date(2026, 12, 5)  # pinned: stale flags must not change after the hackathon
@@ -314,9 +320,10 @@ def test_owner_outbox_is_the_last_50_strings_in_order(store):
 
 
 # ================================================================ approvals
-def _approval(store, preview="Namaste Sharma Steel ji. Please share today's rate for MS angle.") -> str:
+def _approval(store, preview=None) -> str:
     a = ApprovalRequest(id=store.new_id("appr"), run_id="run_x", action="request_rates",
-                        args={"material": "MS angle"}, preview_text=preview, to_party_id="s_sharma",
+                        args={"material": "MS angle", "qty_hint": None}, preview_text=preview or RATE_REQUEST,
+                        to_party_id="s_sharma",
                         created_at=datetime(2026, 12, 5, 10, 0))
     return store.add_approval(a)
 

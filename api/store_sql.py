@@ -49,10 +49,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.types import Numeric, TypeDecorator
 
-from agent.store import (InMemoryStore, RateDecision, check_rate_decision, decision_target, seed_price_history,
-                         status_value)
-from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, Enquiry, EnquiryResult, FreightRate,
-                           MemoryNote, Party, RawInput, Rate, Recipe, Settings)
+from agent.store import (DELIVERY_FIELDS, InMemoryStore, RateDecision, check_rate_decision, decision_target,
+                         delivery_move_allowed, seed_price_history, status_value)
+from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus, DeliveryStatus, Enquiry,
+                           EnquiryResult, FreightRate, MemoryNote, Party, RawInput, Rate, Recipe, Settings)
 
 SEED = Path(__file__).resolve().parent.parent / "engine" / "seed" / "steel_brackets.json"
 COUNTER = "ids"
@@ -286,6 +286,15 @@ approvals = Table(
     Column("owner_note", Text),
 )
 
+approval_deliveries = Table(  # T3.4. A new table (create_all adds it); approvals rows are never altered by it
+    "approval_deliveries", metadata,
+    Column("approval_id", Text, primary_key=True),  # one record per approval: the PK makes the send claim atomic
+    Column("delivery_status", Text, nullable=False),
+    Column("delivery_message_id", Text),
+    Column("delivery_error", Text),
+    Column("delivery_updated_at", TS, nullable=False),
+)
+
 memory_notes = Table(
     "memory_notes", metadata, _seq(),
     Column("id", Text, nullable=False, index=True),  # not unique: InMemoryStore appends notes as given
@@ -365,6 +374,14 @@ def _result_values(r: EnquiryResult) -> dict[str, Any]:
 
 def _approval_from_row(row) -> ApprovalRequest:
     return _model(ApprovalRequest, row)
+
+
+def _approval_select():
+    """Approvals with their delivery record (outer join: no record = None fields)."""
+    d = approval_deliveries
+    return (select(approvals, d.c.delivery_status, d.c.delivery_message_id, d.c.delivery_error,
+                   d.c.delivery_updated_at)
+            .select_from(approvals.outerjoin(d, d.c.approval_id == approvals.c.id)))
 
 
 def decide_statement(table: Table, rate_id: str, confirm: bool):
@@ -719,7 +736,7 @@ class SqlStore:
         """Insert-only. The UNIQUE id constraint decides atomically: a second insert with the same id (pending or
         decided, from this or any other store instance) fails, its transaction rolls back, and the stored approval,
         decision fields included, is unchanged. A revised message needs a new approval id."""
-        values = _values(a)
+        values = _values(a, exclude=DELIVERY_FIELDS)  # delivery: only record_delivery writes it
         values["args"] = _json_checked(values["args"])
         try:
             with self._write() as c:
@@ -731,12 +748,37 @@ class SqlStore:
 
     def get_approval(self, approval_id):
         with self._read() as c:
-            row = c.execute(select(approvals).where(approvals.c.id == approval_id)).first()
+            row = c.execute(_approval_select().where(approvals.c.id == approval_id)).first()
         return _approval_from_row(row) if row else None
 
     def list_approvals(self, status=None):
-        where = () if status is None else (approvals.c.status == status_value(status),)
-        return [_approval_from_row(r) for r in self._rows(approvals, *where)]
+        q = _approval_select().order_by(approvals.c.seq)
+        if status is not None:
+            q = q.where(approvals.c.status == status_value(status))
+        with self._read() as c:
+            return [_approval_from_row(r) for r in c.execute(q).all()]
+
+    def record_delivery(self, approval_id, status, message_id=None, error=None) -> bool:
+        """One write transaction: read the approval's decision and delivery record, apply the one-way rule
+        (agent.store.delivery_move_allowed), write. The first record is an INSERT on the approval_id primary key
+        (a concurrent second claim conflicts and changes nothing); later ones are guarded UPDATEs from 'sending'."""
+        status = DeliveryStatus(status)
+        d = approval_deliveries
+        with self._write() as c:
+            row = c.execute(select(approvals.c.status).where(approvals.c.id == approval_id)).first()
+            current = c.execute(select(d.c.delivery_status).where(d.c.approval_id == approval_id)).scalar()
+            if row is None or not delivery_move_allowed(row.status, current, status):
+                return False
+            values = {"delivery_status": status.value, "delivery_message_id": message_id,
+                      "delivery_error": error, "delivery_updated_at": datetime.now()}
+            if current is None:
+                done = c.execute(self._insert(d).values(approval_id=approval_id, **values)
+                                 .on_conflict_do_nothing(index_elements=["approval_id"])).rowcount
+            else:
+                done = c.execute(update(d).where(d.c.approval_id == approval_id,
+                                                 d.c.delivery_status == DeliveryStatus.sending.value)
+                                 .values(**values)).rowcount
+            return done == 1
 
     def decide_approval(self, approval_id, status, by, note=None):
         """One guarded UPDATE: only a pending approval moves, with all four decision fields at once. The winner
@@ -750,7 +792,7 @@ class SqlStore:
                                       owner_note=note)).rowcount
             if moved != 1:
                 return None  # missing, or already decided by someone else
-            return _approval_from_row(c.execute(select(approvals).where(approvals.c.id == approval_id)).one())
+            return _approval_from_row(c.execute(_approval_select().where(approvals.c.id == approval_id)).one())
 
     def outbox_owner(self, text, run_id):
         with self._write() as c:
