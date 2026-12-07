@@ -3,11 +3,19 @@ the busy message when a rate is waiting, and the closing line written in code. O
 from datetime import datetime
 from decimal import Decimal as D
 
+import pytest
+
 from agent.llm import FakeLLM
 from agent.loop import busy_message, check_owner_told, llm_error_summary, run_agent
 from agent.registry import build_registry
 from api.deps import _seeded_store
 from shared.models import AgentEvent, EnquiryDraft, EventKind, GstMode, QuoteDraft, StepType
+
+
+@pytest.fixture(autouse=True)
+def unit_name(monkeypatch):
+    monkeypatch.setenv("UNIT_NAME", "Shree Ganesh Fabricators")  # T3.2: a quote needs the configured business name
+
 
 NOW = datetime(2026, 12, 8, 10, 0)
 BUYER_MSG = "500 MS brackets chahiye, Pune ke liye apna truck bhejenge, 10 din mein. 120 rupaye piece?"
