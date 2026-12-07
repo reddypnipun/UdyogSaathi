@@ -148,10 +148,49 @@ _SETTLE_LOCK = threading.Lock()  # one process: settlements of all runs are seri
 _SEVERITY = {"waiting_approval": 0, "done": 1, "blocked": 2, "error": 3}
 
 
+_WAITING = "Waiting for your approval:"  # agent.loop.approval_summary's opening (the closing line of a waiting run)
+_LEAD = {"done": "Approvals settled", "blocked": "Blocked at approval", "error": "Needs your attention"}
+
+
+def _approval_outcome(a) -> str:
+    """What happened to one resolved approval, from its stored decision and delivery record only. Never claims more
+    than is known: WhatsApp acceptance is not delivery, and a dry run sent nothing."""
+    from shared.models import DeliveryStatus as D
+    if a.status == ApprovalStatus.rejected:
+        if a.delivery_status == D.refused:
+            return "refused by the approval-time check, not sent"
+        return "rejected by you, not sent"
+    return {
+        D.dry_run: "approved; dry run, the message was not actually sent",
+        D.accepted: "approved; WhatsApp accepted the message (delivery to the recipient is not confirmed)",
+        D.failed: "approved but NOT sent: WhatsApp did not accept it; it will not be resent automatically",
+        D.unknown: "approved, but delivery is uncertain: check with the recipient before sending it again",
+        D.not_attempted: "approved but NOT sent: no recipient on file",
+    }.get(a.delivery_status, "approved; delivery not recorded")
+
+
+def _approval_label(s, a) -> str:
+    """'quote to Pune Auto Components (appr_15)', the wording of the waiting line (agent.loop.describe_approval)."""
+    party = s.get_party(a.to_party_id) if a.to_party_id else None
+    what = {"send_quote": "quote", "request_rates": "rate request"}.get(a.action, a.action.replace("_", " "))
+    return f"{what} to {party.name} ({a.id})" if party else f"{what} ({a.id})"
+
+
+def settled_text(s, previous: str | None, status: str, mine: list) -> str:
+    """Deterministic closing line of a settled run (no LLM): one outcome per approval, oldest first. Anything the run
+    said before its waiting line (e.g. "Rate NOT saved: ...") is kept; the waiting line itself is replaced."""
+    summary = f"{_LEAD[status]}: " + "; ".join(f"{_approval_label(s, a)} {_approval_outcome(a)}" for a in mine) + "."
+    prev = previous or ""
+    cuts = [i for i in (prev.find(m) for m in (_WAITING, *(f"{lead}:" for lead in _LEAD.values()))) if i >= 0]
+    before = prev[:min(cuts)].strip() if cuts else ""  # no waiting or settled line found: nothing else is kept
+    return f"{before} {summary}".strip()
+
+
 def settle_run(s, run_id: str) -> str | None:
     """A run waiting for approvals ends once every approval of it is resolved: "error" if any approved message was
     not confirmed sent (failed, unknown, no recipient), else "blocked" if a check refused one, else "done" (sent, dry
-    run, or rejected by the owner). Its trace is unchanged. Returns the new status, or None (nothing changed).
+    run, or rejected by the owner). Its final_text becomes settled_text (what happened to each approval); its trace
+    (steps) is unchanged. Returns the status saved, or None (nothing changed: repeating a settlement is a no-op).
     Not resolved yet = no change: a pending approval, an approved one being sent (`sending`), or an approved one with
     no delivery record yet (the moment between the decision and the send claim). Every decision calls this AFTER
     recording its own outcome, so the last one to finish settles the run. A refusal is written in two steps (rejected,
@@ -173,9 +212,14 @@ def settle_run(s, run_id: str) -> str | None:
             status = "blocked"
         else:
             status = "done"
-        if _SEVERITY[status] <= _SEVERITY[run.status]:
+        if _SEVERITY[status] < _SEVERITY[run.status]:
+            return None  # never lower a more severe outcome, nor replace its summary with a milder one
+        text = settled_text(s, run.final_text, status, mine)
+        if status == run.status and text == run.final_text:
             return None
-        s.save_run(run.model_copy(update={"status": status}))
+        # Same status, new text: a later record of the same severity (e.g. a refusal written after an owner-rejection
+        # reading, while another approval already made the run "error") corrects one approval's line.
+        s.save_run(run.model_copy(update={"status": status, "final_text": text}))
         return status
 
 
@@ -187,7 +231,7 @@ def _settle_quietly(s, run_id: str) -> None:
 
 
 def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
-    from api.deps import get_store, process_event
+    from api.deps import AgentUnavailable, get_store, process_event
     from api.whatsapp import OutboundError, send_text
     from shared.models import DeliveryStatus
     s = get_store()
@@ -239,7 +283,10 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     event = AgentEvent(id=s.new_id("ev"), kind=EventKind.approval_decided, approval_id=a.id, text=text,
                        created_at=datetime.now())
     if outcome is None:
-        process_event(event)  # nothing was sent: errors surface as before
+        try:
+            process_event(event)  # nothing was sent: other errors surface as before
+        except AgentUnavailable:  # the decision is stored and stands; only the agent's acknowledgement is missing
+            log.error("approval %s decided; follow-up agent run not started (agent unavailable)", a.id)
     else:
         try:
             process_event(event)

@@ -13,14 +13,15 @@ from decimal import Decimal
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 load_dotenv()
 
 from api import approvals, whatsapp  # noqa: E402
-from api.deps import close_store, get_store, process_event  # noqa: E402
+from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
 
@@ -39,6 +40,13 @@ app = FastAPI(title="UdyogSaathi API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(whatsapp.router)
 app.include_router(approvals.router)
+
+
+@app.exception_handler(AgentUnavailable)
+async def agent_unavailable(_request: Request, exc: AgentUnavailable):
+    """503 with our own message (no key, provider text or traceback). Handled inside the CORS middleware, so the
+    dashboard can read it instead of seeing a network failure. Only this exception type: other errors stay 500."""
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 @app.get("/health")
@@ -134,6 +142,7 @@ def create_enquiry(body: EnquiryIn):
         buyer = s.get_party(body.buyer_id)
         if not buyer or buyer.type != PartyType.buyer:
             raise HTTPException(422, f"buyer_id {body.buyer_id!r} is not a buyer in the party book")
+    require_agent()  # 503 before the enquiry is stored: a retry later never leaves an unhandled duplicate behind
     e = Enquiry(id=s.new_id("enq"), created_at=datetime.now(), **body.model_dump())
     s.add_enquiry(e)
     run = process_event(AgentEvent(id=s.new_id("ev"), kind=EventKind.enquiry_created, enquiry_id=e.id,
@@ -363,6 +372,9 @@ def simulate(body: SimIn):
     """Same path as a real WhatsApp message (handle_inbound -> process_event), minus Meta. Text, or a voice note by
     media_id (fake transcript only when STT_PROVIDER=fake). The LLM is whatever is configured."""
     _require_simulation()
+    # 503 before the raw input is stored. A real webhook message is already acknowledged to Meta and will not be
+    # redelivered, so handle_inbound stores it first; there the failure is logged by the background task.
+    require_agent()
     return whatsapp.handle_inbound(body.from_phone, body.text, body.media_id, channel="simulate")
 
 

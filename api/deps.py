@@ -95,13 +95,46 @@ def close_store() -> None:
         close()
 
 
+class AgentUnavailable(RuntimeError):
+    """The agent cannot run: its LLM client is not configured or could not start. The message is ours (no key, no
+    provider text, no traceback) and is what the API returns with HTTP 503."""
+
+
+AGENT_UNAVAILABLE = ("The agent is not available: its AI model is not configured on the server "
+                     "(set GEMINI_API_KEY, or USE_FAKE_LLM=1 for offline work).")
+
+
 @lru_cache
-def get_llm():
-    if os.getenv("USE_FAKE_LLM") == "1":
-        from agent.llm import FakeLLM
-        return FakeLLM([])  # scripted demo lives in scripts/offline_demo.py
+def _real_llm():
+    """The Gemini client, created once. Never falls back to FakeLLM. A failure is not cached: the next call retries."""
+    if not (os.getenv("GEMINI_API_KEY") or "").strip():
+        raise AgentUnavailable(AGENT_UNAVAILABLE)
     from agent.llm import ClaudeLLM
-    return ClaudeLLM()
+    try:
+        return ClaudeLLM()
+    except Exception as e:  # noqa: BLE001 - client construction only; the type is kept, the message never
+        log.error("LLM client could not start (%s)", type(e).__name__)
+        raise AgentUnavailable(f"The agent is not available: its AI model client could not start "
+                               f"({type(e).__name__}).") from None
+
+
+@lru_cache
+def _fake_llm():
+    from agent.llm import FakeLLM
+    return FakeLLM([])  # scripted demo lives in scripts/offline_demo.py
+
+
+def get_llm():
+    """USE_FAKE_LLM=1: the scripted FakeLLM (tests, offline). Otherwise Gemini, or AgentUnavailable."""
+    return _fake_llm() if os.getenv("USE_FAKE_LLM") == "1" else _real_llm()
+
+
+def require_agent() -> None:
+    """Raise AgentUnavailable unless the agent can run. Routes call it BEFORE writing anything the agent is meant to
+    handle (a simulated message, a new enquiry), so a misconfigured server stores nothing it then cannot process.
+    Not for owner decisions: approvals and rate decisions never depend on the agent."""
+    if os.getenv("USE_FAKE_LLM") != "1":
+        _real_llm()
 
 
 @lru_cache
