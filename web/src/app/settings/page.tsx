@@ -39,22 +39,24 @@ export default function SettingsPage() {
   async function save(e: React.FormEvent) {
     e.preventDefault();
     if (!current) return;
-    setBusy(true);
+    // PUT /settings merges a partial body with the stored settings (T3.5). Only the fields the owner changed here
+    // are sent, so a value saved elsewhere meanwhile is not overwritten with the one loaded earlier.
+    // owner_phone is never sent: it is set on the server only.
+    const changed: Partial<Settings> = {};
+    const differs = (typed: string, stored: string) => Number(toFrac(typed)) !== Number(stored);
+    if (differs(floor, current.floor_pct)) changed.floor_pct = toFrac(floor);
+    if (differs(cushion, current.cushion_pct)) changed.cushion_pct = toFrac(cushion);
+    if (current.price_move_threshold_pct != null && differs(threshold, current.price_move_threshold_pct))
+      changed.price_move_threshold_pct = toFrac(threshold);
     setError(null);
     setSaved(false);
+    if (Object.keys(changed).length === 0) {
+      setError("Nothing changed, so nothing was saved.");
+      return;
+    }
+    setBusy(true);
     try {
-      // PUT /settings takes the rest of Settings unchanged; only floor and cushion change here.
-      // owner_phone: Tarang's API masks it (e.g. "91******0021") and keeps the stored number, so a masked value is
-      // left out. An unmasked one (an API without that change) is sent back as it came: that API stores the body as
-      // given, and leaving it out there would reset the owner's number to "".
-      const { owner_phone, ...rest } = current;
-      const next = await api.put<Settings>("/settings", {
-        ...rest,
-        ...(owner_phone.includes("*") ? {} : { owner_phone }),
-        floor_pct: toFrac(floor),
-        cushion_pct: toFrac(cushion),
-        ...(rest.price_move_threshold_pct != null ? { price_move_threshold_pct: toFrac(threshold) } : {}),
-      });
+      const next = await api.put<Settings>("/settings", changed);
       show(next);
       setSaved(true);
     } catch (err) {
@@ -128,7 +130,7 @@ export default function SettingsPage() {
               {error && <ErrorNote message={error} />}
               {saved && (
                 <div className="flex items-center gap-2 text-green-800">
-                  <CheckCircle2 className="size-5" /> Saved. The costing light uses the new values from now on.
+                  <CheckCircle2 className="size-5" /> Saved. Open enquiries were costed again with the new values.
                 </div>
               )}
               <Button type="submit" size="lg" disabled={busy}>

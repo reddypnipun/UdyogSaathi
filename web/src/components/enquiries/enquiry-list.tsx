@@ -3,32 +3,24 @@ import Link from "next/link";
 import { ChevronRight } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, ErrorNote, Loading } from "@/components/state";
-import { ApiError, api } from "@/lib/api";
+import { api } from "@/lib/api";
 import { dateTimeOf } from "@/lib/format";
 import type { Enquiry, Party } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 
 // GET /enquiries (T3.3): every stored enquiry, newest first, each opening its costing page.
-// An API without the route (404/405) hides the list instead of showing an error.
+// A failed load is shown as an error (the last good list stays), never as "no enquiries".
 export function EnquiryList({ buyers }: { buyers: Record<string, Party> }) {
-  const list = usePoll(async () => {
-    try {
-      return await api.get<Enquiry[]>("/enquiries");
-    } catch (e) {
-      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return null;
-      throw e;
-    }
-  }, 5000);
+  const list = usePoll(() => api.get<Enquiry[]>("/enquiries"), 5000);
 
-  if (list.data === null) return null;
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-xl">Enquiries so far</CardTitle>
       </CardHeader>
       <CardContent>
-        {list.loading && <Loading label="Loading enquiries" />}
-        {list.error && <ErrorNote message={list.error} />}
+        {list.loading && !list.error && <Loading label="Loading enquiries" />}
+        {list.error && <ErrorNote message={list.data ? `Not refreshed: ${list.error}` : list.error} />}
         {list.data && list.data.length === 0 && <Empty>No enquiries yet.</Empty>}
         {list.data && list.data.length > 0 && (
           <ul className="divide-y">

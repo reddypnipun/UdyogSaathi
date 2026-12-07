@@ -102,10 +102,9 @@ export function RateTable({
                   </div>
                 </td>
                 <td className="px-3 py-3">
-                  {reliability === null ? (
-                    <span className="text-muted-foreground">new, no data</span>
-                  ) : reliability === undefined ? (
-                    "-"
+                  {reliability == null ? (
+                    // "new" only when the party is marked new; otherwise the API simply has no score for it.
+                    <span className="text-muted-foreground">{party?.is_new ? "new, no data" : "not available"}</span>
                   ) : (
                     <span className="tabular-nums">{reliability}</span>
                   )}

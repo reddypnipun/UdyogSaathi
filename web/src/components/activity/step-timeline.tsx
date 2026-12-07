@@ -40,9 +40,10 @@ function StepItem({ step, costingId }: { step: AgentStep; costingId: string | nu
         <Icon className="size-5" />
       </span>
       <div className={cn("flex-1 min-w-0 rounded-lg border px-4 py-2.5", tone.card)}>
-        <div className="flex items-baseline justify-between gap-3">
-          <span className={cn("font-semibold text-lg", isBlock && "text-red-800 text-xl")}>{meta.title}</span>
-          <span className="text-sm text-muted-foreground shrink-0">{timeOf(step.at)}</span>
+        {/* Title and time share a line when they fit; on a narrow card the time wraps under the title. */}
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <span className={cn("min-w-0 break-words font-semibold text-lg", isBlock && "text-red-800 text-xl")}>{meta.title}</span>
+          <span className="text-sm text-muted-foreground">{timeOf(step.at)}</span>
         </div>
         <p
           className={cn(
@@ -61,7 +62,7 @@ function StepItem({ step, costingId }: { step: AgentStep; costingId: string | nu
         {costingId && (
           <Link
             href={`/enquiries/${encodeURIComponent(costingId)}`}
-            className="mt-2 flex w-fit items-center gap-1.5 rounded-md border bg-background px-3 py-1 text-base font-medium hover:bg-accent"
+            className="mt-2 flex w-fit max-w-full items-center gap-1.5 rounded-md border bg-background px-3 py-1 text-base font-medium [overflow-wrap:anywhere] hover:bg-accent"
           >
             <Calculator className="size-4" /> Open costing
           </Link>

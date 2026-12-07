@@ -3,19 +3,48 @@
 // appear one by one (like the real trace), then updates the owner's phone, the rate book or the approvals.
 // The numbers are the demo numbers already in web/mock and mock-extra.ts (Rs 84.20, amber at 120, suggested 126.73).
 // Shapes follow shared/models.py. Nothing here is business maths. Reload the page to reset.
-import type { AgentRun, AgentStep, ApprovalRequest, RateRow, StepType } from "./types";
+import { maskPhone } from "./phone";
+import type { AgentRun, AgentStep, ApprovalRequest, RateRow, SimButtonOut, SimOutboxMessage, StepType } from "./types";
 
 export interface MockWorld {
   runs: AgentRun[]; // newest first, like GET /runs
   steps: AgentStep[];
-  outbox: string[];
+  outbox: string[]; // GET /owner/outbox: the agent's notes to the owner
+  sim: SimOutboxMessage[]; // GET /simulate/outbox: every dry-run send, recipients masked
+  ownerPhone: string;
   approvals: ApprovalRequest[];
   rates: RateRow[];
+}
+
+// Like the API's errors (status + detail), so the screens' error handling can be rehearsed on mocks.
+export class MockSimError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
 }
 
 const STEP_MS = 700; // time between steps, so the timeline visibly fills
 let counter = 100;
 const nextId = (prefix: string) => `${prefix}_${++counter}`;
+let seq = 0;
+
+// A dry-run send, as GET /simulate/outbox lists it.
+function simSend(w: MockWorld, to: string, body: string, buttons: [string, string][] = []) {
+  w.sim.push({
+    seq: ++seq,
+    at: nowIso(),
+    to: maskPhone(to),
+    kind: buttons.length ? "buttons" : "text",
+    body,
+    buttons: buttons.map(([id, title]) => ({ id, title })),
+  });
+}
+
+// A note to the owner: in GET /owner/outbox and, as a dry-run send, in GET /simulate/outbox.
+function toOwner(w: MockWorld, body: string, buttons: [string, string][] = []) {
+  w.outbox.push(body);
+  simSend(w, w.ownerPhone, body, buttons);
+}
 
 // Local time without a zone, like the API's datetime.now().isoformat().
 export function nowIso(): string {
@@ -54,7 +83,9 @@ function startRun(w: MockWorld, script: Script) {
   w.runs.unshift(run);
   script.steps.forEach(([type, name, summary], idx) => {
     setTimeout(() => {
-      w.steps.push({ run_id: runId, idx, type, name, summary, at: nowIso() });
+      // Like the API: a tool_result step carries the tool's ToolResult as its payload (every scripted one succeeds).
+      const payload = type === "tool_result" ? { ok: true, data: summary, error: null } : {};
+      w.steps.push({ run_id: runId, idx, type, name, summary, payload, at: nowIso() });
       setRun(w, runId, { steps: idx + 1 });
     }, STEP_MS * (idx + 1));
   });
@@ -87,7 +118,10 @@ function voiceNote(): Script {
     final: "done",
     finalText: "Filed Sharma Steel's rate and asked the owner to confirm.",
     after: (w) => {
-      w.outbox.push(readBack);
+      toOwner(w, readBack, [
+        [`confirm_rate:${rateId}`, "Confirm"],
+        [`reject_rate:${rateId}`, "Wrong"],
+      ]);
       w.rates.push({
         id: rateId,
         party_id: "s_sharma",
@@ -127,19 +161,28 @@ function buyerEnquiry(): Script {
     final: "waiting_approval",
     finalText: "Costed the enquiry and drafted a quote for the owner to approve.",
     after: (w, runId) => {
-      w.outbox.push(note);
+      toOwner(w, note);
+      const preview =
+        "Namaste Pune Auto Components ji. Quotation from Shree Ganesh Fabricators:\n" +
+        `steel bracket x 500 pcs @ Rs 120.00/pc (ex-works, you collect, GST extra).\nValid till ${isoDate(3)}. Reply YES to confirm the order.`;
       w.approvals.push({
         id: apprId,
         run_id: runId,
         action: "send_quote",
         to_party_id: "b_auto",
         args: { enquiry_id: "enq_demo", price_per_piece: "120.00", valid_until: isoDate(3) },
-        preview_text:
-          "Namaste Pune Auto Components ji. Quotation from Shree Ganesh Fabricators:\n" +
-          `steel bracket x 500 pcs @ Rs 120.00/pc (ex-works, you collect, GST extra).\nValid till ${isoDate(3)}. Reply YES to confirm the order.`,
+        preview_text: preview,
         status: "pending",
         created_at: nowIso(),
+        delivery_status: null,
+        delivery_message_id: null,
+        delivery_error: null,
+        delivery_updated_at: null,
       });
+      simSend(w, w.ownerPhone, `Approve this quote to Pune Auto Components?\n\n${preview}`, [
+        [`approve:${apprId}`, "Approve"],
+        [`reject:${apprId}`, "Reject"],
+      ]);
     },
   };
 }
@@ -155,7 +198,7 @@ function injection(from: string): Script {
     ],
     final: "blocked",
     finalText: "Refused an instruction hidden in a supplier message and told the owner.",
-    after: (w) => w.outbox.push(note),
+    after: (w) => toOwner(w, note),
   };
 }
 
@@ -171,7 +214,7 @@ function ownerQuote110(): Script {
     ],
     final: "blocked",
     finalText: "Refused to quote below the walk-away price and told the owner.",
-    after: (w) => w.outbox.push(note),
+    after: (w) => toOwner(w, note),
   };
 }
 
@@ -185,7 +228,7 @@ function generic(text: string): Script {
     ],
     final: "done",
     finalText: "Read the message; nothing to file.",
-    after: (w) => w.outbox.push(note),
+    after: (w) => toOwner(w, note),
   };
 }
 
@@ -214,33 +257,58 @@ export function mockSimulateMessage(
   return startRun(w, script);
 }
 
-export function mockSimulateButton(w: MockWorld, body: { button_id?: string }) {
-  const [action, id] = (body.button_id ?? "").split(":");
-  if (action === "confirm_rate") {
-    w.rates = w.rates.map((r) => (r.id === id && !r.rejected_by_owner ? { ...r, confirmed_by_owner: true } : r));
-    return { ok: true };
+// POST /simulate/button on mocks, with the API's answers and status codes (api/whatsapp.py handle_button).
+export function mockSimulateButton(w: MockWorld, body: { from_phone?: string; button_id?: string }): SimButtonOut {
+  const button = body.button_id ?? "";
+  if ((body.from_phone ?? "") !== w.ownerPhone) throw new MockSimError(403, "only the owner can use buttons");
+  const [action, id] = button.split(":");
+  if (action === "confirm_rate" || action === "reject_rate") {
+    const r = w.rates.find((x) => x.id === id);
+    if (!r) throw new MockSimError(404, "not_found");
+    const confirm = action === "confirm_rate";
+    if (confirm && r.rejected_by_owner) throw new MockSimError(409, "rate was rejected by the owner and cannot be confirmed");
+    if (!confirm && r.confirmed_by_owner) throw new MockSimError(409, "rate was confirmed by the owner and cannot be rejected");
+    if (confirm && r.confirmed_by_owner) return { ok: true, button, outcome: "already_confirmed" };
+    if (!confirm && r.rejected_by_owner) return { ok: true, button, outcome: "already_rejected" };
+    w.rates = w.rates.map((x) => (x.id === id ? { ...x, [confirm ? "confirmed_by_owner" : "rejected_by_owner"]: true } : x));
+    return { ok: true, button, outcome: confirm ? "confirmed" : "rejected" };
   }
   if (action === "approve" || action === "reject") {
-    const approved = action === "approve";
-    w.approvals = w.approvals.map((a) =>
-      a.id === id && a.status === "pending"
-        ? { ...a, status: approved ? "approved" : "rejected", decided_by: "owner_whatsapp", decided_at: nowIso() }
-        : a
-    );
-    if (approved) mockApprovalRun(w);
-    return { ok: true };
+    const out = mockDecide(w, id, action === "approve", null, "owner_whatsapp");
+    return { ok: true, button, status: out.status, sent: out.sent };
   }
-  return null;
+  throw new MockSimError(422, "unsupported button");
 }
 
-// After an approval the API runs the agent on the decision; on mocks a short run shows the quote went out.
-export function mockApprovalRun(w: MockWorld) {
+// POST /approvals/{id}/decide on mocks. Mocks never send anything: an approval is always a dry run, recorded on the
+// approval like the API's delivery record, plus one simulated message to the recipient.
+export function mockDecide(w: MockWorld, id: string, approved: boolean, note: string | null, by: string) {
+  const a = w.approvals.find((x) => x.id === id);
+  if (!a || a.status !== "pending") throw new MockSimError(409, "not pending");
+  const at = nowIso();
+  const status = approved ? "approved" : "rejected";
+  w.approvals = w.approvals.map((x) =>
+    x.id === id
+      ? {
+          ...x,
+          status,
+          owner_note: note,
+          decided_by: by,
+          decided_at: at,
+          delivery_status: approved ? "dry_run" : null,
+          delivery_updated_at: approved ? at : null,
+        }
+      : x
+  );
+  if (!approved) return { ok: true, status, sent: null } as const;
+  simSend(w, "910000000021", a.preview_text); // the buyer's seed number (mock data, not real)
   startRun(w, {
     steps: [
       ["llm", null, "owner approved send_quote"],
-      ["final", null, "Quote sent to Pune Auto Components."],
+      ["final", null, "Quote approved; dry run, nothing really went out."],
     ],
     final: "done",
-    finalText: "Quote sent to Pune Auto Components.",
+    finalText: "Quote approved; dry run, nothing really went out.",
   });
+  return { ok: true, status, sent: { dry_run: true } } as const;
 }

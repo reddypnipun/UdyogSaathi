@@ -7,8 +7,8 @@ import enquiryResultMock from "../../mock/enquiry_result.json";
 import ratesMock from "../../mock/rates.json";
 import runStepsMock from "../../mock/run_steps.json";
 import { mockAlerts, mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
-import { type MockWorld, mockApprovalRun, mockSimulateButton, mockSimulateMessage } from "./mock-simulate";
-import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, RateRow } from "./types";
+import { MockSimError, type MockWorld, mockDecide, mockSimulateButton, mockSimulateMessage } from "./mock-simulate";
+import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, QuoteRow, RateRow } from "./types";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "1";
@@ -56,14 +56,26 @@ export const api = {
 // ---------------- mock mode
 // Everything the mocks can change lives in memory (reload the page to reset): Approve / Reject removes the card,
 // Confirm flips the rate's pill, and the Simulate box adds runs, steps and owner messages (mock-simulate.ts).
+const MOCK_OWNER_PHONE = process.env.NEXT_PUBLIC_SIM_OWNER_PHONE || "owner";
 const world: MockWorld = {
   runs: structuredClone(mockRuns),
   steps: [...(structuredClone(runStepsMock) as AgentStep[]), ...structuredClone(mockExtraSteps)],
   outbox: [...mockOutbox],
+  sim: [],
+  ownerPhone: MOCK_OWNER_PHONE,
   approvals: structuredClone(approvalsMock) as ApprovalRequest[],
   rates: [...(structuredClone(ratesMock) as RateRow[]), ...structuredClone(mockUnconfirmedRates)],
 };
-const MOCK_OWNER_PHONE = process.env.NEXT_PUBLIC_SIM_OWNER_PHONE || "owner";
+
+// The thrown MockSimError becomes the API error the screens handle.
+function sim<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof MockSimError) throw new ApiError(e.status, e.message);
+    throw e;
+  }
+}
 
 function delay(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
@@ -90,6 +102,26 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
       return world.approvals.filter((a) => a.status === status) as T;
     }
     if (p === "/owner/outbox") return [...world.outbox] as T;
+    if (p === "/simulate/outbox") return structuredClone(world.sim) as T;
+    if (p === "/quotes") {
+      // Like the API: one row per send_quote approval; "sent" only when WhatsApp accepted it (never on mocks).
+      return world.approvals
+        .filter((a) => a.action === "send_quote")
+        .map((a): QuoteRow => ({
+          id: a.id,
+          enquiry_id: String(a.args.enquiry_id ?? ""),
+          buyer_id: a.to_party_id ?? null,
+          price_per_piece: String(a.args.price_per_piece ?? ""),
+          qty: 500,
+          basis: "ex_works",
+          valid_until: String(a.args.valid_until ?? ""),
+          status: a.status === "pending" ? "pending_approval" : a.status === "rejected" ? "rejected" : "approved",
+          approval_id: a.id,
+          delivery_status: a.delivery_status ?? null,
+          delivery_message_id: a.delivery_message_id ?? null,
+          delivery_error: a.delivery_error ?? null,
+        })) as T;
+    }
     if (p === "/rates") {
       const withUnconfirmed = url.searchParams.get("include_unconfirmed") !== "false";
       const withRejected = url.searchParams.get("include_rejected") === "true"; // the API hides rejected rates by default
@@ -111,17 +143,10 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
   }
 
   if (method === "POST" && (m = p.match(/^\/approvals\/([^/]+)\/decide$/))) {
+    // Mocks never send: an approval answers like the API with WHATSAPP_DRY_RUN=1.
     const { approved, note } = (body ?? {}) as { approved: boolean; note?: string };
-    const a = world.approvals.find((x) => x.id === m![1]);
-    if (!a || a.status !== "pending") throw new ApiError(409, "not pending");
-    const status = approved ? "approved" : "rejected";
-    world.approvals = world.approvals.map((x) =>
-      x.id === a.id ? { ...x, status, owner_note: note ?? null, decided_by: "owner_dashboard" } : x
-    );
-    if (approved) mockApprovalRun(world);
-    // NEXT_PUBLIC_MOCK_DRY_RUN=1 answers like the API with WHATSAPP_DRY_RUN=1.
-    const sent = approved ? (process.env.NEXT_PUBLIC_MOCK_DRY_RUN === "1" ? { dry_run: true } : { mock: true }) : null;
-    return { ok: true, status, sent } satisfies DecideOut as T;
+    const id = m[1];
+    return sim(() => mockDecide(world, id, approved, note ?? null, "owner_dashboard")) satisfies DecideOut as T;
   }
 
   if (method === "POST" && (m = p.match(/^\/rates\/([^/]+)\/confirm$/))) {
@@ -137,9 +162,7 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
     return mockSimulateMessage(world, (body ?? {}) as Parameters<typeof mockSimulateMessage>[1], MOCK_OWNER_PHONE) as T;
   }
   if (method === "POST" && p === "/simulate/button") {
-    const res = mockSimulateButton(world, (body ?? {}) as { button_id?: string });
-    if (!res) throw new ApiError(422, "unknown button");
-    return res as T;
+    return sim(() => mockSimulateButton(world, (body ?? {}) as { from_phone?: string; button_id?: string })) as T;
   }
 
   throw new ApiError(501, `No mock for ${method} ${p}. Turn mocks off (NEXT_PUBLIC_USE_MOCKS=0) to use the API.`);

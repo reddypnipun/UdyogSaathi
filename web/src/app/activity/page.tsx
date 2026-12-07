@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { RunList } from "@/components/activity/run-list";
 import { StepTimeline } from "@/components/activity/step-timeline";
 import { OwnerChatPanel } from "@/components/owner-chat-panel";
@@ -14,23 +14,26 @@ export default function ActivityPage() {
   const [pinned, setPinned] = useState<string | null>(null);
   const selectedId = pinned ?? runs.data?.[0]?.id ?? null;
 
-  // Each answer remembers which run it is for, so switching runs shows "Loading" instead of a flash of
-  // "No steps yet" or the old run's steps.
-  const steps = usePoll(async () => {
-    const id = selectedId;
-    const list = id ? await api.get<AgentStep[]>(`/runs/${encodeURIComponent(id)}/steps`) : [];
-    return { runId: id, list };
-  });
-  const refreshSteps = steps.refresh;
-  useEffect(() => {
-    refreshSteps(); // load the newly selected run at once instead of waiting for the next poll
-  }, [selectedId, refreshSteps]);
+  // Keyed by the run: switching runs loads the new run at once, shows "Loading" instead of the old run's steps, and
+  // drops late answers for the old run. Each answer also remembers its run, as a second check.
+  const steps = usePoll(
+    async () => {
+      const id = selectedId;
+      const list = id ? await api.get<AgentStep[]>(`/runs/${encodeURIComponent(id)}/steps`) : [];
+      return { runId: id, list };
+    },
+    2000,
+    true,
+    selectedId
+  );
   const stepsReady = steps.data?.runId === selectedId;
   const shownSteps = stepsReady ? (steps.data?.list ?? []).filter((s) => s.run_id === selectedId) : [];
 
   return (
     <div className="flex flex-col gap-4 h-full">
-      <div className="flex items-center gap-3">
+      {/* Wraps on a narrow screen: the status keeps its fixed width (no jump between Live and Reconnecting) but moves
+          under the title instead of pushing past the edge. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h1 className="text-3xl font-bold">Agent activity</h1>
         <LiveDot ok={!runs.error && !steps.error} />
       </div>
@@ -44,8 +47,8 @@ export default function ActivityPage() {
               </button>
             )}
           </div>
-          {runs.loading && <Loading />}
-          {runs.error && <ErrorNote message={runs.error} />}
+          {runs.loading && !runs.error && <Loading />}
+          {runs.error && <ErrorNote message={runs.data ? `Not refreshed: ${runs.error}` : runs.error} />}
           {runs.data?.length === 0 && <Empty>No runs yet. Send a WhatsApp message or use Simulate.</Empty>}
           {runs.data && runs.data.length > 0 && (
             <RunList runs={runs.data} selectedId={selectedId} onSelect={setPinned} />
