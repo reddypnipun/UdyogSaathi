@@ -10,6 +10,8 @@ venv/
 *.db-wal
 *.db-shm
 *.db-journal
+# fresh demo databases from python -m scripts.demo_server (kept for troubleshooting, never committed)
+.demo-db/
 node_modules/
 web/.next/
 web/.env.local
