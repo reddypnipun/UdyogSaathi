@@ -5,7 +5,7 @@ confirms the read-back on WhatsApp (button) or the dashboard (guardrail G12).
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 
@@ -39,6 +39,8 @@ class CreateEnquiryIn(BaseModel):
     freight_payer: str = Field(description="'seller' or 'buyer'")
     buyer_price: Optional[Decimal] = None
     spec: Optional[str] = None
+    deadline: Optional[date] = Field(default=None, description="the date the buyer needs it by (YYYY-MM-DD), as "
+                                     "extract_enquiry read it; null if the buyer gave none. Never guess one")
 
 
 def stage_rate(args: StageRateIn, ctx: ToolContext) -> ToolResult:
@@ -84,7 +86,7 @@ def remember_note(args: NoteIn, ctx: ToolContext) -> ToolResult:
 def create_enquiry(args: CreateEnquiryIn, ctx: ToolContext) -> ToolResult:
     e = Enquiry(id=ctx.store.new_id("enq"), buyer_id=ctx.event.party_id, product=args.product, qty=args.qty,
                 place=args.place, freight_payer=args.freight_payer, buyer_price=args.buyer_price, spec=args.spec,
-                created_at=datetime.now())
+                deadline=args.deadline, created_at=datetime.now())
     ctx.store.add_enquiry(e)
     return ToolResult(ok=True, data={"enquiry_id": e.id})
 
