@@ -9,7 +9,8 @@ from agent.llm import FakeLLM
 from agent.loop import busy_message, check_owner_told, llm_error_summary, run_agent
 from agent.registry import build_registry
 from api.deps import _seeded_store
-from shared.models import AgentEvent, EnquiryDraft, EventKind, GstMode, QuoteDraft, StepType
+from agent.tools.read_tools import EnquiryRead
+from shared.models import AgentEvent, EventKind, GstMode, QuoteDraft, StepType
 
 
 @pytest.fixture(autouse=True)
@@ -54,13 +55,13 @@ class FailAfter(LazyLLM):
 
 def buyer_run(script):
     s = _seeded_store()
-    draft = EnquiryDraft(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
+    draft = EnquiryRead(product="MS brackets", qty=500, place="Pune", freight_payer="buyer", buyer_price=D("120"))
     enq = lambda: next(iter(s.enquiries))  # noqa: E731
     head = [{"tool": "extract_enquiry", "input": {"text": BUYER_MSG}},
             {"tool": "create_enquiry", "input": {"product": "MS brackets", "qty": 500, "place": "Pune",
                                                  "freight_payer": "buyer", "buyer_price": "120"}},
             {"tool": "cost_enquiry", "input": {"enquiry_id": enq}}]
-    llm = LazyLLM(head + script(enq), extractions={"EnquiryDraft": [draft]})
+    llm = LazyLLM(head + script(enq), extractions={"EnquiryRead": [draft]})
     ev = AgentEvent(id="ev_b", kind=EventKind.inbound_message, party_id="b_auto", text=BUYER_MSG, created_at=NOW)
     return s, llm, run_agent(ev, s, llm, build_registry())
 

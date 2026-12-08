@@ -9,7 +9,7 @@ Tool owners add tools by calling registry.register(...) in their module's regist
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Literal, Type
+from typing import Callable, Literal, Optional, Type
 
 from pydantic import BaseModel, ValidationError
 
@@ -57,7 +57,10 @@ class ToolRegistry:
         return [{"name": s.name, "description": s.description, "input_schema": _strict_schema(s.input_model)}
                 for n in names if (s := self.specs.get(n))]
 
-    def run(self, name: str, raw_input: dict, ctx: ToolContext) -> ToolResult:
+    def run(self, name: str, raw_input: dict, ctx: ToolContext,
+            prepare: Optional[Callable[[str, BaseModel, ToolContext], BaseModel | ToolResult]] = None) -> ToolResult:
+        """prepare: an optional per-run step (G14 in agent/loop.py) that sees the VALIDATED input, after G2, inside the
+        same exception boundary as the handler. It returns the input to run with, or a ToolResult that refuses."""
         spec = self.specs.get(name)
         if spec is None:
             return ToolResult(ok=False, error=f"unknown tool {name}")
@@ -66,6 +69,11 @@ class ToolRegistry:
         except ValidationError as e:  # G2: bad input never reaches a handler
             return ToolResult(ok=False, error=f"invalid input: {e.errors()[:3]}")
         try:
+            if prepare is not None:
+                prepared = prepare(name, args, ctx)
+                if isinstance(prepared, ToolResult):
+                    return prepared
+                args = prepared
             return spec.handler(args, ctx)
         except NotImplementedError as e:
             return ToolResult(ok=False, error=f"tool not built yet ({e})")

@@ -5,6 +5,7 @@ import pytest
 
 from agent.llm import ClaudeLLM, GeminiLLM, _stop_reason, gemini_schema, to_gemini_contents, to_gemini_tools
 from agent.registry import build_registry
+from agent.tools.read_tools import EnquiryRead
 from shared.models import EnquiryDraft, QuoteDraft
 
 types = pytest.importorskip("google.genai.types")
@@ -21,7 +22,7 @@ def _walk(node, out):
     return out
 
 
-@pytest.mark.parametrize("model", [QuoteDraft, EnquiryDraft])
+@pytest.mark.parametrize("model", [QuoteDraft, EnquiryDraft, EnquiryRead])
 def test_schema_is_self_contained_and_decimal_is_string(model):
     s = gemini_schema(model.model_json_schema())
     keys = _walk(s, set())

@@ -213,3 +213,57 @@ def test_buyer_run_may_cost_the_enquiry_it_created():
     llm2 = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": new}}, {"text": "done"}])
     run_agent(ev, s, llm2, build_registry())  # their own enquiry, from an earlier run: allowed
     assert not blocks(s, "G15") and s.get_result(new) is not None
+
+
+def test_resolved_enquiry_drafts_at_the_owners_price_and_G5_refuses_110():
+    """G15 + G14 + G5: "quote 110" resolves Pune Auto; a different model price becomes the owner's 110, which is
+    below the floor, so nothing is drafted."""
+    s = store(PUNE)
+    worked_on(s, "enq_10")
+    llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_10"}},
+                   {"tool": "notify_owner", "input": {"text": "Pune Auto Components: 110 is red."}},
+                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_10", "price_per_piece": "135"}},
+                   {"text": "refused"}])
+    run_agent(owner("quote 110"), s, llm, build_registry())
+    (res,) = [st for st in s.steps if st.type == StepType.tool_result and st.name == "draft_quote"]
+    assert res.payload["error"].startswith("[G5]") and not blocks(s, "G15") and s.approvals == {}
+
+
+
+# ---------------------------------------------------------------- G15 quantity only on QUANTITY numbers (review 2)
+QTY110 = enq("enq_20", "b_nashik", qty=110)
+
+
+def test_quote_110_stays_with_the_discussed_500_enquiry_when_another_has_qty_110():
+    s = store(PUNE, QTY110)
+    worked_on(s, "enq_10")  # the 500-bracket enquiry was discussed; Nashik's 110-piece one was not
+    for text in ("quote 110", "110 pe bhejo", "Pune Auto ko 110 rupaye piece ka quote bhej do"):
+        res = resolve_enquiry(s, text, role="owner", today=NOW.date())
+        assert res.status == "single" and res.enquiry.id == "enq_10", text
+
+
+def test_quote_110_with_nothing_discussed_does_not_pick_the_110_enquiry():
+    s = store(PUNE, QTY110)
+    res = resolve_enquiry(s, "quote 110", role="owner", today=NOW.date())
+    assert res.status == "ambiguous"  # 110 is a price: it names neither enquiry, so the owner is asked
+
+
+def test_a_real_quantity_still_picks_its_enquiry():
+    s = store(PUNE, QTY110)
+    worked_on(s, "enq_10")
+    for text in ("110 pieces wale ko 130 pe bhejo", "110 brackets wala quote 130", "110 पीस वाला"):
+        res = resolve_enquiry(s, text, role="owner", today=NOW.date())
+        assert res.status == "single" and res.enquiry.id == "enq_20", text
+
+
+def test_quote_110_through_the_loop_uses_the_500_enquiry_and_G5_refuses():
+    s = store(PUNE, QTY110)
+    worked_on(s, "enq_10")
+    llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_10"}},
+                   {"tool": "notify_owner", "input": {"text": "Pune Auto Components: 110 is red."}},
+                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_10", "price_per_piece": "110"}},
+                   {"text": "refused"}])
+    run_agent(owner("quote 110"), s, llm, build_registry())
+    assert "enquiry_id=enq_10" in llm.calls[0]["messages"][0]["content"]
+    (res,) = [st for st in s.steps if st.type == StepType.tool_result and st.name == "draft_quote"]
+    assert res.payload["error"].startswith("[G5]") and not blocks(s, "G15") and s.approvals == {}

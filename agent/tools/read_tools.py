@@ -1,13 +1,16 @@
 """Read tools: turn messy input into strict JSON. OWNER: Pallavi.
 
-The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryDraft, never a computed number.
+The LLM is used here ONLY to read. It returns QuoteDraft / EnquiryRead, never a computed number:
+an enquiry's deadline comes back as what was said (a calendar day/month/year, a weekday, or a number of days),
+and code turns it into a date from the message date (deadline_from_read).
 """
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from decimal import Decimal
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
@@ -31,6 +34,33 @@ class ExtractIn(BaseModel):
 
 class ExtractEnquiryIn(BaseModel):
     text: str
+
+
+class EnquiryRead(BaseModel):
+    """What the extract model fills for a buyer enquiry: EnquiryDraft's fields, but the deadline as it was said:
+    a calendar date (day, month, year if given), a weekday, or a number of days. deadline_from_read() turns it into
+    EnquiryDraft.deadline from the message date, in code. The date fields have no bounds: a bad value becomes an
+    unknown deadline in code instead of failing the whole extraction.
+    Found live: "10 din mein" came back deadline null (the model had no date to count from)."""
+    product: Optional[str] = None
+    qty: Optional[int] = None
+    spec: Optional[str] = None
+    deadline_days: Optional[int] = Field(default=None, ge=0, le=366, description=(
+        "days the buyer gave to deliver, counted from the message: '10 din mein' 10, 'ek hafte mein' 7, "
+        "'within 2 weeks' 14. Null if no number of days or weeks was said."))
+    deadline_day: Optional[int] = Field(default=None, description=(
+        "day of the month of a calendar date the buyer wrote: '15 Dec' 15, '15/12' 15 (day first, Indian style)"))
+    deadline_month: Optional[int] = Field(default=None, description=(
+        "month number of that calendar date: '15 Dec' 12, '15/12' 12, '3 January' 1"))
+    deadline_year: Optional[int] = Field(default=None, description=(
+        "year of that calendar date, only if written: '15/12/2026' 2026, '15 Dec' null"))
+    deadline_weekday: Optional[Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+                                       "sunday"]] = Field(default=None, description=(
+        "weekday the buyer wants it by: 'Friday tak' / 'शुक्रवार तक' / 'by Friday' friday"))
+    place: Optional[str] = None
+    freight_payer: Optional[Literal["seller", "buyer"]] = None
+    buyer_price: Optional[Decimal] = None  # per piece, if the buyer named one
+    missing_fields: list[str] = Field(default_factory=list)
 
 
 def _download_media(media_id: str) -> tuple[bytes, str]:
@@ -131,9 +161,63 @@ def extract_quote(args: ExtractIn, ctx: ToolContext) -> ToolResult:
                       ask_owner=("Missing: " + ", ".join(missing)) if missing else None)
 
 
-def extract_enquiry(args: ExtractEnquiryIn, ctx: ToolContext) -> ToolResult:
+def deadline_from_days(days: Optional[int], msg_date: Optional[date]) -> Optional[date]:
+    """'10 din mein' on 2026-12-08 -> 2026-12-18. None when either is unknown (never today's date as a guess)."""
+    if days is None or msg_date is None:
+        return None
+    return msg_date + timedelta(days=days)
+
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+DEADLINE_READ = ("deadline_days", "deadline_day", "deadline_month", "deadline_year", "deadline_weekday")
+
+
+def deadline_from_date(day, month, year, msg_date: Optional[date]) -> Optional[date]:
+    """An explicit calendar date, as given. Year written: that year. No year: the first such date on or after the
+    message date ("15 Dec" on 2026-12-08 -> 2026-12-15, "5 Jan" -> 2027-01-05). No year and no message date, or
+    not a real date (31/02): None."""
+    if day is None or month is None:
+        return None
+    try:
+        if year is not None:
+            return date(int(year), int(month), int(day))
+        if msg_date is None:
+            return None
+        d = date(msg_date.year, int(month), int(day))
+        return d if d >= msg_date else date(msg_date.year + 1, int(month), int(day))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def deadline_from_weekday(weekday: Optional[str], msg_date: Optional[date]) -> Optional[date]:
+    """'Friday tak' -> the next Friday strictly after the message date (on a Friday: a week later). None when
+    either is unknown."""
+    if not weekday or msg_date is None or weekday.lower() not in WEEKDAYS:
+        return None
+    ahead = (WEEKDAYS.index(weekday.lower()) - msg_date.weekday()) % 7
+    return msg_date + timedelta(days=ahead or 7)
+
+
+def deadline_from_read(r: EnquiryRead, msg_date: Optional[date]) -> Optional[date]:
+    """The deadline, in code: an explicit calendar date first (as given), else a weekday (next such date), else a
+    number of days (from the message date). Nothing usable: None, never a guess."""
+    if r.deadline_day is not None or r.deadline_month is not None:
+        return deadline_from_date(r.deadline_day, r.deadline_month, r.deadline_year, msg_date)
+    if r.deadline_weekday:
+        return deadline_from_weekday(r.deadline_weekday, msg_date)
+    days = r.deadline_days if r.deadline_days is not None and 0 <= r.deadline_days <= 366 else None
+    return deadline_from_days(days, msg_date)
+
+
+def enquiry_draft(llm, text: str, msg_date: Optional[date]) -> EnquiryDraft:
+    """The extract model reads the enquiry (EnquiryRead); code computes the deadline date. run_evals uses this too."""
     system = (PROMPTS / "extract_enquiry.md").read_text(encoding="utf-8")
-    d: EnquiryDraft = ctx.llm.extract(EnquiryDraft, system, args.text)
+    r: EnquiryRead = llm.extract(EnquiryRead, system, text)
+    return EnquiryDraft(**r.model_dump(exclude=set(DEADLINE_READ)), deadline=deadline_from_read(r, msg_date))
+
+
+def extract_enquiry(args: ExtractEnquiryIn, ctx: ToolContext) -> ToolResult:
+    d = enquiry_draft(ctx.llm, args.text, message_date(ctx))
     missing = sorted(set(d.missing_fields) | {f for f in ("product", "qty", "place") if getattr(d, f) in (None, "")})
     d.missing_fields = missing
     return ToolResult(ok=True, data=d.model_dump(mode="json"))

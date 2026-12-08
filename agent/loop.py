@@ -18,9 +18,10 @@ from pathlib import Path
 from agent import guardrails
 from agent.enquiry_resolution import allowed_enquiry_ids, leaked_ids
 from agent.memory import build_context, owner_resolution
+from agent.owner_price import OwnerPrice, owner_price_instruction
 from agent.registry import ToolContext, ToolRegistry
 from agent.store import now
-from shared.models import AgentEvent, AgentRun, AgentStep, StepType, ToolResult
+from shared.models import AgentEvent, AgentRun, AgentStep, EventKind, StepType, ToolResult
 
 SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
 
@@ -95,6 +96,63 @@ def check_owner_told(name: str, notified: bool) -> guardrails.Block | None:
                                    "the suggested price and the main reason, then draft_quote")
 
 
+def owner_prices(event: AgentEvent, store=None) -> OwnerPrice:
+    """The selling price the owner told us to quote in their own message: the PRICE numbers of the shared classifier
+    (agent/owner_price.py, also used by G15), never a QUANTITY or UNKNOWN number, the buyer's price or a negated
+    one. Product names of stored enquiries count as product words ("quote 500 brackets" names no price). Empty for
+    any other event (a buyer's message, a dashboard enquiry): a buyer's number is never the owner's price."""
+    if event.kind != EventKind.owner_message or not event.text:
+        return OwnerPrice()
+    products = [e.product for e in store.list_enquiries()] if store is not None else []
+    return owner_price_instruction(event.text, products)
+
+
+def set_quote_price(name: str, args, store, owner: OwnerPrice, notes: list[str]):
+    """G14, run by registry.run on draft_quote's VALIDATED input (after G1 and the loop's checks, after G2, inside the
+    registry's exception boundary). Returns the input to run with, or a ToolResult that refuses:
+      - a price that is not a positive amount (0, negative) is refused, never replaced;
+      - the owner named several prices in this message ("110 ya 118"): refused, the owner is asked which one;
+      - the enquiry is not costed (unknown id included): unchanged, draft_quote itself refuses it;
+      - the owner named exactly one price: that price is drafted; a different price from the model (the suggested
+        one included) is replaced by the owner's price;
+      - no owner price: the engine's suggested price is drafted; any other price is replaced by it.
+    A replacement is added to `notes` for the trace.
+    The floor check (G5, in draft_quote) still applies to the price that is drafted.
+    Found live: the agent drafted at 120, the buyer's price, instead of the suggested 126.73."""
+    if name != "draft_quote":
+        return args
+    asked = args.price_per_piece
+    if not asked.is_finite() or asked <= 0:
+        return ToolResult(ok=False, error=f"[G14] price_per_piece must be a positive amount in rupees, not {asked}; "
+                                          "nothing was drafted")
+    if owner.ambiguous:
+        named = ", ".join(str(p) for p in owner.prices)
+        return ToolResult(ok=False, error=f"[G14] the owner named several prices ({named}); ask the owner which one "
+                                          "to quote. Nothing was drafted")
+    result = store.get_result(args.enquiry_id)
+    suggested = next((pp.price for pp in result.price_points if pp.name == "suggested"), None) if result else None
+    if suggested is None:
+        return args
+    if owner.price is not None:
+        target, why = owner.price, "the price the owner named in their message"
+    else:
+        target, why = suggested, "the suggested price: only the owner can name another price"
+    if asked == target:
+        return args
+    notes.append(f"[G14] price {asked} replaced by {target}, {why}")
+    return args.model_copy(update={"price_per_piece": target})
+
+
+def owner_price_line(owner: OwnerPrice) -> str:
+    """Context line: the selling price the owner named, as read in code (G14)."""
+    if owner.ambiguous:
+        return (f"\nOWNER NAMED SEVERAL PRICES ({', '.join(str(p) for p in owner.prices)}): ask the owner which one to "
+                "quote with notify_owner; draft_quote is refused until they say.")
+    if owner.price is not None:
+        return f"\nOWNER'S PRICE (read in code from the owner's message): {owner.price} per piece."
+    return ""
+
+
 def check_enquiry_scope(name: str, args: dict, allowed: set[str] | None, resolution,
                         store) -> guardrails.Block | None:
     """G15: an enquiry tool may only use an enquiry this run may see. Owner message: the one resolved in code
@@ -102,10 +160,12 @@ def check_enquiry_scope(name: str, args: dict, allowed: set[str] | None, resolut
     which (never the newest by default). Buyer message: only that buyer's own enquiries (role isolation).
     While several enquiries fit, a message to the owner must not show internal enquiry ids. An id that names no
     enquiry is left to the tool (it answers "not found" and reveals nothing)."""
-    if name == "notify_owner" and leaked_ids(args.get("text"), resolution):
+    if name == "notify_owner" and isinstance(args.get("text"), str) and leaked_ids(args["text"], resolution):
         return guardrails.Block("G15", "name the enquiries by buyer, product and quantity, not by internal ID")
     eid = args.get("enquiry_id")
-    if allowed is None or eid is None or eid in allowed or store.get_enquiry(str(eid)) is None:
+    if not isinstance(eid, str):
+        return None  # missing or malformed (a number, an object): G2 rejects it in registry.run, it never runs
+    if allowed is None or eid in allowed or store.get_enquiry(eid) is None:
         return None
     if resolution is not None and resolution.status == "ambiguous":
         return guardrails.Block("G15", "several open enquiries fit; ask the owner which one (buyer, product, "
@@ -174,6 +234,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         seen |= guardrails.numbers_in(event.text)  # numbers the sender said may be repeated back
     ctx = ToolContext(run_id=run.id, event=event, store=store, llm=llm,
                       settings=store.settings(), seen_numbers=seen)
+    owner_price = owner_prices(event, store)  # the price the owner named in this message (G14)
     resolution = owner_resolution(event, store)  # owner messages only: which enquiry they mean (code, not LLM)
     allowed_enquiries = allowed_enquiry_ids(store, event, party.type.value if party else None, resolution)
     if resolution is not None:
@@ -182,7 +243,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                                               "candidates": [e.id for e in resolution.candidates]})
         for e in resolution.candidates:  # quantities shown in the context may be said back to the owner (G6)
             seen |= guardrails.numbers_in(str(e.qty))
-    messages: list[dict] = [{"role": "user", "content": build_context(event, store, resolution)}]
+    messages: list[dict] = [{"role": "user", "content": build_context(event, store, resolution)
+                             + owner_price_line(owner_price)}]
 
     transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
     extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
@@ -192,6 +254,10 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
     notified = False  # notify_owner succeeded in this run (G13)
     approvals: list[str] = []  # what waits for the owner, for the closing line
     enquiry_drafts: list[dict] = []  # EnquiryDrafts extract_enquiry returned in this run (fill create_enquiry)
+    price_notes: list[str] = []  # G14 price replacements, for the trace
+
+    def prepare(name, args, ctx_):  # G14, inside registry.run: after G2 validation, within its exception boundary
+        return set_quote_price(name, args, store, owner_price, price_notes)
 
     for _ in range(guardrails.MAX_STEPS):
         try:
@@ -235,7 +301,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                 res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
                 step(StepType.guardrail_block, block.reason, name=block.guardrail)
             else:
-                res = registry.run(use["name"], use["input"], ctx)
+                price_notes.clear()
+                res = registry.run(use["name"], use["input"], ctx, prepare)
                 if res.ok:
                     _collect_numbers(res.model_dump(mode="json").get("data"), ctx.seen_numbers)
                     if use["name"] == "extract_quote" and isinstance(res.data, dict):
@@ -264,7 +331,8 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                 else:
                     stage_refused.append(res.error or "refused")
             step(StepType.tool_result, (res.error or json.dumps(res.data, default=str))[:300],
-                 name=use["name"], payload=res.model_dump(mode="json"))
+                 name=use["name"], payload=res.model_dump(mode="json") | ({"price_set": price_notes[-1]}
+                                                                         if price_notes and not block else {}))
             results.append({"type": "tool_result", "tool_use_id": use["id"],
                             "content": res.model_dump_json(), "is_error": not res.ok})
         messages.append({"role": "user", "content": results})
