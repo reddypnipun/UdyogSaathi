@@ -66,7 +66,7 @@ def test_price_below_walk_away_is_red_through_the_api():
 
 def test_demo_numbers_through_the_api_after_sharma_voice_note():
     """N3.3 runbook check: Sharma's new voice-note rate (not firm) confirmed through the API replaces his old firm
-    seed rate, and the API serves the demo numbers: W 101.38, walk-away 119.27, suggested 126.73, amber at 120."""
+    seed rate, and the API serves the demo numbers: W 101.38, walk-away 119.28, suggested 126.73, amber at 120."""
     from shared.models import Basis, Rate
     s = get_store()
     voice = Rate(id="rate_voice_test", party_id="s_sharma", material="MS angle", rate_per_kg_ex_gst=D("84.20"),
@@ -80,8 +80,10 @@ def test_demo_numbers_through_the_api_after_sharma_voice_note():
         api = c.get(f"/enquiries/{eid}/result").json()
         points = {p["name"]: D(p["price"]) for p in api["price_points"]}
         assert D(api["worst_cost"]) == D("101.38")
-        assert D(api["walk_away"]) == D("119.27") == points["floor"]
+        assert D(api["walk_away"]) == D("119.28") == points["floor"]
         assert points["suggested"] == D("126.73")
+        assert c.get(f"/enquiries/{eid}/price", params={"p": "119.27"}).json()["light"] == "red"
+        assert c.get(f"/enquiries/{eid}/price", params={"p": "119.28"}).json()["light"] == "amber"
         assert api["light_at_buyer_price"] == "amber"
     finally:
         s.rates.remove(voice)

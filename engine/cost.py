@@ -7,8 +7,8 @@ Formulas (see docs/CONTRACTS.md):
   suggested = W/(1-target_pct);  stretch = W/(1-stretch_pct)
   green if W <= p*(1-floor-cushion); amber if W <= p*(1-floor); else red
 
-Rounding: C and W are rounded to the paisa (they are shown to the owner); every price is computed from the
-rounded W and rounded once at the end. So the demo reads W 101.38 -> floor 119.27, suggested 126.73.
+Rounding: C and W are rounded to the paisa (they are shown to the owner). Prices use that rounded W;
+the minimum permissible selling price is rounded UP to the paisa. Demo: W 101.38 -> floor 119.28.
 """
 from __future__ import annotations
 
@@ -42,6 +42,11 @@ def _point(name: str, price: Decimal, worst: Decimal, s: Settings) -> PricePoint
     profit = price - worst
     return PricePoint(name=name, price=r2(price), profit_per_piece=r2(profit),
                       margin_pct=(profit / price).quantize(Decimal("0.0001")), light=light_for(worst, price, s))
+
+
+def floor_price(worst: Decimal, s: Settings) -> Decimal:
+    """Lowest paisa price that actually satisfies the minimum margin."""
+    return (worst / (1 - s.floor_pct)).quantize(Decimal("0.01"), rounding=ROUND_UP)
 
 
 def green_price(worst: Decimal, s: Settings) -> Decimal:
@@ -214,7 +219,7 @@ def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[Freigh
         breakdown.append(CostLine(label="outbound freight", per_piece=r2(outbound)))
     breakdown.append(CostLine(label="terms not included", per_piece=ZERO))
 
-    points = [_point("floor", worst / (1 - s.floor_pct), worst, s),
+    points = [_point("floor", floor_price(worst, s), worst, s),
               _point("suggested", worst / (1 - s.target_pct), worst, s),
               _point("stretch", worst / (1 - s.stretch_pct), worst, s)]
     light_buyer = None

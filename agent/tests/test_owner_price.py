@@ -142,3 +142,36 @@ def test_quantities_for_G15_exclude_prices_unknowns_and_negations():
     assert quantities("quote 110 for 500 brackets") == {500}
     assert quantities("300 wala nahi, 500 wala") == {500}
     assert quantities("Nashik 300 वाला") == {300}
+
+
+@pytest.mark.parametrize("text, kinds_expected, prices, quantities_expected, clarify", [
+    ("quote 500 brackets @125", ["QUANTITY", "PRICE"], ["125"], {500}, False),
+    ("Pune Auto ko 110 rs/pc quote bhejo", ["PRICE"], ["110"], set(), False),
+    ("500pcs quote 125", ["QUANTITY", "PRICE"], ["125"], {500}, False),
+    ("quote 130-140 per piece", ["PRICE", "PRICE"], ["130", "140"], set(), False),
+    ("don't quote 500 brackets at 125", ["QUANTITY", "PRICE"], [], set(), True),
+    ("buyer said 120 quote 130", ["PRICE", "PRICE"], ["130"], set(), False),
+    ("quote 130 per kg", ["UNKNOWN"], [], set(), True),
+    ("quote 130/kg", [], [], set(), True),
+    ("quote 130 rs/kg", ["PRICE"], ["130"], set(), True),
+    ("quote 130 rupees per kg", ["PRICE"], ["130"], set(), True),
+    ("quote 110 mat karo", ["PRICE"], [], set(), True),
+    ("110 pe mat bhejo", ["UNKNOWN"], [], set(), True),
+    ("quote mat bhejo", [], [], set(), True),
+    ("quote 110 mat karo, quote 130", ["PRICE", "PRICE"], ["130"], set(), False),
+    ("500 kg steel quote 130", ["QUANTITY", "PRICE"], ["130"], {500}, False),
+])
+def test_final_owner_price_edges(text, kinds_expected, prices, quantities_expected, clarify):
+    numbers = classify_numbers(text)
+    owner = owner_price_instruction(text)
+    assert [n.kind for n in numbers] == kinds_expected
+    assert [str(p) for p in owner.prices] == prices
+    assert quantities(text) == quantities_expected
+    assert owner.needs_clarification is clarify
+
+
+def test_reported_buyer_and_negated_price_flags():
+    reported = classify_numbers("buyer said 120 quote 130")
+    assert [n.buyer_said for n in reported] == [True, False]
+    negated = classify_numbers("don't quote 500 brackets at 125")
+    assert [n.negated for n in negated] == [True, True]

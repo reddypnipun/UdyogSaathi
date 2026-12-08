@@ -31,7 +31,7 @@ Agenda and checklist: `docs/KICKOFF.md`.
 - [ ] Optional: if SqlStore gets a `price_history()` method returning the seed `price_history` rows, the
       `cost_enquiry` tool screens suspiciously low rates automatically (`engine.cost.screen_suspicious`).
 - [x] Compare one enquiry's numbers from the API with `engine/tests/test_cost.py::test_demo_sharma_voice_note_is_amber_at_120`.
-      Must match to the paisa: W 101.38, walk-away 119.27, suggested 126.73, amber at 120. Automated in
+      Must match to the paisa: W 101.38, walk-away 119.28, suggested 126.73, amber at 120. Automated in
       `api/tests/test_api_engine_match.py` on the in-memory store (2026-12-05); re-run it once SqlStore is in.
 - [x] CI: `continue-on-error` removed from the `engine` job (in PR #2; tell Tarang, it is his `.github/` file) and
       `engine` added as a required check on `main` (done on GitHub).

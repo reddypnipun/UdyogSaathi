@@ -14,6 +14,7 @@ import pytest
 
 from agent.llm import FakeLLM, gemini_schema
 from agent.loop import run_agent
+from agent.tools.read_tools import EnquiryRead
 from agent.registry import ToolContext, build_registry
 from api.deps import _seeded_store
 from shared.models import AgentEvent, EnquiryDraft, EventKind, StepType
@@ -152,3 +153,60 @@ def test_another_buyer_still_cannot_use_an_enquiry_with_a_deadline(store):
     assert eid not in allowed
     block = check_enquiry_scope("cost_enquiry", {"enquiry_id": eid}, allowed, None, store)
     assert block is not None and block.guardrail == "G15"
+
+
+@pytest.mark.parametrize("extracted, proposed, expected", [
+    (date(2026, 12, 20), "2026-12-22", date(2026, 12, 20)),
+    (date(2026, 12, 20), None, date(2026, 12, 20)),
+    (None, "2026-12-22", None),
+])
+def test_extracted_deadline_controls_persisted_enquiry(store, extracted, proposed, expected):
+    event = buyer_event()
+    draft = EnquiryRead(product="MS brackets", qty=500, place="Pune", freight_payer="buyer",
+                        buyer_price=D("120"), deadline_day=extracted.day if extracted else None,
+                        deadline_month=extracted.month if extracted else None,
+                        deadline_year=extracted.year if extracted else None)
+    llm = FakeLLM([
+        {"tool": "extract_enquiry", "input": {"text": event.text}},
+        {"tool": "create_enquiry", "input": {**BASE, "deadline": proposed}},
+    ], extractions={"EnquiryRead": [draft]})
+    run = run_agent(event, store, llm, build_registry())
+    assert run.status == "done"
+    assert any(st.name == "extract_enquiry" and st.payload.get("ok") for st in store.steps_for(run.id))
+    (enquiry,) = store.list_enquiries()
+    assert enquiry.deadline == expected
+    assert enquiry.buyer_id == "b_auto"
+
+
+def test_extracted_deadlines_do_not_leak_between_buyer_runs(store):
+    # Add a second buyer in the reference store; SqlStore has no party-insertion protocol method,
+    # so its two runs use distinct enquiries for the seeded buyer.
+    other = "b_auto"
+    if hasattr(store, "parties"):
+        from shared.models import Party, PartyType
+        store.parties["b_other"] = Party(id="b_other", name="Other Buyer", type=PartyType.buyer,
+                                          phone="910000000022")
+        other = "b_other"
+    for buyer, deadline, proposed in [
+        ("b_auto", date(2026, 12, 20), "2026-12-22"),
+        (other, None, "2026-12-24"),
+    ]:
+        event = AgentEvent(id="ev_" + buyer, kind=EventKind.inbound_message, party_id=buyer,
+                           text="500 brackets Pune", created_at=NOW)
+        draft = EnquiryRead(product="MS brackets", qty=500, place="Pune", freight_payer="buyer",
+                            buyer_price=D("120"), deadline_day=deadline.day if deadline else None,
+                            deadline_month=deadline.month if deadline else None,
+                            deadline_year=deadline.year if deadline else None)
+        llm = FakeLLM([
+            {"tool": "extract_enquiry", "input": {"text": event.text}},
+            {"tool": "create_enquiry", "input": {**BASE, "deadline": proposed}},
+        ], extractions={"EnquiryRead": [draft]})
+        run = run_agent(event, store, llm, build_registry())
+        assert run.status == "done"
+        assert any(st.name == "extract_enquiry" and st.payload.get("ok") for st in store.steps_for(run.id))
+    enquiries = store.list_enquiries()
+    assert len(enquiries) == 2
+    assert {e.deadline for e in enquiries} == {date(2026, 12, 20), None}
+    if other == "b_other":
+        assert {e.buyer_id: e.deadline for e in enquiries} == {
+            "b_auto": date(2026, 12, 20), "b_other": None}

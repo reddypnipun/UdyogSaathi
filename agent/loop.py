@@ -84,6 +84,9 @@ def fill_enquiry_args(name: str, args: dict, drafts: list[dict]) -> tuple[dict, 
     if name != "create_enquiry" or not drafts:
         return args, []
     filled = {k: drafts[-1][k] for k in ENQUIRY_FIELDS if args.get(k) is None and drafts[-1].get(k) is not None}
+    # The extractor is authoritative for this run, including an unknown deadline.
+    if "deadline" in drafts[-1] and args.get("deadline") != drafts[-1]["deadline"]:
+        filled["deadline"] = drafts[-1]["deadline"]
     return ({**args, **filled}, sorted(filled)) if filled else (args, [])
 
 
@@ -125,6 +128,8 @@ def set_quote_price(name: str, args, store, owner: OwnerPrice, notes: list[str])
     if not asked.is_finite() or asked <= 0:
         return ToolResult(ok=False, error=f"[G14] price_per_piece must be a positive amount in rupees, not {asked}; "
                                           "nothing was drafted")
+    if owner.needs_clarification:
+        return ToolResult(ok=False, error="[G14] the message does not authorize an affirmative per-piece price; ask the owner to clarify. Nothing was drafted")
     if owner.ambiguous:
         named = ", ".join(str(p) for p in owner.prices)
         return ToolResult(ok=False, error=f"[G14] the owner named several prices ({named}); ask the owner which one "
@@ -145,6 +150,8 @@ def set_quote_price(name: str, args, store, owner: OwnerPrice, notes: list[str])
 
 def owner_price_line(owner: OwnerPrice) -> str:
     """Context line: the selling price the owner named, as read in code (G14)."""
+    if owner.needs_clarification:
+        return "\nOWNER PRICE NEEDS CLARIFICATION: ask for an affirmative per-piece price before drafting a quote."
     if owner.ambiguous:
         return (f"\nOWNER NAMED SEVERAL PRICES ({', '.join(str(p) for p in owner.prices)}): ask the owner which one to "
                 "quote with notify_owner; draft_quote is refused until they say.")
