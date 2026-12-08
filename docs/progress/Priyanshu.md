@@ -1,7 +1,7 @@
 # Priyanshu: progress
 
-Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 (branch `priyanshu/Y4-simulate-polish-script`, from `priyanshu/Y3-enquiry-costing`). Before: Day 3 evening (Day 2 merged into `main`; Day 2 + Day 3 screens checked live against
-`main` after Tarang's T2.4 live routes, PR #15).
+Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (2026-12-08), on `main` after PR #16 (branch
+`priyanshu/Y4-demo-script-progress`). Before: Day 4 (branch `priyanshu/Y4-simulate-polish-script`).
 
 ## Done
 - DONE Day 1 merged into `main` (PR #3).
@@ -73,43 +73,42 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 (branch `priyanshu/Y4-simula
 - DONE Y4.3 first draft of `docs/demo/DEMO_SCRIPT.md` (table: time, who, action, screen, narrator line, fallback; 3:00).
   Verified: `npm run lint` and `npm run build` pass; Simulate box and all scenes checked in a browser on mocks at
   1280x720 and 1366x768. Not checked against the live API yet.
+- DONE PR #16 (`priyanshu/Y4-simulate-polish-script`) merged into `main`: Y4.1-Y4.3 plus follow-ups: rejected rates,
+  dry-run delivery status on approvals and quotes, 502 on approve, 409/404 on costing, Enquiries list (GET
+  /enquiries, "Enquiries so far" with an Open costing link per row), alerts card, Settings 409/422 and the price move
+  threshold.
+- DONE Tarang's Y4 frontend integration fixes merged (PR #35).
+- DONE Y3.4 Day 3 team run, and the top 3 fixes from it.
+- DONE Nipun's OK on the price move field in Settings.
+- DONE Y4.3 deck screenshots from the live run (PR #37), in `docs/deck/screens/`: agent_activity.png,
+  approvals_decided.png, costing_1.png, costing_2.png, enquiries.png, rates.png, settings.png, simulate.png.
+- DONE `docs/demo/DEMO_SCRIPT.md` finalised for Nipun (this branch): Enquiries-list fallback, the Rs 110 text the
+  Simulate button sends, the drafted quote at Rs 120 (G14 not on `main`), screenshot point removed.
 
 ## In progress
 - Y4.4 three clean runs and the backup video (with the team).
 
 ## Blocked (needs a person, data or an account)
-- No mock file exists for /runs, /owner/outbox, /parties. Temporary mocks are in `web/src/lib/mock-extra.ts`
-  (shapes from shared/models.py). Nipun: OK to add them to web/mock as a `contract` PR?
-- GET /market: route and card shapes match (`agent/tools/market_tools.py`). Without COMMODITY_PRICE_API_KEY the API
-  answers 503 and the card hides, which is what I saw. Real numbers need Tarang's key in `.env` (T2.5).
-- Temporary mocks in mock-extra.ts (no web/mock file yet): one unconfirmed rate (rate_9, Bharat Steel Udyog) so the Confirm
-  button can be shown, and the /rates/{id}/confirm mock.
-- Temporary Day 3 mocks in `web/src/lib/mock-costing.ts` (no web/mock file yet): POST /enquiries, GET
-  /enquiries/{id}/price (a table generated once by engine.price_check on web/mock/enquiry_result.json, saved as
-  `web/src/lib/mock-price-table.json`) and GET/PUT /settings. Nipun: OK to add price_point.json and settings.json
-  to web/mock as a `contract` PR?
-- Tarang: GET /enquiries/{id}/result still answers with web/mock/enquiry_result.json (enquiry_id "enq_demo") when
-  an enquiry has no result yet. The page copes (it waits until enquiry_id matches), but a 404 or 202 "not costed
-  yet" would be clearer and could never show mock numbers as real.
-- Tarang/Pallavi: with USE_FAKE_LLM=1, POST /enquiries starts a run but the fake LLM has no script, so it never
-  calls cost_enquiry and the page waits forever. Locally I costed it the way the test does (cost_enquiry_tool).
-  With Gemini the agent should call it; a scripted FakeLLM turn for enquiry_created would make the offline demo work.
-- Nipun/Tarang: changing Settings changes the light from /price at once, but the stored result's floor /
-  suggested / stretch chips keep the old prices until the enquiry is costed again. Re-cost on PUT /settings?
-- No GET /enquiries list route, so the Enquiries page shows only the New enquiry form.
-- Tarang: POST /simulate/button {from_phone, button_id} (same ids as the WhatsApp buttons) is not on the API yet.
-  The Simulate box works without it (dashboard routes), but the plan wants the owner-button path.
-- Tarang: after Approve, the run on Agent activity still says "Waiting for approval" (the approval is approved and
-  sent, but AgentRun.status is not updated).
+- GET /market: without COMMODITY_PRICE_API_KEY the API answers 503 and the card hides. Real numbers need Tarang's
+  key in `.env` (T2.5).
+- Tarang/Pallavi: with USE_FAKE_LLM=1 the API's FakeLLM has no script (`api/deps.py`), so an enquiry from the
+  dashboard is never costed offline. With Gemini the agent calls cost_enquiry; a scripted FakeLLM turn for
+  enquiry_created would make the offline demo work.
 - Tarang: GET /rates could send a `replaced` flag (engine latest_per_supplier) so the Rate book does not repeat
   the rule.
-- Nipun: engine labels use ids, e.g. "steel (s_sharma, Rs 84.20/kg delivered)" and "ask s_sharma for a firm
-  written rate". The screen shows them as given; party names would read better on the costing page.
+- Nipun: "We pay freight" enquiries are blocked on the form until POST /enquiries can take our freight per piece
+  (contract change).
+- Nipun: confirm the owner's Rs 110 words (the Simulate button sends "Pune Auto ko 110 rupaye piece ka quote bhej do.").
+- Pallavi: G14 (draft the quote at the suggested price) is not on `main`; the demo script assumes Rs 120.
+
+## Leftover cleanup
+- `web/src/lib/api.ts` still answers mock mode from `mock-extra.ts` and `mock-costing.ts` instead of the approved
+  `web/mock` files (runs, owner_outbox, parties, price_point, settings). Switch to them after the demo.
 
 ## Next step (for me or my Claude)
-- Y3.4 integration run: drive the screen in the full run, note confusing labels and slow updates, fix the top 3.
-- When the agent costs enquiries live (Gemini or a scripted FakeLLM), recheck the demo numbers after Sharma's voice
-  note: W 101.38, walk-away 119.27, suggested 126.73, amber at Rs 120.
+- Y4.4: three clean runs with the team and the backup video.
+- Day 5 deck: `docs/deck/DECK_v1.md` still references only the 2 Day 2 screenshots (live_activity, live_approvals);
+  add the 8 new ones.
 
 ## How to check it works
 - `cd web && npm install && cp .env.example .env.local && npm run dev`, open http://localhost:3000
