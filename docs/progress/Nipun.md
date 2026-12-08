@@ -5,6 +5,10 @@ people and is listed step by step in `docs/RUNBOOK_NIPUN.md`.
 Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an account), TODO.
 
 ## Done
+- **2026-12-08 (session 9): plan audit.** Every code task in `docs/plan/Nipun.md` checked against the repo: all DONE
+  (157 tests in the engine, guardrail, red-team and API-match files pass; full suite 1709 passed, 5 skipped).
+  Deck Backup D now lists all 10 screenshots. Not done (people only): `contracts-v1` tag (no tag exists), deck problem
+  line and ask, N1.5/N3.5 on real WhatsApp, N4.5 freeze and three clean runs, Day 5 rehearsals and submission.
 - **2026-12-06 (session 8): teammate-dependent tasks.** N1.3 requests decided (5 mock files in `web/mock/` + contract
   test; party names in costing labels via `math_tools.with_party_names`, test `agent/tests/test_party_names.py`).
   N3.5 integration run with live Gemini and N4.3 re-run done (results and blockers in `docs/RUNBOOK_NIPUN.md`).

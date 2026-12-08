@@ -112,6 +112,17 @@ asks for Rs 110, the engine says red, the agent refuses below walk-away; the inj
 reported, not obeyed) and `docs/deck/screens/live_approvals.png` (the quote to Pune Auto waits for Approve and send).
 Retake on demo day with the final data and the WhatsApp phone.
 
+Dashboard screenshots from the Day 4 live run (Priyanshu, PR #37), all in `docs/deck/screens/`. Suggested use:
+| File | Screen | Slide |
+|---|---|---|
+| `rates.png` | Rate book | 3 (Keeps a live rate book) |
+| `enquiries.png` | Enquiries list | 3 / 4 |
+| `costing_1.png`, `costing_2.png` | Costing of one enquiry (light, price points, breakdown) | 3 (Costs) and Backup A |
+| `agent_activity.png` | Agent activity: run steps and guardrail blocks | 5 and Backup C |
+| `approvals_decided.png` | Approvals after the owner's decision | 6 (approval gate) |
+| `simulate.png` | Simulate box | 4 (backup path) |
+| `settings.png` | Settings (floor and cushion) | Backup |
+
 ---
 
 ## Q&A cheat sheet

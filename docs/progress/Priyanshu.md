@@ -108,7 +108,7 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
 
 ## Next step (for me or my Claude)
 - Y4.4: three clean runs with the team and the backup video.
-- Day 5 deck: `docs/deck/DECK_v1.md` still references only the 2 Day 2 screenshots (live_activity, live_approvals);
+- (Done by Nipun's Claude 2026-12-08: Backup D now lists all 8 with a slide each.) Day 5 deck: `docs/deck/DECK_v1.md` referenced only the 2 Day 2 screenshots (live_activity, live_approvals);
   add the 8 new ones.
 
 ## How to check it works
