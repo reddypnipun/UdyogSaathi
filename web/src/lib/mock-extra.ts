@@ -2,7 +2,7 @@
 // one unconfirmed rate for the Confirm button, and a second run that shows a guardrail block). Shapes follow shared/models.py exactly.
 // Used ONLY when NEXT_PUBLIC_USE_MOCKS=1. If the team wants these as shared contract mocks,
 // move them to web/mock/*.json through a `contract` PR (Nipun approves).
-import type { AgentRun, AgentStep, MarketQuote, Party, RateRow } from "./types";
+import type { Alert, AgentRun, AgentStep, MarketQuote, Party, RateRow } from "./types";
 
 export const mockRuns: AgentRun[] = [
   {
@@ -88,6 +88,21 @@ export const mockUnconfirmedRates: RateRow[] = [
     reliability: null,
     stale: false,
   },
+  // One the owner rejected: shows "Rejected", no Confirm button, never "Best", skipped by the Simulate box.
+  {
+    id: "rate_10",
+    party_id: "s_jindal",
+    party_name: "Jindal Traders",
+    material: "MS angle",
+    rate_per_kg_ex_gst: "79.90",
+    basis: "delivered",
+    landed_per_kg: "79.90",
+    valid_until: "2026-12-12",
+    confirmed_by_owner: false,
+    rejected_by_owner: true,
+    reliability: "88",
+    stale: false,
+  },
 ];
 
 // GET /market, same shape as the API on nipun/market-prices-gemini-docs. Numbers are made up
@@ -102,3 +117,22 @@ export const mockMarket: MarketQuote = {
   rs_per_kg: "83.90",
   note: "international benchmark, not a supplier quote; never use it as a rate in costing",
 };
+
+// GET /alerts (T3.5), messages in the API's style. Gupta's rate_3 is the stale row in web/mock/rates.json; the seed's
+// real price history has no move at 5%, so the price_move here is made up to show the look.
+export const mockAlerts: Alert[] = [
+  {
+    id: "stale_rate:rate_3",
+    kind: "stale_rate",
+    message: "Gupta Metals: MS angle rate Rs 86.00/kg expired on 2026-11-27. Ask for a fresh rate before quoting.",
+    created_at: "2026-11-28T00:00:00",
+    seen: false,
+  },
+  {
+    id: "price_move:MS angle:2026-11",
+    kind: "price_move",
+    message: "MS angle: average rate up 6.19% in 2026-11 (Rs 79.10/kg to Rs 84.00/kg; source mock data).",
+    created_at: "2026-12-01T00:00:00",
+    seen: false,
+  },
+];

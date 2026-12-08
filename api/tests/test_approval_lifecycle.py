@@ -532,6 +532,230 @@ def test_a_real_stt_provider_gets_no_fake_transcript(store, monkeypatch):
     assert v.status_code == 200 and store.get_raw_input(v.json()["raw_input_id"]).text is None
 
 
+# ================================================================ M4: the agent unavailable (no Gemini key)
+REAL_GET_LLM = api.deps.get_llm  # captured at import, before any test replaces it
+ENQ_BODY = {"buyer_id": "b_auto", "product": "steel bracket", "qty": 500, "place": "Pune", "freight_payer": "buyer"}
+SIM_TEXT = {"from_phone": SUPPLIER, "text": "MS angle 83.10 delivered"}
+
+
+def agent_off(monkeypatch):
+    """Real-agent mode (no USE_FAKE_LLM) with no Gemini key: a server started without its .env."""
+    monkeypatch.delenv("USE_FAKE_LLM", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(api.deps, "get_llm", REAL_GET_LLM)
+    api.deps._real_llm.cache_clear()
+
+
+def test_without_a_gemini_key_agent_routes_answer_503_and_store_nothing(store, monkeypatch):
+    agent_off(monkeypatch)
+    saved = []
+    monkeypatch.setattr(store, "save_raw_input", saved.append)
+    runs, enquiries = len(store.list_runs()), len(store.list_enquiries())
+    origin = {"Origin": "http://localhost:3000"}
+    for r in (client.post("/simulate/message", json=SIM_TEXT, headers=origin),
+              client.post("/enquiries", json=ENQ_BODY, headers=origin)):
+        assert r.status_code == 503 and "GEMINI_API_KEY" in r.json()["detail"]
+        assert r.headers["access-control-allow-origin"] == "*"  # the dashboard can read it: not a "network error"
+        assert "Traceback" not in r.text
+    assert saved == [] and len(store.list_runs()) == runs and len(store.list_enquiries()) == enquiries
+    with pytest.raises(api.deps.AgentUnavailable):
+        api.deps.get_llm()  # never a silent FakeLLM
+    for path in ("/health", "/runs", "/approvals", "/quotes", "/rates", "/enquiries", "/settings", "/owner/outbox"):
+        assert client.get(path).status_code == 200, path
+
+
+def test_a_client_that_fails_to_start_is_a_503_without_its_message(store, monkeypatch):
+    agent_off(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-not-a-real-key")
+    import agent.llm
+
+    def broken():
+        raise RuntimeError("provider said: key test-not-a-real-key rejected")
+    monkeypatch.setattr(agent.llm, "ClaudeLLM", broken)
+    r = client.post("/simulate/message", json=SIM_TEXT)
+    assert r.status_code == 503 and "RuntimeError" in r.json()["detail"]
+    assert "test-not-a-real-key" not in r.text and "provider said" not in r.text
+
+
+def test_fake_llm_mode_needs_no_credentials(store, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(api.deps, "get_llm", REAL_GET_LLM)  # USE_FAKE_LLM=1 (env fixture)
+    assert isinstance(api.deps.get_llm(), FakeLLM)
+    assert client.post("/simulate/message", json=SIM_TEXT).status_code == 200
+    assert client.post("/enquiries", json=ENQ_BODY).status_code == 200
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_owner_approval_decisions_do_not_need_the_agent(store, monkeypatch, approved):
+    run, a = quote_run(store)
+    runs = len(store.list_runs())
+    agent_off(monkeypatch)
+    r = decide(a.id, approved)
+    assert r.status_code == 200 and r.json()["status"] == ("approved" if approved else "rejected")
+    assert len(sent()) == (1 if approved else 0)
+    assert decide(a.id, approved).status_code == 409 and len(sent()) == (1 if approved else 0)  # never sent again
+    assert run_status(store, run.id) == "done" and len(store.list_runs()) == runs  # no follow-up run started
+
+
+@pytest.mark.parametrize("outcome, code", [("accepted", 200), ("failed", 502)])
+def test_a_send_outcome_stands_when_the_followup_cannot_start(store, monkeypatch, outcome, code):
+    run, a = quote_run(store)
+    calls = fake_send(monkeypatch, outcome)
+    agent_off(monkeypatch)
+    assert decide(a.id).status_code == code and len(calls) == 1
+    assert store.get_approval(a.id).delivery_status == DeliveryStatus(outcome)
+    assert decide(a.id).status_code == 409 and len(calls) == 1
+
+
+def test_rate_decisions_do_not_need_the_agent(store, monkeypatch):
+    ids = [store.add_rate(Rate(party_id="s_sharma", material="MS angle", rate_per_kg_ex_gst=D("84.20"),
+                               gst_pct=D("18"), basis=Basis.delivered, quoted_on=DECIDE_DAY, valid_until=DECIDE_DAY))
+           for _ in range(2)]
+    agent_off(monkeypatch)
+    assert client.post(f"/rates/{ids[0]}/confirm").status_code == 200
+    assert client.post(f"/rates/{ids[1]}/reject").status_code == 200  # its follow-up run cannot start: logged only
+    assert store.get_rate(ids[0]).confirmed_by_owner and store.get_rate(ids[1]).rejected_by_owner
+
+
+def test_owner_buttons_do_not_need_the_agent(store, monkeypatch):
+    run, (a, b) = rates_run(store)
+    ids = [store.add_rate(Rate(party_id="s_sharma", material="MS angle", rate_per_kg_ex_gst=D("84.20"),
+                               gst_pct=D("18"), basis=Basis.delivered, quoted_on=DECIDE_DAY, valid_until=DECIDE_DAY))
+           for _ in range(2)]
+    agent_off(monkeypatch)
+
+    def press(button):
+        return client.post("/simulate/button", json={"from_phone": OWNER, "button_id": button})
+    assert press(f"approve:{a.id}").status_code == 200 and len(sent()) == 1
+    assert press(f"reject:{b.id}").status_code == 200
+    assert press(f"approve:{a.id}").status_code == 409 and len(sent()) == 1  # never sent again
+    assert press(f"confirm_rate:{ids[0]}").status_code == 200 and press(f"reject_rate:{ids[1]}").status_code == 200
+    assert store.get_rate(ids[0]).confirmed_by_owner and store.get_rate(ids[1]).rejected_by_owner
+    assert run_status(store, run.id) == "done" and run_text(store, run.id).startswith("Approvals settled:")
+
+
+def test_a_webhook_message_is_kept_and_logged_when_the_agent_is_unavailable(store, monkeypatch, caplog):
+    """Meta already got its 200 and will not redeliver: the message is stored, no run starts, the log is masked."""
+    agent_off(monkeypatch)
+    runs = len(store.list_runs())
+    real_save, saved = store.save_raw_input, []
+    monkeypatch.setattr(store, "save_raw_input", lambda raw: saved.append(raw) or real_save(raw))
+    whatsapp._run_safely("inbound", (SUPPLIER, "MS angle 83.10 delivered", None, "text"))  # the background task
+    assert len(saved) == 1 and len(store.list_runs()) == runs
+    assert "AgentUnavailable" in caplog.text and SUPPLIER not in caplog.text
+
+
+# ================================================================ M6: a settled run's final_text
+QUOTE_TO = "quote to Pune Auto Components"
+
+
+def run_text(s, run_id):
+    return next(r.final_text for r in s.list_runs() if r.id == run_id)
+
+
+def test_a_dry_run_approval_settles_the_run_text_and_keeps_its_steps(store):
+    run, a = quote_run(store)
+    assert run_text(store, run.id) == f"Waiting for your approval: {QUOTE_TO} ({a.id})."
+    steps = [st.model_dump() for st in store.steps_for(run.id)]
+    assert decide(a.id).status_code == 200
+    assert run_status(store, run.id) == "done"
+    assert run_text(store, run.id) == (f"Approvals settled: {QUOTE_TO} ({a.id}) approved; dry run, the message was "
+                                       "not actually sent.")
+    assert [st.model_dump() for st in store.steps_for(run.id)] == steps  # the trace is history: unchanged
+
+
+def test_whatsapp_acceptance_is_not_reported_as_delivery(store, monkeypatch):
+    run, a = quote_run(store)
+    fake_send(monkeypatch, "accepted")
+    assert decide(a.id).status_code == 200
+    assert run_text(store, run.id) == (f"Approvals settled: {QUOTE_TO} ({a.id}) approved; WhatsApp accepted the "
+                                       "message (delivery to the recipient is not confirmed).")
+
+
+def test_an_owner_rejection_settles_the_run_text(store):
+    run, a = quote_run(store)
+    assert decide(a.id, approved=False).status_code == 200
+    assert run_status(store, run.id) == "done"
+    assert run_text(store, run.id) == f"Approvals settled: {QUOTE_TO} ({a.id}) rejected by you, not sent."
+
+
+def test_a_refusal_at_approval_settles_the_run_as_blocked(store):
+    run, a = quote_run(store, price="walk_away")
+    assert client.put("/settings", json={"floor_pct": "0.18", "target_pct": "0.21"}).status_code == 200
+    assert decide(a.id).status_code == 422 and sent() == []
+    assert run_status(store, run.id) == "blocked"
+    assert run_text(store, run.id) == (f"Blocked at approval: {QUOTE_TO} ({a.id}) refused by the approval-time "
+                                       "check, not sent.")
+
+
+@pytest.mark.parametrize("outcome, words", [("failed", "approved but NOT sent: WhatsApp did not accept it"),
+                                            ("unknown", "approved, but delivery is uncertain")])
+def test_a_failed_or_uncertain_send_settles_the_run_as_needing_attention(store, monkeypatch, outcome, words):
+    run, a = quote_run(store)
+    fake_send(monkeypatch, outcome)
+    assert decide(a.id).status_code == 502
+    assert run_status(store, run.id) == "error"
+    text = run_text(store, run.id)
+    assert text.startswith(f"Needs your attention: {QUOTE_TO} ({a.id}) {words}")
+    assert "accepted" not in text and "dry run" not in text
+
+
+def test_a_run_with_several_approvals_keeps_waiting_until_all_are_settled(store):
+    run, (a, b) = rates_run(store)
+    waiting = run_text(store, run.id)
+    assert waiting.startswith("Waiting for your approval:")
+    assert decide(a.id).status_code == 200
+    assert run_status(store, run.id) == "waiting_approval" and run_text(store, run.id) == waiting
+    assert decide(b.id, approved=False).status_code == 200
+    name = {"s_sharma": "Sharma Steel", "s_far": "Raipur Ispat"}
+    assert run_status(store, run.id) == "done"
+    assert run_text(store, run.id) == (
+        f"Approvals settled: rate request to {name[a.to_party_id]} ({a.id}) approved; dry run, the message was not "
+        f"actually sent; rate request to {name[b.to_party_id]} ({b.id}) rejected by you, not sent.")
+
+
+def test_repeated_settlement_is_a_no_op_and_never_softens_an_error(store, monkeypatch):
+    run, (a, b) = rates_run(store)
+    fake_send(monkeypatch, "failed")
+    store.decide_approval(b.id, ApprovalStatus.rejected, "owner_dashboard")  # step 1 of a refusal of B
+    assert decide(a.id).status_code == 502
+    assert run_status(store, run.id) == "error" and f"({b.id}) rejected by you" in run_text(store, run.id)
+    assert store.record_delivery(b.id, DeliveryStatus.refused, error="blocked by G7")  # step 2
+    assert approvals.settle_run(store, run.id) == "error"  # same status; B's line corrected
+    text = run_text(store, run.id)
+    assert text.startswith("Needs your attention: rate request to ") and f"({a.id}) approved but NOT sent" in text
+    assert f"({b.id}) refused by the approval-time check, not sent." in text
+    assert approvals.settle_run(store, run.id) is None and run_text(store, run.id) == text
+    assert run_status(store, run.id) == "error"
+
+
+def test_a_note_before_the_waiting_line_is_kept_when_the_run_settles(store):
+    run, a = quote_run(store)
+    store.save_run(run.model_copy(update={"final_text": f"Rate NOT saved: missing: basis. {run.final_text}"}))
+    assert decide(a.id, approved=False).status_code == 200
+    assert run_text(store, run.id) == (f"Rate NOT saved: missing: basis. Approvals settled: {QUOTE_TO} ({a.id}) "
+                                       "rejected by you, not sent.")
+
+
+def test_the_settled_text_survives_a_sqlite_restart(tmp_path, monkeypatch):
+    from api.store_sql import SqlStore
+    url = f"sqlite:///{(tmp_path / 'm6.db').as_posix()}"
+    s = SqlStore(url, owner_phone=OWNER)
+    s.seed()
+    monkeypatch.setattr(api.deps, "get_store", lambda: s)
+    monkeypatch.setattr(api.main, "get_store", lambda: s)
+    run, a = quote_run(s)
+    assert decide(a.id).status_code == 200
+    expected = run_text(s, run.id)
+    s.close()
+    again = SqlStore(url, owner_phone=OWNER)
+    try:
+        assert expected.startswith("Approvals settled:") and run_text(again, run.id) == expected
+        assert run_status(again, run.id) == "done"
+    finally:
+        again.close()
+
+
 # ================================================================ databases from before T3.4
 def test_a_database_from_before_t34_opens_and_reports_old_approvals_honestly(tmp_path, monkeypatch):
     from api.store_sql import SqlStore, approval_deliveries

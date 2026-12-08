@@ -5,10 +5,18 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ErrorNote } from "@/components/state";
+import { EnquiryList } from "@/components/enquiries/enquiry-list";
 import { api } from "@/lib/api";
 import type { EnquiryCreated, EnquiryIn, Party } from "@/lib/types";
 
 const field = "w-full rounded-md border bg-background px-3 py-2 text-base";
+
+// When we pay freight, the cost needs our outbound freight per piece, and POST /enquiries cannot take it yet (a
+// contract change for Nipun). Such an enquiry could never be costed, so the form does not send it; nothing is
+// assumed (no zero freight). TODO(after the approved contract change): a required "Our freight per piece" input.
+const SELLER_PAYS_NOTE =
+  "Not available yet: when we pay freight, the costing needs our freight cost per piece, and the form cannot send it " +
+  "yet. Ask the buyer if they collect, or cost this one by hand for now.";
 
 export default function EnquiriesPage() {
   const router = useRouter();
@@ -17,7 +25,8 @@ export default function EnquiriesPage() {
   const [product, setProduct] = useState("steel bracket");
   const [qty, setQty] = useState("");
   const [place, setPlace] = useState("");
-  const [freightPayer, setFreightPayer] = useState<EnquiryIn["freight_payer"]>("seller");
+  // No default: who pays freight is the owner's answer, never assumed (CLAUDE.md law 3).
+  const [freightPayer, setFreightPayer] = useState<EnquiryIn["freight_payer"] | "">("");
   const [buyerPrice, setBuyerPrice] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -32,6 +41,11 @@ export default function EnquiriesPage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    if (freightPayer !== "buyer") {
+      // "" = not chosen; "seller" = not supported by POST /enquiries yet (see SELLER_PAYS_NOTE). Nothing is sent.
+      setError(freightPayer === "" ? "Choose who pays freight to the buyer." : SELLER_PAYS_NOTE);
+      return;
+    }
     const body: EnquiryIn = {
       buyer_id: buyerId || null,
       product: product.trim(),
@@ -104,6 +118,9 @@ export default function EnquiriesPage() {
                   </label>
                 ))}
               </div>
+              {freightPayer === "seller" && (
+                <p className="mt-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">{SELLER_PAYS_NOTE}</p>
+              )}
             </fieldset>
             <Row label="Buyer's price per piece (Rs, optional)" htmlFor="bprice">
               <input
@@ -119,12 +136,13 @@ export default function EnquiriesPage() {
               />
             </Row>
             {error && <ErrorNote message={error} />}
-            <Button type="submit" size="lg" disabled={busy}>
+            <Button type="submit" size="lg" disabled={busy || freightPayer !== "buyer"}>
               {busy && <Loader2 className="animate-spin" />} Cost this enquiry
             </Button>
           </form>
         </CardContent>
       </Card>
+      <EnquiryList buyers={Object.fromEntries(buyers.map((b) => [b.id, b]))} />
     </div>
   );
 }

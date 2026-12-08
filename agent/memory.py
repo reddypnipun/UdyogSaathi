@@ -11,7 +11,7 @@ Untrusted text (anything a supplier/buyer wrote) is wrapped in <untrusted_input>
 """
 from __future__ import annotations
 
-from shared.models import AgentEvent
+from shared.models import AgentEvent, EventKind
 
 RECENT_LIMIT = 5  # past messages from the party shown to the model
 
@@ -21,7 +21,17 @@ def wrap_untrusted(text: str) -> str:
     return f"<untrusted_input>\n{safe}\n</untrusted_input>"
 
 
-def build_context(event: AgentEvent, store) -> str:
+def owner_resolution(event: AgentEvent, store):
+    """For an owner message with no enquiry attached: which enquiry it means, resolved in code (enquiry_resolution).
+    None for any other event: buyers, suppliers and the rest never get this view of other parties' enquiries."""
+    if event.kind != EventKind.owner_message or event.enquiry_id:
+        return None
+    from agent.enquiry_resolution import resolve_enquiry
+    return resolve_enquiry(store, event.text, role="owner", today=event.created_at.date())
+
+
+def build_context(event: AgentEvent, store, resolution=None) -> str:
+    """resolution: owner_resolution(event, store), computed once by the loop; worked out here when not given."""
     lines = [f"EVENT: {event.kind.value}  (id {event.id}, at {event.created_at:%Y-%m-%d %H:%M})"]
     party = store.get_party(event.party_id) if event.party_id else None
     if party:
@@ -42,6 +52,11 @@ def build_context(event: AgentEvent, store) -> str:
                 f"- [{r.channel.value} {r.received_at:%d %b}] {(r.text or '')[:200]}" for r in recent)))
     if event.enquiry_id:
         lines.append(f"ENQUIRY ID: {event.enquiry_id}")
+    if resolution is None:
+        resolution = owner_resolution(event, store)
+    if resolution is not None:
+        from agent.enquiry_resolution import context_lines
+        lines += context_lines(store, resolution)
     if event.approval_id:
         lines.append(f"APPROVAL ID: {event.approval_id}")
     if event.raw_input_id:

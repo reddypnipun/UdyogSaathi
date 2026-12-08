@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { CheckCircle2, XCircle } from "lucide-react";
+import { AlertsCard } from "@/components/rates/alerts-card";
 import { MarketCard } from "@/components/rates/market-card";
 import { RateTable, rateStatus } from "@/components/rates/rate-table";
 import { Empty, ErrorNote, Loading } from "@/components/state";
@@ -17,7 +18,7 @@ function landedKey(r: RateRow): number {
 }
 
 export default function RatesPage() {
-  const rates = usePoll(() => api.get<RateRow[]>("/rates?include_unconfirmed=true"), 5000);
+  const rates = usePoll(() => api.get<RateRow[]>("/rates?include_unconfirmed=true&include_rejected=true"), 5000);
   const [parties, setParties] = useState<Record<string, Party>>({});
   const [confirmed, setConfirmed] = useState<Set<string>>(new Set()); // optimistic
   const [confirming, setConfirming] = useState<Set<string>>(new Set());
@@ -72,9 +73,11 @@ export default function RatesPage() {
       <div>
         <h1 className="text-3xl font-bold">Rate book</h1>
         <p className="text-muted-foreground">
-          Every supplier rate the agent has filed, cheapest landed cost first. Only confirmed rates are used for quotes.
+          Every supplier rate the agent has filed, cheapest landed cost first. Only confirmed rates are used for quotes; rejected ones never are.
         </p>
       </div>
+
+      <AlertsCard />
 
       <MarketCard />
 
@@ -105,7 +108,7 @@ export default function RatesPage() {
 function replacedIds(rates: RateRow[]): Set<string> {
   const latest = new Map<string, RateRow>();
   for (const r of rates) {
-    if (!r.confirmed_by_owner || !r.quoted_on) continue;
+    if (!r.confirmed_by_owner || r.rejected_by_owner || !r.quoted_on) continue; // a rejected rate never replaces an older one
     const k = `${r.party_id}|${r.material.toLowerCase()}`;
     const cur = latest.get(k);
     if (!cur || r.quoted_on >= (cur.quoted_on ?? "")) latest.set(k, r);
@@ -113,7 +116,7 @@ function replacedIds(rates: RateRow[]): Set<string> {
   const out = new Set<string>();
   for (const r of rates) {
     const cur = latest.get(`${r.party_id}|${r.material.toLowerCase()}`);
-    if (r.confirmed_by_owner && cur && cur.id !== r.id) out.add(r.id);
+    if (r.confirmed_by_owner && !r.rejected_by_owner && cur && cur.id !== r.id) out.add(r.id);
   }
   return out;
 }

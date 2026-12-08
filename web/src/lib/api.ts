@@ -6,8 +6,9 @@ import approvalsMock from "../../mock/approvals.json";
 import enquiryResultMock from "../../mock/enquiry_result.json";
 import ratesMock from "../../mock/rates.json";
 import runStepsMock from "../../mock/run_steps.json";
-import { mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
-import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, RateRow } from "./types";
+import { mockAlerts, mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
+import { MockSimError, type MockWorld, mockDecide, mockSimulateButton, mockSimulateMessage } from "./mock-simulate";
+import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, QuoteRow, RateRow } from "./types";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "1";
@@ -53,11 +54,28 @@ export const api = {
 };
 
 // ---------------- mock mode
-// Approvals live in memory so Approve / Reject visibly removes the card until the page reloads.
-let mockApprovals: ApprovalRequest[] = structuredClone(approvalsMock) as ApprovalRequest[];
-// Rates too, so Confirm visibly flips the status pill.
-let mockRates: RateRow[] = [...(structuredClone(ratesMock) as RateRow[]), ...structuredClone(mockUnconfirmedRates)];
-const allMockSteps: AgentStep[] = [...(runStepsMock as AgentStep[]), ...mockExtraSteps];
+// Everything the mocks can change lives in memory (reload the page to reset): Approve / Reject removes the card,
+// Confirm flips the rate's pill, and the Simulate box adds runs, steps and owner messages (mock-simulate.ts).
+const MOCK_OWNER_PHONE = process.env.NEXT_PUBLIC_SIM_OWNER_PHONE || "owner";
+const world: MockWorld = {
+  runs: structuredClone(mockRuns),
+  steps: [...(structuredClone(runStepsMock) as AgentStep[]), ...structuredClone(mockExtraSteps)],
+  outbox: [...mockOutbox],
+  sim: [],
+  ownerPhone: MOCK_OWNER_PHONE,
+  approvals: structuredClone(approvalsMock) as ApprovalRequest[],
+  rates: [...(structuredClone(ratesMock) as RateRow[]), ...structuredClone(mockUnconfirmedRates)],
+};
+
+// The thrown MockSimError becomes the API error the screens handle.
+function sim<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof MockSimError) throw new ApiError(e.status, e.message);
+    throw e;
+  }
+}
 
 function delay(ms: number) {
   return new Promise((r) => setTimeout(r, ms));
@@ -77,41 +95,74 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
 
   if (method === "GET") {
     if (p === "/health") return { ok: true, time: new Date().toISOString() } as T;
-    if (p === "/runs") return mockRuns as T;
-    if ((m = p.match(/^\/runs\/([^/]+)\/steps$/))) return allMockSteps.filter((s) => s.run_id === m![1]) as T;
+    if (p === "/runs") return structuredClone(world.runs) as T;
+    if ((m = p.match(/^\/runs\/([^/]+)\/steps$/))) return world.steps.filter((s) => s.run_id === m![1]) as T;
     if (p === "/approvals") {
       const status = url.searchParams.get("status") ?? "pending";
-      return mockApprovals.filter((a) => a.status === status) as T;
+      return world.approvals.filter((a) => a.status === status) as T;
     }
-    if (p === "/owner/outbox") return mockOutbox as T;
+    if (p === "/owner/outbox") return [...world.outbox] as T;
+    if (p === "/simulate/outbox") return structuredClone(world.sim) as T;
+    if (p === "/quotes") {
+      // Like the API: one row per send_quote approval; "sent" only when WhatsApp accepted it (never on mocks).
+      return world.approvals
+        .filter((a) => a.action === "send_quote")
+        .map((a): QuoteRow => ({
+          id: a.id,
+          enquiry_id: String(a.args.enquiry_id ?? ""),
+          buyer_id: a.to_party_id ?? null,
+          price_per_piece: String(a.args.price_per_piece ?? ""),
+          qty: 500,
+          basis: "ex_works",
+          valid_until: String(a.args.valid_until ?? ""),
+          status: a.status === "pending" ? "pending_approval" : a.status === "rejected" ? "rejected" : "approved",
+          approval_id: a.id,
+          delivery_status: a.delivery_status ?? null,
+          delivery_message_id: a.delivery_message_id ?? null,
+          delivery_error: a.delivery_error ?? null,
+        })) as T;
+    }
     if (p === "/rates") {
       const withUnconfirmed = url.searchParams.get("include_unconfirmed") !== "false";
-      return mockRates.filter((r) => withUnconfirmed || r.confirmed_by_owner) as T;
+      const withRejected = url.searchParams.get("include_rejected") === "true"; // the API hides rejected rates by default
+      return world.rates.filter((r) => (withUnconfirmed || r.confirmed_by_owner) && (withRejected || !r.rejected_by_owner)) as T;
     }
     if (p === "/market") {
       if (process.env.NEXT_PUBLIC_MOCK_MARKET_DOWN === "1") throw new ApiError(503, "market benchmark unavailable");
       return mockMarket as T;
     }
     if (p === "/parties") return mockParties as T;
-    if (/^\/enquiries\/[^/]+\/result$/.test(p)) return enquiryResultMock as T;
+    if (p === "/alerts") return mockAlerts as T;
+    if ((m = p.match(/^\/enquiries\/([^/]+)\/result$/))) {
+      // Like the API: 409 while not costed, 404 for an unknown id. Mock ids: enq_demo (costed), enq_pending (not yet).
+      // (GET /enquiries and /price are in mock-costing.ts.)
+      if (m[1] === enquiryResultMock.enquiry_id) return enquiryResultMock as T;
+      if (m[1] === "enq_pending") throw new ApiError(409, "not costed yet");
+      throw new ApiError(404, "unknown enquiry");
+    }
   }
 
   if (method === "POST" && (m = p.match(/^\/approvals\/([^/]+)\/decide$/))) {
+    // Mocks never send: an approval answers like the API with WHATSAPP_DRY_RUN=1.
     const { approved, note } = (body ?? {}) as { approved: boolean; note?: string };
-    const a = mockApprovals.find((x) => x.id === m![1]);
-    if (!a || a.status !== "pending") throw new ApiError(409, "not pending");
-    const status = approved ? "approved" : "rejected";
-    mockApprovals = mockApprovals.map((x) =>
-      x.id === a.id ? { ...x, status, owner_note: note ?? null, decided_by: "owner_dashboard" } : x
-    );
-    return { ok: true, status, sent: approved ? { mock: true } : null } satisfies DecideOut as T;
+    const id = m[1];
+    return sim(() => mockDecide(world, id, approved, note ?? null, "owner_dashboard")) satisfies DecideOut as T;
   }
 
   if (method === "POST" && (m = p.match(/^\/rates\/([^/]+)\/confirm$/))) {
-    const r = mockRates.find((x) => x.id === m![1]);
+    const r = world.rates.find((x) => x.id === m![1]);
     if (!r) throw new ApiError(404, "Not Found");
-    mockRates = mockRates.map((x) => (x.id === r.id ? { ...x, confirmed_by_owner: true } : x));
+    if (r.rejected_by_owner) throw new ApiError(409, "rate was rejected by the owner and cannot be confirmed");
+    world.rates = world.rates.map((x) => (x.id === r.id ? { ...x, confirmed_by_owner: true } : x));
     return { ok: true } satisfies ConfirmOut as T;
+  }
+
+  // Simulate box (Y4.1): scripted runs on mocks; the real API runs the agent.
+  if (method === "POST" && p === "/simulate/message") {
+    return mockSimulateMessage(world, (body ?? {}) as Parameters<typeof mockSimulateMessage>[1], MOCK_OWNER_PHONE) as T;
+  }
+  if (method === "POST" && p === "/simulate/button") {
+    return sim(() => mockSimulateButton(world, (body ?? {}) as { from_phone?: string; button_id?: string })) as T;
   }
 
   throw new ApiError(501, `No mock for ${method} ${p}. Turn mocks off (NEXT_PUBLIC_USE_MOCKS=0) to use the API.`);

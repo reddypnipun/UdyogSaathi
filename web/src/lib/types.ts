@@ -61,7 +61,12 @@ export interface AgentRun {
 export type ApprovalAction = "send_quote" | "send_message" | "request_rates" | "award_order";
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 
-// GET /approvals?status=pending  (mock: web/mock/approvals.json)
+// T3.4 delivery record of an approval (docs/CONTRACTS.md section 4). null = no record (pending, an owner rejection,
+// or an approval decided before T3.4: never "sent"). accepted = WhatsApp took it (not proof of delivery);
+// dry_run = simulated, nothing went out; sending = the one send was claimed and its outcome is not known.
+export type DeliveryStatus = "not_attempted" | "sending" | "dry_run" | "accepted" | "failed" | "unknown" | "refused";
+
+// GET /approvals?status=pending|approved|rejected  (oldest first; mock: web/mock/approvals.json)
 export interface ApprovalRequest {
   id: string;
   run_id: string;
@@ -74,6 +79,11 @@ export interface ApprovalRequest {
   decided_at?: IsoDateTime | null;
   decided_by?: string | null;
   owner_note?: string | null;
+  // Read-only, filled by the API (T3.4). Optional only because web/mock/approvals.json predates them.
+  delivery_status?: DeliveryStatus | null;
+  delivery_message_id?: string | null;
+  delivery_error?: string | null;
+  delivery_updated_at?: IsoDateTime | null;
 }
 
 // POST /approvals/{id}/decide
@@ -81,10 +91,63 @@ export interface DecideIn {
   approved: boolean;
   note?: string | null;
 }
+// sent: null = nothing sent (rejected, or no recipient on file). {dry_run: true} = WHATSAPP_DRY_RUN=1, nothing
+// really went out. {status: "sent", message_id} = WhatsApp accepted it (not proof the buyer got it).
+export type SentInfo = { dry_run: true } | { status: "sent"; message_id?: string | null } | null;
 export interface DecideOut {
   ok: boolean;
   status: ApprovalStatus;
-  sent: unknown;
+  sent: SentInfo | { [k: string]: unknown };
+}
+
+export const isDryRun = (sent: DecideOut["sent"] | undefined) =>
+  sent != null && (sent as { dry_run?: unknown }).dry_run === true;
+export const isAccepted = (sent: DecideOut["sent"] | undefined) =>
+  sent != null && (sent as { status?: unknown }).status === "sent";
+
+// GET /quotes (T3.4): derived from send_quote approvals and their delivery records, oldest first. id = approval id.
+// "sent" ONLY when WhatsApp accepted it; a dry run is "approved" with delivery_status "dry_run".
+export type QuoteStatus = "draft" | "pending_approval" | "approved" | "sent" | "rejected" | "expired";
+export interface QuoteRow {
+  id: string;
+  enquiry_id: string;
+  buyer_id?: string | null;
+  price_per_piece: Money;
+  qty: number;
+  basis: Basis;
+  valid_until: IsoDate;
+  status: QuoteStatus;
+  approval_id?: string | null;
+  delivery_status: DeliveryStatus | null;
+  delivery_message_id: string | null;
+  delivery_error: string | null;
+}
+
+// ---------------- simulation (T4.1). Every /simulate route is 404 unless the API has SIMULATE_ENABLED=1 and dry run.
+// GET /simulate/outbox: what the app would have sent on WhatsApp (dry-run sends only, oldest first, at most 200).
+// `to` is masked like "******0099". In memory on the API: a restart empties it.
+export interface SimOutboxButton {
+  id: string; // confirm_rate:<id> | reject_rate:<id> | approve:<id> | reject:<id>
+  title: string;
+}
+export interface SimOutboxMessage {
+  seq: number;
+  at: IsoDateTime;
+  to: string;
+  kind: "text" | "buttons";
+  body: string;
+  buttons: SimOutboxButton[];
+}
+// POST /simulate/button 200: a rate button -> {ok, button, outcome}; an approval button -> {ok, button, status, sent}.
+// Errors: 403 not the owner, 404 unknown rate (or simulation off), 409 conflict / not pending, 422 unsupported or
+// refused, 502 approved but not sent (no automatic resend).
+export type RateOutcome = "confirmed" | "rejected" | "already_confirmed" | "already_rejected";
+export interface SimButtonOut {
+  ok: boolean;
+  button: string;
+  outcome?: RateOutcome;
+  status?: ApprovalStatus;
+  sent?: DecideOut["sent"];
 }
 
 // ---------------- rate book  (mock: web/mock/rates.json)
@@ -102,6 +165,7 @@ export interface RateRow {
   quoted_on?: IsoDate; // in the live Rate (shared/models.py); not in web/mock/rates.json
   valid_until: IsoDate;
   confirmed_by_owner: boolean;
+  rejected_by_owner?: boolean; // Tarang's change (approved by Nipun): a rejected rate can never be confirmed or used
   reliability?: Money | null;
   stale?: boolean;
 }
@@ -166,6 +230,21 @@ export interface EnquiryIn {
   freight_payer: "seller" | "buyer";
   buyer_price?: Money | null;
 }
+// GET /enquiries (T3.3): stored enquiries, newest first
+export interface Enquiry {
+  id: string;
+  buyer_id: string | null;
+  product: string;
+  qty: number;
+  spec?: string | null;
+  deadline?: IsoDate | null;
+  place?: string | null;
+  freight_payer: "seller" | "buyer";
+  outbound_freight_per_piece?: Money | null;
+  buyer_price?: Money | null;
+  created_at: IsoDateTime;
+}
+
 export interface EnquiryCreated {
   enquiry_id: string;
   run_id: string | null;
@@ -181,7 +260,19 @@ export interface Settings {
   buffer_verbal_freight: Money;
   draft_wastage: Money;
   cost_of_money: Money;
-  owner_phone: string;
+  price_move_threshold_pct?: Money; // T3.5: a month-on-month average move at or above this is an alert (0.05 = 5%)
+  owner_phone: string; // masked by the API (e.g. "******0021"); read-only, never sent back in PUT /settings
+}
+
+// GET /alerts?material= (T3.5): oldest first. stale_rate: a confirmed rate past its validity; price_move: the monthly
+// average moved at least price_move_threshold_pct. The message is written by the API; the screen shows it as is.
+export type AlertKind = "price_move" | "stale_rate" | "guardrail" | "info";
+export interface Alert {
+  id: string; // "stale_rate:<rate id>" | "price_move:<material>:<YYYY-MM>"
+  kind: AlertKind;
+  message: string;
+  created_at: IsoDateTime;
+  seen: boolean;
 }
 
 // GET /owner/outbox -> string[]
