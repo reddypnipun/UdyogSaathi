@@ -60,14 +60,24 @@ def test_model_price_that_is_not_the_suggested_is_replaced_by_it():
     notes = []
     out = set_quote_price("draft_quote", q(eid, "120"), s, OwnerPrice(), notes)
     assert out.price_per_piece == price(r, "suggested") and out.enquiry_id == eid
-    assert notes == [f"[G14] price 120 replaced by the suggested price {price(r, 'suggested')}: "
+    assert notes == [f"[G14] price 120 replaced by {price(r, 'suggested')}, the suggested price: "
                      "only the owner can name another price"]
+
+
+def test_with_one_owner_price_a_different_model_price_becomes_the_owners():
+    s, eid, r = costed_store()
+    for asked in ("125", str(price(r, "suggested")), "120"):  # any other price, the suggested one included
+        notes = []
+        out = set_quote_price("draft_quote", q(eid, asked), s, OwnerPrice([D("130")]), notes)
+        assert out.price_per_piece == D("130") and out.enquiry_id == eid
+        assert notes == [f"[G14] price {asked} replaced by 130, the price the owner named in their message"]
 
 
 def test_suggested_price_and_owner_price_are_kept():
     s, eid, r = costed_store()
     sug = str(price(r, "suggested"))
-    for asked, owner in ((sug, OwnerPrice()), (sug + "0", OwnerPrice()), ("130", OwnerPrice([D("130")]))):
+    for asked, owner in ((sug, OwnerPrice()), (sug + "0", OwnerPrice()), ("130", OwnerPrice([D("130")])),
+                         ("130.00", OwnerPrice([D("130")]))):
         args, notes = q(eid, asked, valid_days=5), []
         assert set_quote_price("draft_quote", args, s, owner, notes) is args and notes == []
 
@@ -212,3 +222,19 @@ def test_a_price_the_owner_did_not_name_is_replaced_even_in_an_owner_message():
     s, r, run = owner_quote_run("Pune Auto ka quote bana do", "121")
     (a,) = [x for x in s.approvals.values() if x.action == "send_quote"]
     assert a.args["price_per_piece"] == str(price(r, "suggested"))
+
+
+def test_owner_price_replaces_a_different_model_price_through_the_loop():
+    s, eid, r = costed_store()
+    res = owner_draft(s, {"enquiry_id": eid, "price_per_piece": "121"}, text="Pune Auto ko 130 pe quote bhejo")
+    (a,) = [x for x in s.approvals.values() if x.action == "send_quote"]
+    assert a.args["price_per_piece"] == "130" and "Rs 130" in a.preview_text
+    assert res.payload["price_set"] == "[G14] price 121 replaced by 130, the price the owner named in their message"
+
+
+def test_owner_price_below_the_floor_replaces_the_model_price_and_G5_refuses_it():
+    s, eid, r = costed_store()
+    res = owner_draft(s, {"enquiry_id": eid, "price_per_piece": str(price(r, "suggested"))}, text="quote 110")
+    assert D("110") < r.walk_away
+    assert res.payload["error"].startswith("[G5]")  # the model's suggested price became 110, and G5 refused it
+    assert not [a for a in s.approvals.values() if a.action == "send_quote"]

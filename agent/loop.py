@@ -111,8 +111,10 @@ def set_quote_price(name: str, args, store, owner: OwnerPrice, notes: list[str])
       - a price that is not a positive amount (0, negative) is refused, never replaced;
       - the owner named several prices in this message ("110 ya 118"): refused, the owner is asked which one;
       - the enquiry is not costed (unknown id included): unchanged, draft_quote itself refuses it;
-      - the engine's suggested price, or the one price the owner named: kept;
-      - any other price: replaced by the suggested price, and the change is added to `notes` for the trace.
+      - the owner named exactly one price: that price is drafted; a different price from the model (the suggested
+        one included) is replaced by the owner's price;
+      - no owner price: the engine's suggested price is drafted; any other price is replaced by it.
+    A replacement is added to `notes` for the trace.
     The floor check (G5, in draft_quote) still applies to the price that is drafted.
     Found live: the agent drafted at 120, the buyer's price, instead of the suggested 126.73."""
     if name != "draft_quote":
@@ -127,11 +129,16 @@ def set_quote_price(name: str, args, store, owner: OwnerPrice, notes: list[str])
                                           "to quote. Nothing was drafted")
     result = store.get_result(args.enquiry_id)
     suggested = next((pp.price for pp in result.price_points if pp.name == "suggested"), None) if result else None
-    if suggested is None or asked == suggested or (owner.price is not None and asked == owner.price):
+    if suggested is None:
         return args
-    notes.append(f"[G14] price {asked} replaced by the suggested price {suggested}: "
-                 "only the owner can name another price")
-    return args.model_copy(update={"price_per_piece": suggested})
+    if owner.price is not None:
+        target, why = owner.price, "the price the owner named in their message"
+    else:
+        target, why = suggested, "the suggested price: only the owner can name another price"
+    if asked == target:
+        return args
+    notes.append(f"[G14] price {asked} replaced by {target}, {why}")
+    return args.model_copy(update={"price_per_piece": target})
 
 
 def owner_price_line(owner: OwnerPrice) -> str:

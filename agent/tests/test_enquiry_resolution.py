@@ -215,15 +215,15 @@ def test_buyer_run_may_cost_the_enquiry_it_created():
     assert not blocks(s, "G15") and s.get_result(new) is not None
 
 
-def test_resolved_enquiry_still_drafts_at_the_suggested_price_G14():
-    """G15 + G14 together: "quote 110" resolves Pune Auto; a price the owner did not name becomes the suggested one."""
+def test_resolved_enquiry_drafts_at_the_owners_price_and_G5_refuses_110():
+    """G15 + G14 + G5: "quote 110" resolves Pune Auto; a different model price becomes the owner's 110, which is
+    below the floor, so nothing is drafted."""
     s = store(PUNE)
     worked_on(s, "enq_10")
     llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_10"}},
-                   {"tool": "notify_owner", "input": {"text": "Pune Auto Components: 110 is red. Drafting at the "
-                                                              "suggested price."}},
-                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_10", "price_per_piece": "135"}}])
-    run = run_agent(owner("quote 110"), s, llm, build_registry())
-    suggested = next(pp.price for pp in s.get_result("enq_10").price_points if pp.name == "suggested")
-    (a,) = s.approvals.values()
-    assert run.status == "waiting_approval" and D(a.args["price_per_piece"]) == suggested and not blocks(s, "G15")
+                   {"tool": "notify_owner", "input": {"text": "Pune Auto Components: 110 is red."}},
+                   {"tool": "draft_quote", "input": {"enquiry_id": "enq_10", "price_per_piece": "135"}},
+                   {"text": "refused"}])
+    run_agent(owner("quote 110"), s, llm, build_registry())
+    (res,) = [st for st in s.steps if st.type == StepType.tool_result and st.name == "draft_quote"]
+    assert res.payload["error"].startswith("[G5]") and not blocks(s, "G15") and s.approvals == {}
