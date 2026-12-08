@@ -1,6 +1,6 @@
 # Nipun: progress
 
-Plan: `docs/plan/Nipun.md`. Last updated: by Claude (session 4, on Nipun's Windows PC). All code tasks for Days 1-4 are done; what is left needs
+Plan: `docs/plan/Nipun.md`. Last updated: 2026-12-08 by Claude (session 9, on Nipun's Windows PC). All code tasks for Days 1-4 are done; what is left needs
 people and is listed step by step in `docs/RUNBOOK_NIPUN.md`.
 Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an account), TODO.
 
@@ -116,14 +116,24 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 - Nothing. Every remaining item needs a person; see `docs/RUNBOOK_NIPUN.md`.
 
 ## Blocked (needs a person, data or an account)
-- **Pallavi, demo blocker:** voice-note rates come out firm (`is_written=true`), so the demo shows green instead of
-  amber. Fix in `agent/tools/read_tools.py` `extract_quote`: force `is_written=False` for voice notes.
-- **Pallavi:** owner context has no open enquiries, so "Pune Auto ko 110" needs the enquiry id. FakeLLM has no script
-  for `enquiry_created`.
-- **Tarang:** re-cost stored results on `PUT /settings`; AgentRun stays `waiting_approval` after approve;
-  `/enquiries/{id}/result` falls back to the mock; no `GET /enquiries` list route.
-- **Priyanshu:** switch her temporary mocks to the new `web/mock` files; PR #16 waits for review.
-- **Nipun:** tag `contracts-v1` after merge; write the deck's ask; real-WhatsApp run; rehearsals.
+- **Checked 2026-12-08 (session 9) against `main` at d68b32c: the teammate items listed here on Dec 6 are all done.**
+  Pallavi: voice notes are never firm (`read_tools.is_written` from the RawInput channel); owner messages get the open
+  enquiries and the enquiry is resolved in code (`agent/enquiry_resolution.py`, G15, PR #36). Tarang: `PUT /settings`
+  re-costs every costed enquiry first (`recost_enquiries`, `save_settings_and_results`); a run leaves
+  `waiting_approval` when its approvals settle (T3.4, PR #32); `/enquiries/{id}/result` answers 404/409, never a
+  stand-in, and the web has no mock fallback outside mock mode; `GET /enquiries` exists.
+  `nipun/docs-sync-dec6` and `nipun/fx-frankfurter` are merged.
+- **Done by me on branch `nipun/finish-blocked-dec8` (teammates to review):** the API's FakeLLM (`USE_FAKE_LLM=1`)
+  now costs a dashboard enquiry offline (`api/deps.py` OfflineLLM: `enquiry_created` -> `cost_enquiry` only, never
+  drafts; test `api/tests/test_offline_enquiry.py`). `scripts/offline_demo.py` sets the demo UNIT_NAME when it is not
+  in the environment, so beat 3 again ends with a pending quote approval (test `agent/tests/test_offline_demo.py`).
+  Tests: 1709 passed, 5 skipped.
+- **Pallavi, review:** branch `pallavi/P4-tarang-fixes` (G14, quote drafted at the suggested price) is not merged;
+  Priyanshu's demo script assumes Rs 120 until it is.
+- **Nipun, contract decision:** "We pay freight" enquiries need POST /enquiries to take our outbound freight per piece
+  (Priyanshu's form is blocked on it). Contract change: decide, then a `contract` PR.
+- **Priyanshu:** switch mock mode to the approved `web/mock` files (after the demo).
+- **Nipun:** tag `contracts-v1`; write the deck's last-slide ask; real-WhatsApp run; rehearsals.
 - **N1.1 Kickoff** - the meeting needs the whole team; run it from `docs/KICKOFF.md`.
 - **N1.2 rest** - Teammates added: Tarang (Tarang-Nanwatkar) accepted; Pallavi (pallaviGitt053) and Priyanshu
   (priyanshu-1010101) invites pending. Each teammate clones and runs `pytest -q agent api`.
@@ -148,5 +158,5 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
 4. Follow `docs/RUNBOOK_NIPUN.md` day by day.
 
 ## How to check it works
-- `pytest -q agent api engine` -> 185 passed, 0 failed (session 6, Windows).
+- `pytest -q agent api engine` -> 1709 passed, 5 skipped (session 9, 2026-12-08, Windows).
 - `python -m scripts.offline_demo` runs end to end: costing, G1 block, approval request.

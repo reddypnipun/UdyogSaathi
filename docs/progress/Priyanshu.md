@@ -93,7 +93,7 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
 ## Blocked (needs a person, data or an account)
 - GET /market: without COMMODITY_PRICE_API_KEY the API answers 503 and the card hides. Real numbers need Tarang's
   key in `.env` (T2.5).
-- Tarang/Pallavi: with USE_FAKE_LLM=1 the API's FakeLLM has no script (`api/deps.py`), so an enquiry from the
+- (Fixed on `nipun/finish-blocked-dec8`, 2026-12-08: OfflineLLM costs it.) Tarang/Pallavi: with USE_FAKE_LLM=1 the API's FakeLLM had no script (`api/deps.py`), so an enquiry from the
   dashboard is never costed offline. With Gemini the agent calls cost_enquiry; a scripted FakeLLM turn for
   enquiry_created would make the offline demo work.
 - Tarang: GET /rates could send a `replaced` flag (engine latest_per_supplier) so the Rate book does not repeat

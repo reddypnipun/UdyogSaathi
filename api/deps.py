@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import threading
-from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -118,10 +117,35 @@ def _real_llm():
                                f"({type(e).__name__}).") from None
 
 
+def _offline_llm_class():
+    from agent.llm import FakeLLM, LLMTurn
+
+    class OfflineLLM(FakeLLM):
+        """USE_FAKE_LLM=1 for the API (offline dashboard work): stateless, so one instance serves every run.
+        enquiry_created -> call cost_enquiry once (the engine computes everything, law 1), then end the turn;
+        any other event -> end the turn at once, as the empty FakeLLM did. Never drafts or sends anything."""
+
+        def __init__(self):
+            super().__init__([])
+
+        def chat(self, system, messages, tools):
+            self.calls.append({"messages": messages, "tools": [t["name"] for t in tools]})
+            first = messages[0]["content"] if messages and isinstance(messages[0].get("content"), str) else ""
+            eid = next((ln.split(":", 1)[1].strip() for ln in first.splitlines() if ln.startswith("ENQUIRY ID:")),
+                       None)
+            if (len(messages) == 1 and first.startswith("EVENT: enquiry_created") and eid
+                    and "cost_enquiry" in self.calls[-1]["tools"]):
+                use = {"id": "toolu_offline_cost", "name": "cost_enquiry", "input": {"enquiry_id": eid}}
+                return LLMTurn("tool_use", [{"type": "tool_use", **use}], "", [use])
+            text = "Costed offline (no AI model): open the costing on the dashboard." if eid else "done"
+            return LLMTurn("end_turn", [{"type": "text", "text": text}], text)
+
+    return OfflineLLM
+
+
 @lru_cache
 def _fake_llm():
-    from agent.llm import FakeLLM
-    return FakeLLM([])  # scripted demo lives in scripts/offline_demo.py
+    return _offline_llm_class()()  # the full scripted demo lives in scripts/offline_demo.py
 
 
 def get_llm():
