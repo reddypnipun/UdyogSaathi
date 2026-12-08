@@ -16,7 +16,8 @@ import json
 from pathlib import Path
 
 from agent import guardrails
-from agent.memory import build_context
+from agent.enquiry_resolution import allowed_enquiry_ids, leaked_ids
+from agent.memory import build_context, owner_resolution
 from agent.registry import ToolContext, ToolRegistry
 from agent.store import now
 from shared.models import AgentEvent, AgentRun, AgentStep, StepType, ToolResult
@@ -94,6 +95,24 @@ def check_owner_told(name: str, notified: bool) -> guardrails.Block | None:
                                    "the suggested price and the main reason, then draft_quote")
 
 
+def check_enquiry_scope(name: str, args: dict, allowed: set[str] | None, resolution,
+                        store) -> guardrails.Block | None:
+    """G15: an enquiry tool may only use an enquiry this run may see. Owner message: the one resolved in code
+    (enquiry_resolution), an id the owner typed, or one created in this run; when several fit, the owner must say
+    which (never the newest by default). Buyer message: only that buyer's own enquiries (role isolation).
+    While several enquiries fit, a message to the owner must not show internal enquiry ids. An id that names no
+    enquiry is left to the tool (it answers "not found" and reveals nothing)."""
+    if name == "notify_owner" and leaked_ids(args.get("text"), resolution):
+        return guardrails.Block("G15", "name the enquiries by buyer, product and quantity, not by internal ID")
+    eid = args.get("enquiry_id")
+    if allowed is None or eid is None or eid in allowed or store.get_enquiry(str(eid)) is None:
+        return None
+    if resolution is not None and resolution.status == "ambiguous":
+        return guardrails.Block("G15", "several open enquiries fit; ask the owner which one (buyer, product, "
+                                       "quantity) before using any")
+    return guardrails.Block("G15", "this enquiry is not the one this message refers to; do not use it")
+
+
 def llm_error_summary(e: Exception) -> str:
     """Trace line for a failed Gemini call: type and HTTP status (google-genai APIError.code), never the message
     (it can echo request content). Found live: ServerError alone did not say 504 timeout vs 503 overload."""
@@ -155,7 +174,15 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         seen |= guardrails.numbers_in(event.text)  # numbers the sender said may be repeated back
     ctx = ToolContext(run_id=run.id, event=event, store=store, llm=llm,
                       settings=store.settings(), seen_numbers=seen)
-    messages: list[dict] = [{"role": "user", "content": build_context(event, store)}]
+    resolution = owner_resolution(event, store)  # owner messages only: which enquiry they mean (code, not LLM)
+    allowed_enquiries = allowed_enquiry_ids(store, event, party.type.value if party else None, resolution)
+    if resolution is not None:
+        step(StepType.tool_result, f"enquiry resolution: {resolution.status} ({resolution.source})",
+             name="resolve_enquiry", payload={"status": resolution.status, "source": resolution.source,
+                                              "candidates": [e.id for e in resolution.candidates]})
+        for e in resolution.candidates:  # quantities shown in the context may be said back to the owner (G6)
+            seen |= guardrails.numbers_in(str(e.qty))
+    messages: list[dict] = [{"role": "user", "content": build_context(event, store, resolution)}]
 
     transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
     extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
@@ -201,6 +228,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                  name=use["name"], payload=payload)
             block = (guardrails.before_tool(use["name"], use["input"], allowed)
                      or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts))
+                     or check_enquiry_scope(use["name"], use["input"], allowed_enquiries, resolution, store)
                      or check_staged_draft(use["name"], use["input"], extracted)
                      or check_owner_told(use["name"], notified))
             if block:
@@ -216,6 +244,9 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                         enquiry_drafts.append(res.data)
                     if use["name"] == "notify_owner":
                         notified = True
+                    if (use["name"] == "create_enquiry" and allowed_enquiries is not None
+                            and isinstance(res.data, dict) and res.data.get("enquiry_id")):
+                        allowed_enquiries.add(res.data["enquiry_id"])  # made in this run: it may use it
                     if use["name"] == "transcribe_voice" and isinstance(res.data, dict) and res.data.get("transcript"):
                         transcripts.append(res.data["transcript"])
                 if res.error and res.error.startswith("[G"):
