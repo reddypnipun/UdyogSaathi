@@ -84,6 +84,8 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
   approvals_decided.png, costing_1.png, costing_2.png, enquiries.png, rates.png, settings.png, simulate.png.
 - DONE `docs/demo/DEMO_SCRIPT.md` finalised for Nipun (this branch): Enquiries-list fallback, the Rs 110 text the
   Simulate button sends, the drafted quote at Rs 120 (G14 not on `main`), screenshot point removed.
+- DONE Nipun confirmed the owner's Rs 110 words for scene 3: "Pune Auto ko 110 rupaye piece ka quote bhej do." (the
+  Simulate button's text).
 
 ## In progress
 - Y4.4 three clean runs and the backup video (with the team).
@@ -98,7 +100,6 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
   the rule.
 - Nipun: "We pay freight" enquiries are blocked on the form until POST /enquiries can take our freight per piece
   (contract change).
-- Nipun: confirm the owner's Rs 110 words (the Simulate button sends "Pune Auto ko 110 rupaye piece ka quote bhej do.").
 - Pallavi: G14 (draft the quote at the suggested price) is not on `main`; the demo script assumes Rs 120.
 
 ## Leftover cleanup
