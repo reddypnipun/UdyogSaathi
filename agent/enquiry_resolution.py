@@ -5,7 +5,8 @@ and the agent asked for an enquiry ID. Owner messages carry no party and no enqu
 go on. resolve_enquiry() finds the enquiry from, in order:
   1. enquiries referenced in the recent conversation (the last RECENT_RUNS agent runs: the owner was told about
      each of them), narrowed by any buyer name, product or quantity the message mentions;
-  2. open stored enquiries matched by the buyer name, product or quantity mentioned;
+  2. open stored enquiries matched by the buyer name, product or quantity mentioned (a quantity only when
+     agent/owner_price.py classifies the number as QUANTITY);
   3. with no mention and no recent enquiry: every open enquiry.
 One candidate: use it. Several: ask the owner, naming them by buyer, product and quantity (never an internal id),
 and never pick the newest. None: say so plainly.
@@ -83,15 +84,18 @@ def recent_enquiry_ids(store, limit: int = RECENT_RUNS) -> list[str]:
     return out
 
 
-def _mention_score(store, e: Enquiry, text: str) -> int:
-    words, numbers = _words(text), set(re.findall(r"\d+", text or ""))
+def _mention_score(store, e: Enquiry, text: str, qtys: set[int]) -> int:
+    """1 point each for the buyer's name, the product, and the quantity. The quantity counts only when the shared
+    classifier (agent/owner_price.py, also used by G14) calls the number a QUANTITY: "quote 110" never matches an
+    enquiry of 110 pieces."""
+    words = _words(text)
     buyer = store.get_party(e.buyer_id) if e.buyer_id else None
     score = 0
     if buyer and _key_words(buyer.name) & words:
         score += 1
     if _key_words(e.product) & words:
         score += 1
-    if str(e.qty) in numbers:
+    if e.qty in qtys:
         score += 1
     return score
 
@@ -107,7 +111,9 @@ def resolve_enquiry(store, text: Optional[str], role: str, party_id: Optional[st
         return Resolution("none", source="no open enquiry" + (" for the buyer named" if named_buyers else ""))
     by_id = {e.id: e for e in pool}
     recent = [by_id[i] for i in recent_enquiry_ids(store) if i in by_id]
-    scores = {e.id: _mention_score(store, e, text or "") for e in pool}
+    from agent.owner_price import quantities
+    qtys = quantities(text, [e.product for e in pool])
+    scores = {e.id: _mention_score(store, e, text or "", qtys) for e in pool}
     best = max(scores.values())
     if best > 0:
         named = [e for e in pool if scores[e.id] == best]

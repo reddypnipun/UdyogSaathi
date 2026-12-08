@@ -1,42 +1,53 @@
-"""Which selling price did the owner tell us to quote? Read in code, never by the model. OWNER: Pallavi.
+"""Numbers in an owner message: PRICE, QUANTITY or UNKNOWN. Read in code, never by the model. OWNER: Pallavi.
 
-G14 (agent/loop.py) lets draft_quote use a price other than the engine's suggested one only when the owner named
-it in their own message. Tarang's review: taking every number in the message is wrong. "Nashik 300 wala" is a
-quantity, "buyer ne 120 bola" is the buyer's price, "110 mat karo" says NOT 110.
+One classifier (classify_numbers) is shared by G14 (which price the owner told us to quote, agent/loop.py) and G15
+(which enquiry a message means by its quantity, agent/enquiry_resolution.py), so the two can never disagree about
+what a number is. Tarang's reviews: "Nashik 300 wala" is a quantity, "buyer ne 120 bola" is the buyer's price,
+"110 mat karo" says NOT 110, "quote 500 brackets" names no price, and "quote 110" must not pick an enquiry of 110.
 
-owner_price_instruction(text) returns the explicit selling-price instructions only:
-  - a price word before the number: quote / price / rate / Rs / ₹ / @ / at / daam / bhav / रेट / दाम / कीमत / भाव ...
-    ("quote 110", "price 118 rakho", "rate 120 per piece", "quote at Rs 118")
-  - or a price phrase after it: pe / par / पर (bhejo), per piece, /pc, rupaye, quote karo, rakho, bhejo, रखो, भेजो ...
-    ("110 pe bhejo", "118 rakho", "120 per piece", "110 पर भेजो")
-and never:
-  - a quantity: a number followed by pieces / pcs / nos / wala / kg / din / पीस / वाला ... ("500 pieces")
-  - a number in a clause that reports what the buyer said: buyer ne / buyer's / offered / bola / kaha / ने / बोला ...
-  - a negated number: English negation before it ("don't quote 110", "not 110"), Hindi after it ("110 mat karo",
-    "110 nahi", "110 मत करो")
-Numbers joined by "ya" / "or" / "या" share a price word ("110 ya 118 pe bhejo": both are candidates).
-One candidate: that is the owner's price. Several: ambiguous, the owner is asked; nothing is guessed.
+Each number, in order:
+  PRICE     a price marker right before it (at, @, rs, ₹, rate, price, daam, रेट, दाम ...), or right after it
+            (rupaye, rupees, rs, ₹, /-, per piece, /pc, each, "ka piece", pe/par + bhejo/quote/rakho, rakho, रुपये,
+            प्रति, पर भेजो, रखो ...)
+  QUANTITY  a unit or product word right after it (pieces, pcs, nos, nag, wala, kg, brackets, plates, पीस, वाला, or
+            any word of a product in the stored enquiries; material words like "MS" may sit in between), or
+            "qty N" / "x N"
+  PRICE     a bare "quote N" / "N quote" / "N pe quote" with no unit or product word after it
+  UNKNOWN   anything else ("10 din", "15 Dec", "118 bhejo"; "enq_10" is not a number at all)
+Numbers joined by ya / or / या take a PRICE or QUANTITY class from each other when they have none ("110 ya 118 pe
+bhejo": both are prices; "500 ya 600 pieces": both quantities).
+Every number also carries `negated` (English negation before it: "don't quote 110", "not 110"; Hindi after it,
+before the next number: "110 mat karo", "110 nahi") and `buyer_said` (its clause reports what the buyer said:
+"buyer ne 120 bola", "buyer's price is 120", "खरीदार ने 120 बोला").
+
+owner_price_instruction: the owner's price is the PRICE numbers that are neither negated nor buyer_said. One: that
+price. Several: ambiguous, the owner is asked. None: the suggested price is used.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Optional
+from typing import Iterable, Literal, Optional
 
-PRICE_BEFORE = {"quote", "quoted", "quoting", "price", "rate", "rs", "₹", "inr", "@", "at", "daam", "dam", "bhav",
-                "bhaav", "kimat", "keemat", "rupees", "rupaye", "rupay", "rupiya", "रेट", "दाम", "कीमत", "भाव", "कोट",
-                "रु", "रुपये", "रुपए", "प्राइस"}
-# a price word may sit up to this many tokens before the number ("quote at Rs 110": quote .. 110)
-BEFORE_WINDOW = 3
-PRICE_AFTER = {"pe", "par", "pr", "पर", "rupaye", "rupay", "rupees", "rupee", "rs", "₹", "रुपये", "रुपए",
-               "per", "प्रति", "quote", "rakho", "rakh", "rakhna", "rakhenge", "bhejo", "bhej", "bhejna", "bhejenge",
-               "send", "karo", "kar", "करो", "रखो", "भेजो", "कोट", "/-", "/pc", "/piece", "/pcs", "/nos", "/nag"}
-AFTER_WINDOW = 2
-QTY_AFTER = {"pieces", "piece", "pcs", "pc", "nos", "no", "nag", "units", "unit", "wala", "wale", "wali", "waala",
-             "वाला", "वाले", "वाली", "पीस", "नग", "kg", "kilo", "kgs", "ton", "tons", "tonne", "mt", "din", "days",
-             "day", "दिन", "hafte", "weeks", "week", "%", "percent", "km", "mm", "x"}
-QTY_BEFORE = {"qty", "quantity", "x", "nag"}
+Kind = Literal["PRICE", "QUANTITY", "UNKNOWN"]
+
+PRICE_BEFORE = {"at", "@", "rs", "₹", "inr", "rate", "price", "daam", "dam", "bhav", "bhaav", "kimat", "keemat",
+                "रेट", "दाम", "कीमत", "भाव", "रु", "प्राइस"}
+PRICE_AFTER = {"rupaye", "rupay", "rupiya", "rupees", "rupee", "rs", "₹", "रुपये", "रुपए", "रुपया", "/-", "each",
+               "rakho", "rakh", "rakhna", "रखो", "/pc", "/piece", "/pcs", "/nos", "/nag"}
+PER = {"per", "प्रति"}  # "120 per piece"
+PE = {"pe", "par", "pr", "पर"}  # "110 pe bhejo": a price only with a sending/quoting verb after it
+PE_VERBS = {"bhejo", "bhej", "bhejna", "bhejenge", "bhejdo", "quote", "send", "rakho", "rakh", "de", "do", "kar",
+            "karo", "भेजो", "भेज", "कोट", "रखो", "दो", "करो"}
+KA = {"ka", "ki", "का", "की"}  # "120 ka piece" = per piece
+QUOTE = {"quote", "quotation", "कोट", "कोटेशन"}
+UNITS = {"piece", "pieces", "pcs", "pc", "nos", "no", "nag", "unit", "units", "wala", "wale", "wali", "waala",
+         "kg", "kgs", "kilo", "ton", "tons", "tonne", "mt", "पीस", "नग", "वाला", "वाले", "वाली", "किलो", "टन"}
+PRODUCTS = {"bracket", "brackets", "plate", "plates", "frame", "frames", "angle", "angles", "channel", "channels",
+            "beam", "beams", "rod", "rods", "pipe", "pipes", "sheet", "sheets", "gate", "gates", "ब्रैकेट", "प्लेट"}
+MATERIAL = {"ms", "gi", "hr", "cr", "ss", "steel", "base", "mild", "एमएस", "स्टील", "बेस"}  # may sit before a product
+QTY_BEFORE = {"qty", "quantity", "x"}
 EN_NEG = {"don't", "dont", "do not", "not", "never", "no", "won't", "avoid"}
 HI_NEG = {"mat", "nahi", "nahin", "nai", "मत", "नहीं", "नही"}  # not "na": "bhej do na" is a filler
 NEG_WINDOW = 3
@@ -48,8 +59,16 @@ REPORT_WORDS = {"ne", "ka", "ki", "ke", "'s", "bola", "boli", "bole", "kaha", "k
 REPORT_VERBS = {"bola", "boli", "bole", "kaha", "kahi", "maanga", "manga", "offered", "said", "says", "बोला", "कहा",
                 "मांगा", "माँगा"}
 JOIN = {"ya", "or", "या", "/"}
-CLAUSE_WORDS = {"but", "lekin", "par,", "aur", "and", "phir", "then", "magar", "लेकिन", "और", "फिर", "मगर"}
+CLAUSE_WORDS = {"but", "lekin", "aur", "and", "phir", "then", "magar", "लेकिन", "और", "फिर", "मगर"}
 _NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+@dataclass
+class OwnerNumber:
+    value: Decimal  # as written: 110, not 1.1E+2 (== compares amounts)
+    kind: Kind
+    negated: bool = False
+    buyer_said: bool = False
 
 
 @dataclass
@@ -63,6 +82,21 @@ class OwnerPrice:
     @property
     def ambiguous(self) -> bool:
         return len(self.prices) > 1
+
+
+def stem(w: str) -> str:
+    return w[:-1] if len(w) > 4 and w.endswith("s") else w
+
+
+def product_words(products: Iterable[str]) -> set[str]:
+    """Words of stored product names that can follow a quantity ("steel bracket" -> bracket). Generic material words
+    are left out: "steel" alone after a number says nothing."""
+    out = set()
+    for p in products:
+        for w in re.findall(r"[^\W\d_]+", (p or "").lower()):
+            if len(w) >= 3 and w not in MATERIAL:
+                out.add(stem(w))
+    return out
 
 
 def _tokens(text: str) -> list[list[str]]:
@@ -109,43 +143,72 @@ def _is_number(tok: str) -> bool:
     return bool(_NUMBER.match(tok))
 
 
-def owner_price_instruction(text: Optional[str]) -> OwnerPrice:
-    out: list[Decimal] = []
+def _at(clause: list[str], i: int) -> str:
+    return clause[i] if 0 <= i < len(clause) else ""
+
+
+def _unit_after(clause: list[str], i: int, products: set[str]) -> bool:
+    """A unit or product word right after the number, material words ("MS", "base") allowed in between."""
+    j = i + 1
+    while _at(clause, j) in MATERIAL:
+        j += 1
+    w = _at(clause, j)
+    return bool(w) and (w in UNITS or w in PRODUCTS or stem(w) in products)
+
+
+def _kind(clause: list[str], i: int, products: set[str]) -> Kind:
+    prv, nxt, nxt2 = _at(clause, i - 1), _at(clause, i + 1), _at(clause, i + 2)
+    if prv in PRICE_BEFORE or prv in PER:
+        return "PRICE"  # "at 125", "rate 120", "Rs 110"
+    if nxt in PRICE_AFTER or (nxt in PER and nxt2) or (nxt in KA and nxt2 in UNITS):
+        return "PRICE"  # "125 rupaye", "120 per piece", "120/pc", "120 ka piece"
+    if nxt in PE and nxt2 in PE_VERBS:
+        return "PRICE"  # "110 pe bhejo", "110 pe quote karo", "110 पर भेजो"
+    if _unit_after(clause, i, products) or prv in QTY_BEFORE:
+        return "QUANTITY"  # "500 pieces", "500 MS brackets", "300 wala", "x 500"
+    if prv in QUOTE or nxt in QUOTE:
+        return "PRICE"  # bare "quote 110", "110 quote karo" (a product word after it made it a QUANTITY above)
+    return "UNKNOWN"
+
+
+def classify_numbers(text: Optional[str], products: Iterable[str] = ()) -> list[OwnerNumber]:
+    """Every number in the message with its class. `products`: product names of stored enquiries (their words count
+    as product words after a quantity)."""
+    words = product_words(products)
+    out: list[OwnerNumber] = []
     for clause in _tokens(text or ""):
-        if _reports_buyer(clause):
-            continue
+        buyer_said = _reports_buyer(clause)
         idx = [i for i, t in enumerate(clause) if _is_number(t)]
-        qty, cue = set(), {}
-        for i in idx:
-            nxt = clause[i + 1] if i + 1 < len(clause) else ""
-            prv = clause[i - 1] if i > 0 else ""
-            per = (i + 2 < len(clause) and nxt in {"ka", "ki"} and clause[i + 2] in QTY_AFTER) or prv in {"per", "प्रति"}
-            if (nxt in QTY_AFTER and not per) or prv in QTY_BEFORE:
-                qty.add(i)  # "500 pieces", "Nashik 300 wala"; "120 ka piece" is a price
-                continue
-            cue[i] = bool(PRICE_BEFORE & set(clause[max(0, i - BEFORE_WINDOW):i])) \
-                or bool(PRICE_AFTER & set(clause[i + 1:i + 1 + AFTER_WINDOW])) or per
-        # numbers joined by ya / or share a price word: "110 ya 118 pe bhejo", "quote 110 or 118"
-        for _ in idx:
+        kinds = {i: _kind(clause, i, words) for i in idx}
+        for _ in idx:  # "110 ya 118 pe bhejo", "500 ya 600 pieces": a joined number takes its partner's class
             for a, b in zip(idx, idx[1:]):
-                if b == a + 2 and clause[a + 1] in JOIN and a not in qty and b not in qty and (cue[a] or cue[b]):
-                    cue[a] = cue[b] = True
+                if b == a + 2 and clause[a + 1] in JOIN and "UNKNOWN" in (kinds[a], kinds[b]):
+                    kinds[a] = kinds[b] = kinds[a] if kinds[a] != "UNKNOWN" else kinds[b]
         for i in idx:
-            if not cue.get(i):
-                continue
             upto_next = []
             for tok in clause[i + 1:i + 1 + NEG_WINDOW]:
                 if _is_number(tok):
                     break
                 upto_next.append(tok)
-            if HI_NEG & set(upto_next):  # "110 mat karo", "110 nahi 118 karo" (only 110 is negated)
-                continue
-            if EN_NEG & set(clause[max(0, i - NEG_WINDOW):i]):  # "don't quote 110", "quote 110 not 118"
-                continue
+            negated = bool(HI_NEG & set(upto_next)) or bool(EN_NEG & set(clause[max(0, i - NEG_WINDOW):i]))
             try:
-                n = Decimal(clause[i])  # as written: 110, not 1.1E+2 (== still compares amounts)
+                value = Decimal(clause[i])
             except InvalidOperation:
                 continue
-            if n > 0 and n not in out:
-                out.append(n)
+            out.append(OwnerNumber(value, kinds[i], negated, buyer_said))
+    return out
+
+
+def owner_price_instruction(text: Optional[str], products: Iterable[str] = ()) -> OwnerPrice:
+    """G14: the PRICE numbers the owner told us to quote (not negated, not the buyer's)."""
+    out: list[Decimal] = []
+    for n in classify_numbers(text, products):
+        if n.kind == "PRICE" and not n.negated and not n.buyer_said and n.value > 0 and n.value not in out:
+            out.append(n.value)
     return OwnerPrice(out)
+
+
+def quantities(text: Optional[str], products: Iterable[str] = ()) -> set[int]:
+    """G15: the QUANTITY numbers in the message (not negated), as whole numbers. Never a PRICE or UNKNOWN number."""
+    return {int(n.value) for n in classify_numbers(text, products)
+            if n.kind == "QUANTITY" and not n.negated and n.value == n.value.to_integral_value()}

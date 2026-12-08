@@ -96,13 +96,15 @@ def check_owner_told(name: str, notified: bool) -> guardrails.Block | None:
                                    "the suggested price and the main reason, then draft_quote")
 
 
-def owner_prices(event: AgentEvent) -> OwnerPrice:
-    """The selling price the owner told us to quote in their own message (agent/owner_price.py: explicit price
-    instructions only, never a quantity, the buyer's price or a negated number). Empty for any other event (a
-    buyer's message, a dashboard enquiry): a buyer's number is never the owner's price."""
+def owner_prices(event: AgentEvent, store=None) -> OwnerPrice:
+    """The selling price the owner told us to quote in their own message: the PRICE numbers of the shared classifier
+    (agent/owner_price.py, also used by G15), never a QUANTITY or UNKNOWN number, the buyer's price or a negated
+    one. Product names of stored enquiries count as product words ("quote 500 brackets" names no price). Empty for
+    any other event (a buyer's message, a dashboard enquiry): a buyer's number is never the owner's price."""
     if event.kind != EventKind.owner_message or not event.text:
         return OwnerPrice()
-    return owner_price_instruction(event.text)
+    products = [e.product for e in store.list_enquiries()] if store is not None else []
+    return owner_price_instruction(event.text, products)
 
 
 def set_quote_price(name: str, args, store, owner: OwnerPrice, notes: list[str]):
@@ -232,6 +234,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         seen |= guardrails.numbers_in(event.text)  # numbers the sender said may be repeated back
     ctx = ToolContext(run_id=run.id, event=event, store=store, llm=llm,
                       settings=store.settings(), seen_numbers=seen)
+    owner_price = owner_prices(event, store)  # the price the owner named in this message (G14)
     resolution = owner_resolution(event, store)  # owner messages only: which enquiry they mean (code, not LLM)
     allowed_enquiries = allowed_enquiry_ids(store, event, party.type.value if party else None, resolution)
     if resolution is not None:
@@ -241,7 +244,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
         for e in resolution.candidates:  # quantities shown in the context may be said back to the owner (G6)
             seen |= guardrails.numbers_in(str(e.qty))
     messages: list[dict] = [{"role": "user", "content": build_context(event, store, resolution)
-                             + owner_price_line(owner_prices(event))}]
+                             + owner_price_line(owner_price)}]
 
     transcripts: list[str] = []  # voice transcripts read in this run: extract tools may read them (G10)
     extracted: list[dict] = []  # QuoteDrafts extract_quote returned in this run: the only ones stage_rate may file
@@ -251,7 +254,6 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
     notified = False  # notify_owner succeeded in this run (G13)
     approvals: list[str] = []  # what waits for the owner, for the closing line
     enquiry_drafts: list[dict] = []  # EnquiryDrafts extract_enquiry returned in this run (fill create_enquiry)
-    owner_price = owner_prices(event)  # the price the owner named in this message: the only non-suggested quote (G14)
     price_notes: list[str] = []  # G14 price replacements, for the trace
 
     def prepare(name, args, ctx_):  # G14, inside registry.run: after G2 validation, within its exception boundary

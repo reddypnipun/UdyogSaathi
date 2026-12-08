@@ -238,3 +238,25 @@ def test_owner_price_below_the_floor_replaces_the_model_price_and_G5_refuses_it(
     assert D("110") < r.walk_away
     assert res.payload["error"].startswith("[G5]")  # the model's suggested price became 110, and G5 refused it
     assert not [a for a in s.approvals.values() if a.action == "send_quote"]
+
+
+
+def test_quote_500_brackets_names_no_price_so_the_suggested_price_is_used():
+    s, eid, r = costed_store()
+    res = owner_draft(s, {"enquiry_id": eid, "price_per_piece": "500"}, text="quote 500 brackets")
+    (a,) = [x for x in s.approvals.values() if x.action == "send_quote"]
+    assert a.args["price_per_piece"] == str(price(r, "suggested")) and "the suggested price" in res.payload["price_set"]
+
+
+def test_quote_500_brackets_at_125_means_125():
+    s, eid, r = costed_store()
+    owner_draft(s, {"enquiry_id": eid, "price_per_piece": str(price(r, "suggested"))},
+                text="quote 500 brackets at 125")
+    (a,) = [x for x in s.approvals.values() if x.action == "send_quote"]
+    assert a.args["price_per_piece"] == "125"
+
+
+def test_stored_product_name_makes_a_quantity_in_owner_prices():
+    s, eid, r = costed_store()  # the stored enquiry is for "MS brackets"
+    assert owner_prices(AgentEvent(id="e", kind=EventKind.owner_message, text="quote 500 MS brackets",
+                                   created_at=NOW), s).prices == []
