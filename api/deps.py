@@ -137,7 +137,31 @@ def _offline_llm_class():
                     and "cost_enquiry" in self.calls[-1]["tools"]):
                 use = {"id": "toolu_offline_cost", "name": "cost_enquiry", "input": {"enquiry_id": eid}}
                 return LLMTurn("tool_use", [{"type": "tool_use", **use}], "", [use])
-            text = "Costed offline (no AI model): open the costing on the dashboard." if eid else "done"
+            text = "done"
+            if first.startswith("EVENT: enquiry_created") and eid:
+                costed = False
+                if len(messages) == 3 and all(isinstance(m, dict) for m in messages[1:]):
+                    calls, results = messages[1].get("content"), messages[2].get("content")
+                    if (isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict)
+                            and calls[0].get("type") == "tool_use"
+                            and calls[0].get("name") == "cost_enquiry"
+                            and calls[0].get("id") == "toolu_offline_cost"
+                            and calls[0].get("input") == {"enquiry_id": eid}
+                            and isinstance(results, list) and len(results) == 1
+                            and isinstance(results[0], dict)
+                            and results[0].get("type") == "tool_result"
+                            and results[0].get("tool_use_id") == calls[0]["id"]
+                            and results[0].get("is_error") is False
+                            and isinstance(results[0].get("content"), str)):
+                        try:
+                            payload = json.loads(results[0]["content"])
+                        except (KeyError, TypeError, ValueError):
+                            payload = None
+                        costed = (isinstance(payload, dict) and payload.get("ok") is True
+                                  and isinstance(payload.get("data"), dict)
+                                  and payload["data"].get("enquiry_id") == eid)
+                text = ("Costed offline (no AI model): open the costing on the dashboard." if costed
+                        else "Offline costing could not be completed: check the enquiry on the dashboard.")
             return LLMTurn("end_turn", [{"type": "text", "text": text}], text)
 
     return OfflineLLM
