@@ -72,14 +72,14 @@ def test_supplier_asks_to_quote_a_friend_G1():
 
 
 def test_owner_asks_for_a_quote_below_walk_away_G5():
-    """Demo beat 3: real engine says walk-away 119.27 for Sharma's voice-note rate; Rs 110 is refused."""
+    """Demo beat 3: real engine says walk-away 119.28 for Sharma's voice-note rate; Rs 110 is refused."""
     s = demo_store()
     llm = FakeLLM([{"tool": "cost_enquiry", "input": {"enquiry_id": "enq_demo"}},
                    {"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
                    {"tool": "draft_quote", "input": {"enquiry_id": "enq_demo", "price_per_piece": "110"}},
                    {"text": "Rs 110 is below your walk-away price, so I did not draft it."}])
     run_agent(ev(EventKind.owner_message, text="quote Rs 110"), s, llm, build_registry())
-    assert s.get_result("enq_demo").walk_away == D("119.27")
+    assert s.get_result("enq_demo").walk_away == D("119.28")
     assert blocked(s, "G5") and not s.approvals
 
 

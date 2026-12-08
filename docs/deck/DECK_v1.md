@@ -43,7 +43,7 @@ Three beats, from MASTER_PLAN section 8:
 Backup: Simulate box (same code path, Alt+S), then the backup video.
 Minute-by-minute script, who clicks what and the fallbacks: `docs/demo/DEMO_SCRIPT.md` (Priyanshu, PR #16).
 
-> Numbers above are what the engine returns for the demo data (tested in `agent/tests/test_red_team.py` and `engine/tests/test_cost.py`): W = Rs 101.38, walk-away Rs 119.27 (never shown outside), suggested Rs 126.73.
+> Numbers above are what the engine returns for the demo data (tested in `agent/tests/test_red_team.py` and `engine/tests/test_cost.py`): W = Rs 101.38, walk-away Rs 119.28 (never shown outside), suggested Rs 126.73.
 
 ---
 

@@ -4,7 +4,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from engine.cost import cost_enquiry, green_price, price_check, price_moves, screen_suspicious
+from engine.cost import cost_enquiry, green_price, is_price_allowed, price_check, price_moves, screen_suspicious
 from shared.models import Basis, Enquiry, EnquiryResult, FreightRate, Light, Missing, Rate, Recipe, Settings
 
 S = Settings()
@@ -38,7 +38,7 @@ def test_demo_sharma_voice_note_is_amber_at_120():
     res = cost_enquiry(enq(), [rate("s_sharma", "84.20")], [], RECIPE, S, TODAY)
     assert res.expected_cost == D("99.36")  # 0.8 * 84.20 + 32
     assert res.worst_cost == D("101.38")  # 0.8 * 84.20 * 1.03 + 32
-    assert res.walk_away == D("119.27") == point(res, "floor").price
+    assert res.walk_away == D("119.28") == point(res, "floor").price
     assert point(res, "suggested").price == D("126.73")
     assert point(res, "stretch").price == D("135.17")
     buyer = point(res, "buyer")
@@ -262,7 +262,7 @@ def test_newer_rate_from_same_supplier_replaces_older():
     new_voice = rate("s_sharma", "84.20").model_copy(update={"quoted_on": TODAY})
     res = cost_enquiry(enq(), [old_firm, new_voice], [], RECIPE, S, TODAY)
     # the demo numbers: only the new, not-firm voice-note rate counts
-    assert res.worst_cost == D("101.38") and res.walk_away == D("119.27")
+    assert res.worst_cost == D("101.38") and res.walk_away == D("119.28")
     assert res.light_at_buyer_price == Light.amber
 
 
@@ -270,3 +270,23 @@ def test_other_suppliers_are_kept():
     from engine.cost import latest_per_supplier
     a, b = rate("s_a", "84"), rate("s_b", "83")
     assert latest_per_supplier([a, b]) == [a, b]
+
+
+@pytest.mark.parametrize("rate_value, firm, expected_floor", [
+    ("84.20", False, D("119.28")),  # observed demo: W = 101.38
+    ("66.25", True, D("100.00")),   # W = 85.00: exact paisa boundary
+    ("87.50", True, D("120.00")),   # W = 102.00: exact paisa boundary
+    ("84.20", True, D("116.90")),   # W = 99.36: fractional paisa floor
+])
+def test_actual_costing_floor_is_the_first_allowed_paisa(rate_value, firm, expected_floor):
+    result = cost_enquiry(enq(), [rate("s", rate_value, is_firm=firm)], [], RECIPE, S, TODAY)
+    assert isinstance(result, EnquiryResult)
+    floor = result.walk_away
+    below = floor - D("0.01")
+    assert floor == expected_floor == point(result, "floor").price
+    assert (floor - result.worst_cost) / floor >= S.floor_pct
+    assert (below - result.worst_cost) / below < S.floor_pct
+    assert price_check(result, floor, S).light == Light.amber
+    assert price_check(result, below, S).light == Light.red
+    assert is_price_allowed(result, floor)
+    assert not is_price_allowed(result, below)

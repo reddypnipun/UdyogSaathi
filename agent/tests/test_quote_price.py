@@ -260,3 +260,29 @@ def test_stored_product_name_makes_a_quantity_in_owner_prices():
     s, eid, r = costed_store()  # the stored enquiry is for "MS brackets"
     assert owner_prices(AgentEvent(id="e", kind=EventKind.owner_message, text="quote 500 MS brackets",
                                    created_at=NOW), s).prices == []
+
+
+@pytest.mark.parametrize("text", [
+    "don't quote 500 brackets at 125",
+    "quote 130 per kg",
+    "quote 130-140 per piece",
+    "quote 130/kg",
+    "quote 130 rs/kg",
+    "quote 130 rupees per kg",
+    "quote 110 mat karo",
+    "110 pe mat bhejo",
+    "quote mat bhejo",
+])
+def test_unclear_or_negated_owner_instruction_never_drafts(text):
+    s, eid, _ = costed_store()
+    res = owner_draft(s, {"enquiry_id": eid, "price_per_piece": "130"}, text=text)
+    assert res.payload["error"].startswith("[G14]")
+    assert not [a for a in s.approvals.values() if a.action == "send_quote"]
+
+
+def test_affirmative_correction_after_hinglish_negation_drafts_new_price():
+    s, eid, _ = costed_store()
+    owner_draft(s, {"enquiry_id": eid, "price_per_piece": "130"},
+                text="quote 110 mat karo, quote 130")
+    (approval,) = [a for a in s.approvals.values() if a.action == "send_quote"]
+    assert approval.args["price_per_piece"] == "130"

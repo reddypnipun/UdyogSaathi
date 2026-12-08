@@ -58,7 +58,7 @@ REPORT_WORDS = {"ne", "ka", "ki", "ke", "'s", "bola", "boli", "bole", "kaha", "k
                 "ने", "का", "की", "के", "बोला", "कहा", "मांगा", "माँगा"}
 REPORT_VERBS = {"bola", "boli", "bole", "kaha", "kahi", "maanga", "manga", "offered", "said", "says", "बोला", "कहा",
                 "मांगा", "माँगा"}
-JOIN = {"ya", "or", "या", "/"}
+JOIN = {"ya", "or", "या", "/", "-"}
 CLAUSE_WORDS = {"but", "lekin", "aur", "and", "phir", "then", "magar", "लेकिन", "और", "फिर", "मगर"}
 _NUMBER = re.compile(r"^\d+(?:\.\d+)?$")
 
@@ -74,6 +74,7 @@ class OwnerNumber:
 @dataclass
 class OwnerPrice:
     prices: list[Decimal] = field(default_factory=list)  # distinct candidates, in the order written
+    needs_clarification: bool = False  # an explicit price needs clarification before quoting
 
     @property
     def price(self) -> Optional[Decimal]:
@@ -107,6 +108,9 @@ def _tokens(text: str) -> list[list[str]]:
     t = re.sub(r"(?<=\d)(₹|rs\b|/-)", r" \1", t)  # 110rs, 110/- -> 110 rs
     t = re.sub(r"(?<=\d)\s*/\s*(pc|pcs|piece|nos|nag)\b", r" /\1", t)  # 120/pc -> 120 /pc
     t = re.sub(r"(?<=\d)\s*/\s*(?=\d)", " / ", t)  # 110/118 -> 110 / 118
+    t = re.sub(r"(?<=\d)-(?=\d)", " - ", t)  # 130-140 -> two prices to clarify
+    t = re.sub(r"@(?=\d)", "@ ", t)  # @125
+    t = re.sub(r"(?<=\d)(?=(?:pcs|pieces|pc|piece|nos|nag|kg|kgs|units?)\b)", " ", t)
     t = t.replace("do not", "do_not").replace("rs.", "rs")
     clauses, cur = [], []
     for raw in re.split(r"(\s+|[,;!?।\n]|\.(?!\d))", t):
@@ -160,7 +164,9 @@ def _kind(clause: list[str], i: int, products: set[str]) -> Kind:
     prv, nxt, nxt2 = _at(clause, i - 1), _at(clause, i + 1), _at(clause, i + 2)
     if prv in PRICE_BEFORE or prv in PER:
         return "PRICE"  # "at 125", "rate 120", "Rs 110"
-    if nxt in PRICE_AFTER or (nxt in PER and nxt2) or (nxt in KA and nxt2 in UNITS):
+    if nxt in PER and nxt2 in {"kg", "kgs", "kilo", "ton", "tons", "tonne", "mt"}:
+        return "UNKNOWN"  # unsupported price unit needs clarification
+    if nxt in PRICE_AFTER or (nxt in PER and nxt2) or (nxt in KA and nxt2 in UNITS) or nxt in {"rs/pc", "rs/pcs", "rs/piece"}:
         return "PRICE"  # "125 rupaye", "120 per piece", "120/pc", "120 ka piece"
     if nxt in PE and nxt2 in PE_VERBS:
         return "PRICE"  # "110 pe bhejo", "110 pe quote karo", "110 पर भेजो"
@@ -177,8 +183,12 @@ def classify_numbers(text: Optional[str], products: Iterable[str] = ()) -> list[
     words = product_words(products)
     out: list[OwnerNumber] = []
     for clause in _tokens(text or ""):
-        buyer_said = _reports_buyer(clause)
+        reports_buyer = _reports_buyer(clause)
         idx = [i for i, t in enumerate(clause) if _is_number(t)]
+        later_quote = min((j for j, t in enumerate(clause) if t in QUOTE and idx and j > idx[0]),
+                          default=len(clause))
+        negated_quote = any(t in EN_NEG for t in clause[:next((j for j, t in enumerate(clause)
+                                                              if t in QUOTE), len(clause))])
         kinds = {i: _kind(clause, i, words) for i in idx}
         for _ in idx:  # "110 ya 118 pe bhejo", "500 ya 600 pieces": a joined number takes its partner's class
             for a, b in zip(idx, idx[1:]):
@@ -190,7 +200,9 @@ def classify_numbers(text: Optional[str], products: Iterable[str] = ()) -> list[
                 if _is_number(tok):
                     break
                 upto_next.append(tok)
-            negated = bool(HI_NEG & set(upto_next)) or bool(EN_NEG & set(clause[max(0, i - NEG_WINDOW):i]))
+            negated = (bool(HI_NEG & set(upto_next)) or bool(EN_NEG & set(clause[max(0, i - NEG_WINDOW):i]))
+                       or negated_quote)
+            buyer_said = reports_buyer and i < later_quote
             try:
                 value = Decimal(clause[i])
             except InvalidOperation:
@@ -202,10 +214,21 @@ def classify_numbers(text: Optional[str], products: Iterable[str] = ()) -> list[
 def owner_price_instruction(text: Optional[str], products: Iterable[str] = ()) -> OwnerPrice:
     """G14: the PRICE numbers the owner told us to quote (not negated, not the buyer's)."""
     out: list[Decimal] = []
-    for n in classify_numbers(text, products):
+    unsupported = bool(re.search(
+        r"\b\d+(?:\.\d+)?\s*(?:(?:rs|rupees|rupaye)\s*)?(?:per\s*|/\s*)"
+        r"(?:kg|kgs|kilo|ton|tons|tonne|mt)\b", (text or "").lower()))
+    numbers = classify_numbers(text, products)
+    for n in numbers:
         if n.kind == "PRICE" and not n.negated and not n.buyer_said and n.value > 0 and n.value not in out:
             out.append(n.value)
-    return OwnerPrice(out)
+    negated_quote = any(
+        any(tok in EN_NEG for tok in clause[:j])
+        for clause in _tokens(text or "") for j, tok in enumerate(clause) if tok in QUOTE
+    ) or any(
+        bool(HI_NEG & set(clause)) and bool((QUOTE | PE_VERBS) & set(clause))
+        for clause in _tokens(text or "")
+    )
+    return OwnerPrice(out, needs_clarification=unsupported or (negated_quote and not out))
 
 
 def quantities(text: Optional[str], products: Iterable[str] = ()) -> set[int]:

@@ -52,7 +52,7 @@ the owner's phone panel shows what would have been sent (`GET /simulate/outbox`)
 - **Wrong numbers on screen:** say "the engine numbers are on the backup slide" and move on.
 
 ## Numbers to expect (from the Day 3 live check, buyer pays freight)
-Expected cost Rs 99.36, worst-case cost Rs 101.38 per piece, walk-away Rs 119.27 (owner only), suggested Rs 126.73,
+Expected cost Rs 99.36, worst-case cost Rs 101.38 per piece, walk-away Rs 119.28 (owner only), suggested Rs 126.73,
 stretch Rs 135.17. At Rs 120: amber, 15.5% margin. At Rs 127: green.
 
 ## Open points
