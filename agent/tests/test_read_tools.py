@@ -127,3 +127,60 @@ def test_extract_enquiry_without_days_or_date_leaves_deadline_empty():
                         (10, SimpleNamespace(raw_input_id=None, created_at=None))):
         c = SimpleNamespace(llm=DaysLLM(days), store=InMemoryStore(), event=event)
         assert extract_enquiry(ExtractEnquiryIn(text="500 brackets Pune"), c).data["deadline"] is None
+
+
+# ---------------------------------------------------------------- deadline: calendar date, weekday, days (code)
+from agent.tools.read_tools import deadline_from_date, deadline_from_read, deadline_from_weekday  # noqa: E402
+
+TUE = date(2026, 12, 8)  # a Tuesday
+
+
+def read(**kw):
+    return EnquiryRead(product="MS brackets", qty=500, **kw)
+
+
+def test_calendar_date_is_kept_as_given():
+    assert deadline_from_date(15, 12, None, TUE) == date(2026, 12, 15)  # "15 Dec" / "15/12"
+    assert deadline_from_date(8, 12, None, TUE) == TUE  # today's date is still this year
+    assert deadline_from_date(5, 1, None, TUE) == date(2027, 1, 5)  # "5 Jan": the next 5 January
+    assert deadline_from_date(15, 12, 2026, None) == date(2026, 12, 15)  # year written: no message date needed
+    assert deadline_from_date(1, 12, 2026, TUE) == date(2026, 12, 1)  # as given, even if already past
+
+
+def test_bad_or_partial_calendar_date_is_unknown():
+    assert deadline_from_date(31, 2, None, TUE) is None  # 31/02 is not a date
+    assert deadline_from_date(15, 13, None, TUE) is None  # no month 13
+    assert deadline_from_date(15, None, None, TUE) is None  # "15 tak": no month
+    assert deadline_from_date(None, 12, None, TUE) is None
+    assert deadline_from_date(15, 12, None, None) is None  # no year and no message date
+
+
+def test_weekday_is_the_next_such_date():
+    assert deadline_from_weekday("friday", TUE) == date(2026, 12, 11)  # "Friday tak"
+    assert deadline_from_weekday("Monday", TUE) == date(2026, 12, 14)
+    assert deadline_from_weekday("tuesday", TUE) == date(2026, 12, 15)  # same weekday: next week, not today
+    assert deadline_from_weekday("friday", date(2026, 12, 31)) == date(2027, 1, 1)  # across the year
+    assert deadline_from_weekday("friday", None) is None
+    assert deadline_from_weekday("someday", TUE) is None
+
+
+def test_deadline_from_read_takes_the_kind_that_was_said():
+    assert deadline_from_read(read(deadline_days=10), TUE) == date(2026, 12, 18)  # "10 din mein"
+    assert deadline_from_read(read(deadline_day=15, deadline_month=12), TUE) == date(2026, 12, 15)
+    assert deadline_from_read(read(deadline_weekday="friday"), TUE) == date(2026, 12, 11)
+    assert deadline_from_read(read(), TUE) is None  # "jaldi" / nothing said
+    # a calendar date wins over a weekday and days; a half date is unknown, never filled from the others
+    assert deadline_from_read(read(deadline_day=15, deadline_month=12, deadline_weekday="friday",
+                                   deadline_days=3), TUE) == date(2026, 12, 15)
+    assert deadline_from_read(read(deadline_day=15, deadline_days=3), TUE) is None
+    assert deadline_from_read(read(deadline_weekday="friday", deadline_days=3), TUE) == date(2026, 12, 11)
+
+
+def test_extract_enquiry_result_has_only_the_draft_contract():
+    class DateLLM:
+        def extract(self, model, system, text):
+            return read(place="Pune", deadline_day=15, deadline_month=12)
+    c = SimpleNamespace(llm=DateLLM(), store=InMemoryStore(), event=ev(datetime(2026, 12, 8, 10)))
+    data = extract_enquiry(ExtractEnquiryIn(text="500 brackets Pune 15/12 tak"), c).data
+    assert data["deadline"] == "2026-12-15"
+    assert not {"deadline_days", "deadline_day", "deadline_month", "deadline_year", "deadline_weekday"} & set(data)

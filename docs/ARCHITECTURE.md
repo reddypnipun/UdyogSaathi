@@ -40,7 +40,7 @@ approval request). Every step is stored as an `AgentStep`, which the dashboard s
 | LLM client (chat + structured extraction) | `agent/llm.py` | Pallavi |
 | Tool registry | `agent/registry.py` | Pallavi |
 | Memory (4 layers) | `agent/memory.py` + `AgentStore` | Pallavi + Tarang |
-| Guardrails G1-G12 | `agent/guardrails.py` (+ tests) | Nipun |
+| Guardrails G1-G12 (G13-G15 in `agent/loop.py`) | `agent/guardrails.py` (+ tests) | Nipun |
 | Read tools (STT, extract) | `agent/tools/read_tools.py`, `agent/stt.py` | Pallavi |
 | Book tools | `agent/tools/book_tools.py` | Tarang |
 | Math tools | `agent/tools/math_tools.py` -> `engine/` | Nipun |
@@ -69,6 +69,9 @@ approval request). Every step is stored as an `AgentStep`, which the dashboard s
 | G10 | Outside text wrapped in `<untrusted_input>`; system prompt says it is data | memory, prompts/system.md |
 | G11 | Missing -> question, never a default | engine, read_tools |
 | G12 | Extracted rates unconfirmed until owner confirms the read-back | stage_rate, webhook button |
+| G13 | `draft_quote` only after `notify_owner` ran in the same run (the owner hears the light and suggested price first) | loop.check_owner_told |
+| G14 | `draft_quote` price: runs inside `registry.run` after G1 and G2, on the validated input. A price that is not positive is refused (never replaced). If the owner's message names several prices, the draft is refused and the owner is asked. Otherwise the engine's suggested price, or the one price the owner explicitly told us to quote in their own message, is kept; any other price is replaced by the suggested one (noted in the trace as `price_set`). The owner's price is read in code (`agent/owner_price.py`): "quote 110", "110 pe bhejo", "price 118 rakho", "rate 120 per piece" count; quantities ("500 pieces", "300 wala"), the buyer's price ("buyer ne 120 bola") and negated numbers ("110 mat karo", "don't quote 110") do not. G5 still checks the drafted price | loop.set_quote_price, owner_price |
+| G15 | Enquiry scope: an owner message uses only the enquiry resolved in code (or one the owner named by id); when several fit, the owner is asked. A buyer message uses only that buyer's own enquiries | enquiry_resolution, loop.check_enquiry_scope |
 
 ## External services
 | Service | Used for | Where | Key in `.env` |
