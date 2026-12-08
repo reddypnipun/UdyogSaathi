@@ -772,8 +772,13 @@ class SqlStore:
             values = {"delivery_status": status.value, "delivery_message_id": message_id,
                       "delivery_error": error, "delivery_updated_at": datetime.now()}
             if current is None:
-                done = c.execute(self._insert(d).values(approval_id=approval_id, **values)
-                                 .on_conflict_do_nothing(index_elements=["approval_id"])).rowcount
+                # RETURNING, not rowcount: SQLAlchemy closes an INSERT's cursor before reading rowcount and psycopg
+                # then reports -1, so the claim was always "lost" on PostgreSQL (found live). A returned row = this
+                # call inserted it; a conflict returns no row.
+                inserted = c.execute(self._insert(d).values(approval_id=approval_id, **values)
+                                     .on_conflict_do_nothing(index_elements=["approval_id"])
+                                     .returning(d.c.approval_id)).first()
+                done = 1 if inserted is not None else 0
             else:
                 done = c.execute(update(d).where(d.c.approval_id == approval_id,
                                                  d.c.delivery_status == DeliveryStatus.sending.value)
