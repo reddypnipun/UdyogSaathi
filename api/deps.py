@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import threading
-from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
@@ -118,10 +117,59 @@ def _real_llm():
                                f"({type(e).__name__}).") from None
 
 
+def _offline_llm_class():
+    from agent.llm import FakeLLM, LLMTurn
+
+    class OfflineLLM(FakeLLM):
+        """USE_FAKE_LLM=1 for the API (offline dashboard work): stateless, so one instance serves every run.
+        enquiry_created -> call cost_enquiry once (the engine computes everything, law 1), then end the turn;
+        any other event -> end the turn at once, as the empty FakeLLM did. Never drafts or sends anything."""
+
+        def __init__(self):
+            super().__init__([])
+
+        def chat(self, system, messages, tools):
+            self.calls.append({"messages": messages, "tools": [t["name"] for t in tools]})
+            first = messages[0]["content"] if messages and isinstance(messages[0].get("content"), str) else ""
+            eid = next((ln.split(":", 1)[1].strip() for ln in first.splitlines() if ln.startswith("ENQUIRY ID:")),
+                       None)
+            if (len(messages) == 1 and first.startswith("EVENT: enquiry_created") and eid
+                    and "cost_enquiry" in self.calls[-1]["tools"]):
+                use = {"id": "toolu_offline_cost", "name": "cost_enquiry", "input": {"enquiry_id": eid}}
+                return LLMTurn("tool_use", [{"type": "tool_use", **use}], "", [use])
+            text = "done"
+            if first.startswith("EVENT: enquiry_created") and eid:
+                costed = False
+                if len(messages) == 3 and all(isinstance(m, dict) for m in messages[1:]):
+                    calls, results = messages[1].get("content"), messages[2].get("content")
+                    if (isinstance(calls, list) and len(calls) == 1 and isinstance(calls[0], dict)
+                            and calls[0].get("type") == "tool_use"
+                            and calls[0].get("name") == "cost_enquiry"
+                            and calls[0].get("id") == "toolu_offline_cost"
+                            and calls[0].get("input") == {"enquiry_id": eid}
+                            and isinstance(results, list) and len(results) == 1
+                            and isinstance(results[0], dict)
+                            and results[0].get("type") == "tool_result"
+                            and results[0].get("tool_use_id") == calls[0]["id"]
+                            and results[0].get("is_error") is False
+                            and isinstance(results[0].get("content"), str)):
+                        try:
+                            payload = json.loads(results[0]["content"])
+                        except (KeyError, TypeError, ValueError):
+                            payload = None
+                        costed = (isinstance(payload, dict) and payload.get("ok") is True
+                                  and isinstance(payload.get("data"), dict)
+                                  and payload["data"].get("enquiry_id") == eid)
+                text = ("Costed offline (no AI model): open the costing on the dashboard." if costed
+                        else "Offline costing could not be completed: check the enquiry on the dashboard.")
+            return LLMTurn("end_turn", [{"type": "text", "text": text}], text)
+
+    return OfflineLLM
+
+
 @lru_cache
 def _fake_llm():
-    from agent.llm import FakeLLM
-    return FakeLLM([])  # scripted demo lives in scripts/offline_demo.py
+    return _offline_llm_class()()  # the full scripted demo lives in scripts/offline_demo.py
 
 
 def get_llm():

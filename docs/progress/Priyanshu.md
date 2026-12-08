@@ -93,7 +93,7 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
 ## Blocked (needs a person, data or an account)
 - GET /market: without COMMODITY_PRICE_API_KEY the API answers 503 and the card hides. Real numbers need Tarang's
   key in `.env` (T2.5).
-- Tarang/Pallavi: with USE_FAKE_LLM=1 the API's FakeLLM has no script (`api/deps.py`), so an enquiry from the
+- (Fixed on `nipun/finish-blocked-dec8`, 2026-12-08: OfflineLLM costs it.) Tarang/Pallavi: with USE_FAKE_LLM=1 the API's FakeLLM had no script (`api/deps.py`), so an enquiry from the
   dashboard is never costed offline. With Gemini the agent calls cost_enquiry; a scripted FakeLLM turn for
   enquiry_created would make the offline demo work.
 - Tarang: GET /rates could send a `replaced` flag (engine latest_per_supplier) so the Rate book does not repeat
@@ -108,7 +108,7 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
 
 ## Next step (for me or my Claude)
 - Y4.4: three clean runs with the team and the backup video.
-- Day 5 deck: `docs/deck/DECK_v1.md` still references only the 2 Day 2 screenshots (live_activity, live_approvals);
+- (Done by Nipun's Claude 2026-12-08: Backup D now lists all 8 with a slide each.) Day 5 deck: `docs/deck/DECK_v1.md` referenced only the 2 Day 2 screenshots (live_activity, live_approvals);
   add the 8 new ones.
 
 ## How to check it works

@@ -39,3 +39,8 @@ Plan: `docs/plan/Tarang.md`. Last updated: Day 4 (2026-12-08), branch `tarang/T4
 ## How to check it works
 - `python -m pytest -q agent api engine`
 - `python -m scripts.demo_server --offline`, then `curl -s http://127.0.0.1:8000/health`
+
+## Changed by Nipun's Claude (2026-12-08, branch `nipun/finish-blocked-dec8`, please review)
+- `api/deps.py`: `_fake_llm()` now returns an OfflineLLM (a FakeLLM subclass, stateless). On `enquiry_created` it
+  calls `cost_enquiry` once and ends; every other event ends at once, as before. It never drafts or sends. Unused
+  `datetime.date` import removed. Test: `api/tests/test_offline_enquiry.py` (memory and SQLite).

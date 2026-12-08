@@ -5,6 +5,7 @@
 Works end to end once engine/ is implemented (Day 3). Before that, stage_rate and cost_enquiry
 return "tool not built yet" and you can still see the loop, the trace and the guardrails.
 """
+import os
 from datetime import datetime
 from decimal import Decimal
 
@@ -25,6 +26,8 @@ def show(store, run):
 
 
 def main():
+    # Outbound drafts need the business name (T3.2); .env is not loaded here, so use the demo unit's name.
+    os.environ.setdefault("UNIT_NAME", "Shree Ganesh Fabricators")
     s, reg = _seeded_store(), build_registry()
     now = datetime(2026, 12, 8, 10, 0)
 
