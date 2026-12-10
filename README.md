@@ -61,21 +61,21 @@ Full detail and the exact next steps: [`docs/progress/Nipun.md`](docs/progress/N
 
 | Task | Status | Notes |
 |---|---|---|
-| Setup: `.env`, `.venv`, tests, offline demo | DONE | Windows `.venv` built; `pytest -q agent api` 11 pass; offline demo runs. |
-| N1.1 Kickoff | READY | Agenda and checklist in `docs/KICKOFF.md`. The meeting needs the whole team. |
-| N1.2 Repo and board | PARTIAL | Pushed to `main`, CI green, branch protection on, [board](https://github.com/users/reddypnipun/projects/1) with 68 cards. Pallavi and Priyanshu still to accept their invites. |
-| N1.3 Contract freeze | READY | Changelog, request template and `contracts-v1` tag steps in `docs/contracts/`. Freeze waits for teammates' requests. |
-| N1.4 Normaliser part 1 | DONE | 18 tests in `engine/tests/test_normalise.py` (re-verified on Windows). Pallavi's 5 real QuoteDrafts still to add (P1.2). |
-| N2.2 Freight, N2.3 Landed cost | DONE (early) | `engine/freight.py`, `engine/landed.py`; 20 new tests; worked-example ranking tests green. |
-| N2.1 Normaliser edge cases | DONE | `engine/tests/test_normalise_edge.py`; real drafts go in `engine/tests/real_quote_drafts.json`. |
-| N2.4 Guardrail tests | DONE | G1-G12 each tested (`agent/tests/test_guardrails_all.py`); G6/G7 rounding fixed. |
-| N3.1, N3.2 Cost engine | DONE (early) | `engine/cost.py`; worked example fully green; demo numbers tested. |
+| Setup: `.env`, `.venv`, tests, offline demo | DONE | Windows `.venv` built; offline demo runs end to end. |
+| N1.1 Kickoff | PEOPLE | Agenda and checklist in `docs/KICKOFF.md` (a team meeting; not recorded in the repo). |
+| N1.2 Repo and board | DONE | `main` protected (PR, 1 approval, `agent-and-api` + `engine` checks); all four teammates merge PRs; [board](https://github.com/users/reddypnipun/projects/1). |
+| N1.3 Contract freeze | DONE | Requests decided in `docs/contracts/CHANGELOG.md`; `contracts-v1` tag made locally on 2026-12-10 (Nipun pushes it). "We pay freight" field: branch `nipun/N1.3-outbound-freight-contract`, for review. |
+| N1.4, N2.1 Normaliser | DONE | `engine/tests/test_normalise.py`, `test_normalise_edge.py`, 5 real Gemini drafts in `real_quote_drafts.json`. |
+| N2.2 Freight, N2.3 Landed cost | DONE | `engine/freight.py`, `engine/landed.py`; worked-example ranking tests green. |
+| N2.4 Guardrail tests | DONE | G1-G15 each tested; coverage map in `agent/tests/test_guardrails_all.py` is itself tested. |
+| N3.1, N3.2 Cost engine | DONE | `engine/cost.py`; worked example green; demo numbers W 101.38, walk-away 119.28, suggested 126.73. |
+| N3.3 API matches engine | DONE | `api/tests/test_api_engine_match.py` (to the paisa). |
 | N3.4 Settings validation | DONE | `PUT /settings` returns 422 with a readable message. |
+| N3.5 Integration run | DONE (API, live Gemini) | Real-WhatsApp phone run still needs the team and Meta credentials. |
 | N4.2 Engine edge cases | DONE | Suspicious rate, counter below floor, price moves. |
-| N4.3 Red-team | DONE (tests) | `agent/tests/test_red_team.py`; live run with Pallavi on Day 4. |
-| N4.4 Deck v1 | DRAFT | `docs/deck/DECK_v1.md`; `[FILL]` items from teammates. |
-| N3.3, N3.5, N4.1, N4.5, Day 5 | READY | People-only steps: `docs/RUNBOOK_NIPUN.md`. |
-| CI engine job required | DONE | `continue-on-error` removed from the engine job; `engine` is a required check on `main`. |
-| N1.5 Day 1 gate | BLOCKED | Nipun's part (tests green) passes; WhatsApp run needs Tarang, dashboard shell needs Priyanshu. |
+| N4.3 Red-team | DONE | `agent/tests/test_red_team.py`; live run results in `docs/RUNBOOK_NIPUN.md`. |
+| N4.4 Deck v1 | DONE (drafts to confirm) | `docs/deck/DECK_v1.md`; Pallavi's and Tarang's lines, the problem number and the ask are marked DRAFT. |
+| N4.1, N4.5, Day 5 | PEOPLE | Cut call, freeze, three clean runs, rehearsals, submission: `docs/RUNBOOK_NIPUN.md`. |
+| CI engine job required | DONE | `engine` is a required check on `main`. |
 
-Test state: `pytest -q agent api engine` -> 144 passed, 0 failed.
+Test state: see `docs/progress/Nipun.md` ("How to check it works").

@@ -19,7 +19,8 @@ Team: Nipun, Pallavi, Tarang, Priyanshu.
 - A small steel fabrication unit gets rates as Hinglish voice notes and texts: per tonne, per kg, with or without GST, ex-works or delivered.
 - Every buyer enquiry means redoing the maths by hand: freight, wastage, GST, margin.
 - Quotes take days. Steel moves every week, so a quote can lose money before it is accepted.
-- `[FILL: one line or number from the idea PDF about the size of the problem]`
+- Over 7.3 crore enterprises are registered as MSMEs on the Udyam portal (Ministry of MSME, year-end review, Dec 2025); fabrication units like ours are a big share of them, and almost none have a costing tool.
+  _DRAFT (Claude, 2026-12-10): source is the government figure, not the idea PDF. Nipun: swap in the PDF's number if it has one, and drop the second half if you can't back it._
 
 > Speaker notes: tell it as one owner's day. "Sharma sends a voice note, a buyer in Pune asks for 500 brackets, and the owner does it all in his head."
 
@@ -61,7 +62,7 @@ Minute-by-minute script, who clicks what and the fallbacks: `docs/demo/DEMO_SCRI
 
 ## Slide 6: Architecture and safety (4:10-4:30, Tarang)
 - WhatsApp Cloud API -> FastAPI webhook -> agent loop (Gemini API) -> engine -> approvals -> WhatsApp. Live steel prices from CommodityPriceAPI.
-- 12 guardrails in code, each with a test: allowlist per event (G1), schema (G2), approval gate (G3), owner-only messages (G4), never below walk-away (G5), every number from a tool (G6), leak check (G7), stale rates (G8), budgets (G9), untrusted input wrapped (G10), unknown stays unknown (G11), read-back before use (G12).
+- 15 guardrails in code, each with a test: allowlist per event (G1), schema (G2), approval gate (G3), owner-only messages (G4), never below walk-away (G5), every number from a tool (G6), leak check (G7), stale rates (G8), budgets (G9), untrusted input wrapped (G10), unknown stays unknown (G11), read-back before use (G12), owner told before a quote (G13), quote price read in code, not by the model (G14), an enquiry only where it belongs (G15).
 - Every step is stored and shown in the Agent activity screen.
 - DRAFT for Tarang to confirm or rewrite (diagram screenshot still to add):
   - "Real WhatsApp in, real WhatsApp out: the webhook checks Meta's signature, drops repeat messages and answers in under a second."
@@ -79,7 +80,8 @@ Minute-by-minute script, who clicks what and the fallbacks: `docs/demo/DEMO_SCRI
 
 ## Slide 8: Team and ask (4:50-5:00, Nipun)
 - Nipun: engine and guardrails. Pallavi: agent and extraction. Tarang: API and WhatsApp. Priyanshu: dashboard and demo.
-- **Ask:** `[FILL: what we want from judges: pilot units, mentorship, prize category]`
+- **Ask:** 3 to 5 pilot units in one cluster (an introduction to an industry association), and mentorship on taking WhatsApp Business live with real suppliers.
+  _DRAFT (Claude, 2026-12-10): Nipun to confirm or rewrite; add the prize category if the hackathon asks for one._
 
 ---
 
@@ -99,12 +101,12 @@ All of these are tests in `engine/tests/test_worked_example.py` (green).
 ## Backup B: Built vs mocked (scope table, honest)
 | Built for real | Mocked or faked | Cut |
 |---|---|---|
-| WhatsApp text in; owner read-back; live Gemini agent loop (`gemini-3.5-flash-lite`) with 14 tools; engine costing (normalise, freight, landed, W, floor/suggested/stretch, light); approvals; agent trace screen; 12 guardrails with tests; live steel benchmark (CommodityPriceAPI) | `/simulate/message` instead of Meta if WhatsApp fails; speech-to-text fake mode; seed data for price history and reliability; market price in USD unless an INR rate is set | Calls, group buying, supplier discovery, payment-term cost ("terms not included"), photo reading (stretch) |
+| WhatsApp text in; owner read-back; live Gemini agent loop (`gemini-3.5-flash-lite`) with 14 tools; engine costing (normalise, freight, landed, W, floor/suggested/stretch, light); approvals; agent trace screen; 15 guardrails with tests; live steel benchmark (CommodityPriceAPI) | `/simulate/message` instead of Meta if WhatsApp fails; speech-to-text fake mode; seed data for price history and reliability; market price in USD unless an INR rate is set | Calls, group buying, supplier discovery, payment-term cost ("terms not included"), photo reading (stretch) |
 
 _Draft from the 2026-12-05 live run. Confirm each cell at the Day 4 freeze (N4.5): voice notes, the WhatsApp phone flow and the Rate book/Enquiries screens were not built yet on that date._
 
 ## Backup C: Guardrail table
-G1-G12 with the test that proves each: see the coverage map at the top of `agent/tests/test_guardrails_all.py`.
+G1-G15 with the test that proves each: see the coverage map at the top of `agent/tests/test_guardrails_all.py` (a test fails if a guardrail in the code has no line there).
 
 ## Backup D: Agent trace screenshot
 Live screenshots from 2026-12-05 (real Gemini, seed data): `docs/deck/screens/live_activity.png` (agent trace: the owner

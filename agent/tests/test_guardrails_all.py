@@ -1,4 +1,4 @@
-"""N2.4: at least one test for every guardrail G1-G12, plus the G6/G7 rounding fixes. OWNER: Nipun.
+"""N2.4: at least one test for every guardrail G1-G15, plus the G6/G7 rounding fixes. OWNER: Nipun.
 
 Coverage map (file: test):
 G1  test_loop_guardrails: test_supplier_message_cannot_draft_quote_G1; test_red_team (supplier attacks)
@@ -13,6 +13,10 @@ G9  test_loop_guardrails: test_step_budget_G9
 G10 test_loop_guardrails: test_untrusted_text_is_wrapped_G10; test_read_source.py (extract tools read only the current message)
 G11 here: test_missing_data_becomes_a_question_G11
 G12 here: test_staged_rate_is_unconfirmed_and_not_used_G12
+G13 test_loop_latency: test_draft_quote_before_notify_owner_is_blocked_G13 (owner told before a quote; agent/loop.py)
+G14 test_quote_price.py, test_owner_price.py (quote drafted at the suggested or the owner's own price, read in code)
+G15 test_enquiry_resolution.py (an enquiry tool uses only an enquiry this run may see; never the newest by default)
+G13-G15 are fixes from the Day 3-4 live runs; their checks live in agent/loop.py.
 """
 from datetime import date, datetime
 from decimal import Decimal as D
@@ -178,3 +182,14 @@ def test_confirmed_rate_is_used():
     s = store(rates=[Rate(party_id="s1", material="MS angle", rate_per_kg_ex_gst=D("84.20"), basis=Basis.delivered,
                           quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 12), confirmed_by_owner=True)])
     assert len(s.rates_for("MS angle")) == 1
+
+
+def test_coverage_map_lists_every_guardrail_id_the_code_raises():
+    """Every guardrail id written in the agent or API code ("G13", "[G14] ...") has a line in the map above."""
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    files = [*(root / "agent").glob("*.py"), *(root / "agent" / "tools").glob("*.py"), *(root / "api").glob("*.py")]
+    used = {m for f in files for m in re.findall(r'"\[?(G\d{1,2})\b', f.read_text(encoding="utf-8"))}
+    mapped = set(re.findall(r"^(G\d{1,2}) ", __doc__ or "", flags=re.M))
+    assert used and used <= mapped, f"add a coverage line for {sorted(used - mapped)}"
