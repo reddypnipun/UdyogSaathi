@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 load_dotenv()
 
@@ -115,13 +115,23 @@ def parties():
 # ---------------- enquiries
 class EnquiryIn(BaseModel):
     """What the owner typed. Nothing is defaulted for them (unknown stays unknown): product, quantity, place and who
-    pays freight are required; buyer and buyer price may be left out (null)."""
+    pays freight are required; buyer and buyer price may be left out (null). When we pay freight ("seller") the
+    owner may give our outbound freight per piece (Rs, >= 0); left out, the engine asks for it (Missing). It is
+    refused when the buyer pays freight, so a stray number is never added to the cost."""
     buyer_id: str | None = None
     product: str = Field(min_length=1, max_length=120)
     qty: int = Field(gt=0)
     place: str = Field(min_length=1, max_length=120)
     freight_payer: Literal["seller", "buyer"]
+    outbound_freight_per_piece: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
     buyer_price: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _outbound_only_when_we_pay(self):
+        if self.freight_payer == "buyer" and self.outbound_freight_per_piece is not None:
+            raise ValueError("outbound_freight_per_piece is only for enquiries where we pay freight (freight_payer "
+                             "'seller'); leave it out when the buyer pays")
+        return self
 
     @field_validator("product", "place")
     @classmethod
