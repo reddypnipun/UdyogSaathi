@@ -13,6 +13,7 @@ computes every number (engine). A human approves every external action.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from agent import guardrails
@@ -72,6 +73,83 @@ def check_staged_draft(name: str, args: dict, extracted: list[dict]) -> guardrai
         return None
     return guardrails.Block("G12", "stage only the draft extract_quote returned in this run, unchanged; "
                                    "if extract_quote failed, tell the owner instead")
+
+
+APPROX_WORDS = {"approx", "approx.", "approximately", "around", "about", "lagbhag", "aaspaas", "takriban",
+                "takreeban", "taqreeban", "लगभग", "आसपास", "तकरीबन"}
+# Words skipped when looking next to the rate number: currency, unit and particles ("approx Rs 84", "84 rupaye ke aas
+# paas"). The approx word must then be the very next word on either side.
+FILLER_WORDS = {"rs", "rs.", "₹", "inr", "rupaye", "rupay", "rupees", "rupee", "rupiya", "ke", "ka", "ki", "kilo",
+                "kg", "per", "/kg", "रुपये", "रुपया", "के", "का", "किलो"}
+# Steel product names, synonyms on one name: "MS sheet (chadar)" is one material, "angle aur flat" is two.
+MATERIAL_NAMES = {"angle": "angle", "channel": "channel", "flat": "flat", "patti": "flat", "plate": "plate",
+                  "sheet": "sheet", "chadar": "sheet", "sariya": "rebar", "rebar": "rebar", "tmt": "rebar",
+                  "pipe": "pipe", "tube": "pipe", "beam": "beam", "girder": "beam", "joist": "beam",
+                  "coil": "coil", "wire": "wire"}
+_TOKEN = re.compile(r"\d+(?:\.\d+)?|[^\W\d_]+\.?|₹", re.UNICODE)
+
+
+def _tokens(text: str) -> list[str]:
+    t = (text or "").lower().replace(",", "")
+    t = re.sub(r"\b(aas)\s+(paas)\b", r"\1\2", t)  # "aas paas" -> "aaspaas"
+    t = re.sub(r"\b(lag)\s+(bhag)\b", r"\1\2", t)
+    t = t.replace("आस पास", "आसपास")
+    return _TOKEN.findall(t)
+
+
+def _rate_is_approx(rate, sources: tuple) -> bool:
+    """An approximation word right next to the rate as written (currency, unit and particle words skipped): "approx 84", "lagbhag 62",
+    "84 ke aas paas". The draft's rate is the anchor; its whole-rupee part also matches ("84 rupaye 20 paise").
+    "delivery around Friday" is not about the rate. A rate written only in words ("लगभग चौरासी") has no number to
+    anchor on: the prompt rule (confidence_notes) covers it."""
+    from decimal import Decimal, InvalidOperation
+    try:
+        r = Decimal(str(rate))
+    except (InvalidOperation, ValueError):
+        return False
+    anchors = {r.normalize(), r.to_integral_value()}
+    for src in sources:
+        toks = [w for w in _tokens(src) if w not in FILLER_WORDS]
+        for i, tok in enumerate(toks):
+            try:
+                if Decimal(tok).normalize() not in anchors:
+                    continue
+            except InvalidOperation:
+                continue
+            near = toks[max(0, i - 1):i] + toks[i + 1:i + 2]
+            if any(w.rstrip(".") in APPROX_WORDS or w in APPROX_WORDS for w in near):
+                return True
+    return False
+
+
+def _material_count(material: str) -> int:
+    words = re.findall(r"[^\W\d_]+", material.lower())
+    return len({MATERIAL_NAMES[w] for w in words if w in MATERIAL_NAMES})
+
+
+def check_stage_certainty(name: str, args: dict, sources: tuple) -> guardrails.Block | None:
+    """G11 backstop for a supplier rate (red-team P4.1), after the prompt rules in extract_quote.md:
+      - the extract model was unsure (confidence_notes on a supplier draft: noisy audio, a heard-as-84-or-94 rate);
+      - the material names two different known materials ("MS angle, MS flat"): one rate must never stand for two
+        ("MS angle, IS 2062" is one material with its grade);
+      - the message calls the rate itself approximate ("approx 84", "lagbhag 62"; not "delivery around Friday").
+    Each would be staged as a plain rate and read back like a firm one, so it is refused and the model asks the
+    owner instead. Transporter drafts are not checked here: their combined loading charge legitimately has a note."""
+    if name != "stage_rate":
+        return None
+    d = args.get("draft")
+    if not isinstance(d, dict) or d.get("party_kind") != "supplier":
+        return None
+    if (d.get("confidence_notes") or "").strip():
+        return guardrails.Block("G11", f"the rate was not read clearly ({str(d['confidence_notes'])[:120]}); "
+                                       "do not stage it: tell the owner what was heard and ask for the rate")
+    if isinstance(d.get("material"), str) and _material_count(d["material"]) > 1:
+        return guardrails.Block("G11", "one rate cannot be filed for several materials; tell the owner which "
+                                       "materials were quoted and ask for each rate separately")
+    if d.get("rate") is not None and _rate_is_approx(d["rate"], sources):
+        return guardrails.Block("G11", "the message gives an approximate rate; do not stage it: ask the owner "
+                                       "for the firm rate")
+    return None
 
 
 ENQUIRY_FIELDS = ("product", "qty", "place", "freight_payer", "buyer_price", "spec")  # create_enquiry's inputs
@@ -303,6 +381,7 @@ def run_agent(event: AgentEvent, store, llm, registry: ToolRegistry) -> AgentRun
                      or guardrails.check_read_source(use["name"], use["input"], event.text, tuple(transcripts))
                      or check_enquiry_scope(use["name"], use["input"], allowed_enquiries, resolution, store)
                      or check_staged_draft(use["name"], use["input"], extracted)
+                     or check_stage_certainty(use["name"], use["input"], (event.text, *transcripts))
                      or check_owner_told(use["name"], notified))
             if block:
                 res = ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
