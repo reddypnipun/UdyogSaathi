@@ -1,10 +1,24 @@
 # Nipun: progress
 
-Plan: `docs/plan/Nipun.md`. Last updated: 2026-12-08 by Claude (session 9, on Nipun's Windows PC). All code tasks for Days 1-4 are done; what is left needs
+Plan: `docs/plan/Nipun.md`. Last updated: 2026-12-10 by Claude (session 10, on Nipun's Windows PC). All code tasks for Days 1-4 are done; what is left needs
 people and is listed step by step in `docs/RUNBOOK_NIPUN.md`.
 Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an account), TODO.
 
 ## Done
+- **2026-12-10 (session 10): final audit on `main` at ab8c898** (PRs #42-#45 merged; `nipun/finish-blocked-dec8` is
+  merged as PR #42). Full suite 1891 passed, 5 skipped before this session's changes.
+  - `contracts-v1` tagged locally on ab8c898 (not pushed). Changelog "Versions" updated.
+  - Contract decision ("we pay freight"): POST /enquiries takes optional `outbound_freight_per_piece` (>= 0, only with
+    `freight_payer` "seller", 422 with "buyer"). On its own branch `nipun/N1.3-outbound-freight-contract` (35b2d5a)
+    because `api/main.py` is Tarang's and the form is Priyanshu's: they review; Priyanshu then adds the required
+    "Our freight per piece" input (the TODO in `web/src/app/enquiries/page.tsx`). Tests:
+    `api/tests/test_enquiry_outbound_freight.py` (worst cost rises by exactly the outbound freight).
+  - Guardrails: G13-G15 (live-run fixes in `agent/loop.py`) added to the coverage map; a new test fails if any guardrail
+    id in the code has no line in the map.
+  - Deck: slide 2 problem line and slide 8 ask drafted (marked DRAFT for Nipun); slide 6 and backups say 15
+    guardrails. README status table refreshed.
+  - Walk-away for the demo is now **119.28** (Tarang's PR #43 rounds the floor up so a price at it is never under it);
+    the 119.27 figures further down are history.
 - **2026-12-08 (session 9): plan audit.** Every code task in `docs/plan/Nipun.md` checked against the repo: all DONE
   (157 tests in the engine, guardrail, red-team and API-match files pass; full suite 1709 passed, 5 skipped).
   Deck Backup D now lists all 10 screenshots. Not done (people only): `contracts-v1` tag (no tag exists), deck problem
@@ -132,12 +146,12 @@ Status words: DONE (verified), PARTIAL, BLOCKED (needs a person, data or an acco
   drafts; test `api/tests/test_offline_enquiry.py`). `scripts/offline_demo.py` sets the demo UNIT_NAME when it is not
   in the environment, so beat 3 again ends with a pending quote approval (test `agent/tests/test_offline_demo.py`).
   Tests: 1709 passed, 5 skipped.
-- **Pallavi, review:** branch `pallavi/P4-tarang-fixes` (G14, quote drafted at the suggested price) is not merged;
-  Priyanshu's demo script assumes Rs 120 until it is.
-- **Nipun, contract decision:** "We pay freight" enquiries need POST /enquiries to take our outbound freight per piece
-  (Priyanshu's form is blocked on it). Contract change: decide, then a `contract` PR.
+- ~~Pallavi, review: `pallavi/P4-tarang-fixes` (G14)~~ merged by 2026-12-10; the demo script says Rs 126.73 (PR #44).
+- **Tarang and Priyanshu, review:** "we pay freight" contract change on `nipun/N1.3-outbound-freight-contract`
+  (decided 2026-12-10). After the freeze it needs the team's OK to merge; the form input is Priyanshu's.
 - **Priyanshu:** switch mock mode to the approved `web/mock` files (after the demo).
-- **Nipun:** tag `contracts-v1`; write the deck's last-slide ask; real-WhatsApp run; rehearsals.
+- **Nipun:** push the `contracts-v1` tag; confirm the deck's DRAFT problem line and ask; real-WhatsApp run;
+  rehearsals. (Session 10: tag made locally, lines drafted.)
 - **N1.1 Kickoff** - the meeting needs the whole team; run it from `docs/KICKOFF.md`.
 - **N1.2 rest** - Teammates added: Tarang (Tarang-Nanwatkar) accepted; Pallavi (pallaviGitt053) and Priyanshu
   (priyanshu-1010101) invites pending. Each teammate clones and runs `pytest -q agent api`.

@@ -50,6 +50,11 @@ gets a line here in the same `contract` PR. Newest first.
 | 2026-12-06 | `GET /market` and the `market_price` tool convert USD to INR with the live Frankfurter (ECB) rate when no team rate is set; they add `inr_per_<currency>` and `fx_source` | Additions only; existing fields unchanged. |
 
 ## Versions
-### contracts-v1 (pending sign-off)
+### contracts-v1 (tagged locally 2026-12-10 on `main` at ab8c898; Nipun pushes the tag)
 - Baseline: models, engine API, store protocol, tools, REST routes and button ids exactly as in `docs/CONTRACTS.md`
-  on 2026-12-04. `engine/tests/test_contracts.py` (9 tests) proves docs, models, seed data and engine API match.
+  on 2026-12-04, plus every change logged above up to 2026-12-07 (all additive). `engine/tests/test_contracts.py`
+  proves docs, models, seed data and engine API match; it passes at ab8c898 (full suite 1891 passed, 5 skipped).
+- The tag was late: requests were decided as they came (table above) instead of at one Day 1 freeze.
+- Push it with: `git push origin contracts-v1`
+### Next (not tagged): POST /enquiries takes optional `outbound_freight_per_piece` when we pay freight (logged in this file on that branch), on branch
+  `nipun/N1.3-outbound-freight-contract` until Tarang and Priyanshu review it.
