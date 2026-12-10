@@ -24,3 +24,4 @@ samples/voice/*.opus
 samples/voice/*.ogg
 samples/voice/*.mp3
 samples/voice/*.wav
+.vscode/
