@@ -29,6 +29,8 @@ _DELIVERY_NOTE = {
     "unknown": "WhatsApp delivery is uncertain: the message may or may not have been delivered; "
                "it will not be resent automatically and must not be resent until the owner has checked",
     None: "nothing was sent: no recipient on file",
+    "manual": "approved for manual sending: the app sent nothing; the owner may open WhatsApp and send it "
+              "themselves, and it is not known whether they have",
 }
 
 
@@ -166,6 +168,11 @@ def _approval_outcome(a) -> str:
         D.failed: "approved but NOT sent: WhatsApp did not accept it; it will not be resent automatically",
         D.unknown: "approved, but delivery is uncertain: check with the recipient before sending it again",
         D.not_attempted: "approved but NOT sent: no recipient on file",
+        D.awaiting_manual_send: "approved; the app sent nothing: send it yourself on WhatsApp",
+        D.owner_confirmed_sent: "approved; you marked it as sent on WhatsApp (your confirmation, not verified "
+                                "by the app)",
+        D.refused: "approved, then refused by a safety re-check when its WhatsApp link was asked for: no new link "
+                   "will be given (a link given earlier may already have been used); draft it again",
     }.get(a.delivery_status, "approved; delivery not recorded")
 
 
@@ -205,8 +212,10 @@ def settle_run(s, run_id: str) -> str | None:
         if any(a.status == ApprovalStatus.pending or (a.status == ApprovalStatus.approved and a.delivery_status in
                                                       (None, DeliveryStatus.sending)) for a in mine):
             return None
-        ok = (DeliveryStatus.dry_run, DeliveryStatus.accepted)
-        if any(a.status == ApprovalStatus.approved and a.delivery_status not in ok for a in mine):
+        # An approved message not sent for a known bad reason is an error. Manual mode: awaiting_manual_send and
+        # owner_confirmed_sent are a finished approval workflow (the app never sends), not a failed send.
+        bad = (DeliveryStatus.failed, DeliveryStatus.unknown, DeliveryStatus.not_attempted)
+        if any(a.status == ApprovalStatus.approved and a.delivery_status in bad for a in mine):
             status = "error"
         elif any(a.delivery_status == DeliveryStatus.refused for a in mine):
             status = "blocked"
@@ -234,10 +243,21 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     from api.deps import AgentUnavailable, get_store, process_event
     from api.whatsapp import OutboundError, send_text
     from shared.models import DeliveryStatus
+    from api import manual
+    from api.whatsapp import outbound_mode
     s = get_store()
     pending = s.get_approval(approval_id)
     if pending is None or pending.status != ApprovalStatus.pending:
         raise HTTPException(409, "not pending")  # also stops a second approval from sending again
+    mode = outbound_mode()
+    contact = None
+    if approved and mode == "invalid":
+        raise HTTPException(503, "Not approved: WHATSAPP_OUTBOUND_MODE is not valid (cloud or manual), so nothing "
+                                 "can be sent. The approval is still pending.")
+    if approved and mode == "manual":
+        # A setup problem, not an unsafe message: the approval stays pending (nothing recorded) so the owner can
+        # register the recipient and approve again. Never Party.phone, never a seed number.
+        contact = manual.contact_for(s, pending.to_party_id)  # 503 misconfigured contacts, 422 none registered
     if approved:
         # Last lines of defence, on the exact stored record, before the approval is claimed: a refused message is
         # stored as rejected and never approved, and nothing is sent. No store lock or transaction is held here.
@@ -254,11 +274,20 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
     # From here `a` is the stored record this request moved; the decision is already committed. Approvals are
     # insert-only, so its message is the one G7 checked; the send uses that checked copy (`pending`) explicitly.
     sent = failure = None
-    outcome = None  # dry_run | sent | failed | unknown | None (no recipient); only when approved
+    outcome = None  # dry_run | sent | failed | unknown | manual | None (no recipient); only when approved
     if approved:
         party = s.get_party(pending.to_party_id) if pending.to_party_id else None
         if party is None:
             s.record_delivery(a.id, DeliveryStatus.not_attempted, error="no recipient on file")
+        elif mode == "manual":
+            # The app sends nothing. The recipient's registered contact is bound to this approval for this server
+            # session, so a later contact change never redirects it (api/manual.py).
+            manual.bind(a.id, pending.to_party_id, contact)
+            if not s.record_delivery(a.id, DeliveryStatus.awaiting_manual_send):
+                log.error("approval %s: delivery record already exists; nothing recorded again", a.id)
+                raise HTTPException(409, "this approval already has a delivery record; nothing was changed")
+            outcome = "manual"
+            sent = {"manual": True, "delivery_status": DeliveryStatus.awaiting_manual_send.value}
         elif not s.record_delivery(a.id, DeliveryStatus.sending):
             # The one send claim is taken (cannot happen to the decision's winner unless records were changed by
             # hand): never send twice. The approval stands; nothing is sent by this request.
@@ -282,7 +311,7 @@ def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
         text += f"; {_DELIVERY_NOTE[outcome]}"
     event = AgentEvent(id=s.new_id("ev"), kind=EventKind.approval_decided, approval_id=a.id, text=text,
                        created_at=datetime.now())
-    if outcome is None:
+    if outcome in (None, "manual"):
         try:
             process_event(event)  # nothing was sent: other errors surface as before
         except AgentUnavailable:  # the decision is stored and stands; only the agent's acknowledgement is missing

@@ -383,14 +383,20 @@ class ApprovalStatus(str, Enum):
 class DeliveryStatus(str, Enum):
     """What happened to an approval's external message (T3.4). Only `accepted` means WhatsApp took it, and even that
     is not proof that the recipient got it. `sending` = the one send was claimed and its outcome never recorded
-    (e.g. a crash): it may have been sent. `refused` = an approve was turned into a rejection by a check."""
+    (e.g. a crash): it may have been sent. `refused` = an approve was turned into a rejection by a check, or (manual
+    mode) an approved message failed its safety re-check when its WhatsApp link was asked for: no further link.
+    Manual outbound mode (Assisted WhatsApp, batch 2): the app never sends; the owner opens WhatsApp (Click-to-Chat)
+    and presses Send. `awaiting_manual_send` = approved, nothing sent by the app. `owner_confirmed_sent` = the OWNER
+    said they sent it: their statement, not verified delivery."""
     not_attempted = "not_attempted"  # approved, but no recipient to send to: nothing sent
     sending = "sending"
     dry_run = "dry_run"  # simulated: nothing left the machine
     accepted = "accepted"
     failed = "failed"  # known not accepted
     unknown = "unknown"  # may or may not have been delivered
-    refused = "refused"  # a decision-time check refused it: nothing sent
+    refused = "refused"  # a check refused it: nothing (more) sent by the app
+    awaiting_manual_send = "awaiting_manual_send"  # manual mode: approved; the owner sends it on WhatsApp themselves
+    owner_confirmed_sent = "owner_confirmed_sent"  # manual mode: the owner says they sent it (not verified)
 
 
 class ApprovalRequest(BaseModel):

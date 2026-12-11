@@ -6,7 +6,9 @@ No route serves mock data: what is not stored yet is a 404/409, never a stand-in
 """
 from __future__ import annotations
 
+import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -20,7 +22,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 
 load_dotenv()
 
-from api import approvals, assisted, whatsapp  # noqa: E402
+from api import approvals, assisted, manual, whatsapp  # noqa: E402
 from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
@@ -37,10 +39,63 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="UdyogSaathi API", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# Manual outbound mode (or a misconfigured mode) answers browsers only from the local dashboard: its WhatsApp links
+# hold real numbers and quotes. Not authentication: the API has no login and must stay on 127.0.0.1.
+LOCAL_DASHBOARD_ORIGINS = ("http://127.0.0.1:3000", "http://localhost:3000")
+
+
+log = logging.getLogger(__name__)
+# The Host a local client uses: 127.0.0.1 or localhost, any port (the launcher's --port).
+_HOST_RE = re.compile(r"(127\.0\.0\.1|localhost)(:[0-9]{1,5})?")
+
+
+def local_request_refusal(headers) -> str | None:
+    """Manual (or invalid) outbound mode: why this request must not reach the app, or None. Defence in depth for a
+    server bound to 127.0.0.1, NOT authentication (anything that can reach the port without a browser passes):
+    - Host must be 127.0.0.1 or localhost (any port): a page on another site name that re-points to 127.0.0.1 (DNS
+      rebinding) is refused;
+    - Origin absent (a local CLI such as curl) or exactly a local dashboard origin; any other Origin, including
+      "null" (sandboxed pages, file://), is refused. Browsers send Origin on every cross-site POST, so a page on
+      another site can no longer approve, link or mark anything sent, even though it could never read the answer.
+    Reasons never repeat the header values."""
+    hosts = [v for k, v in headers if k == b"host"]
+    origins = [v for k, v in headers if k == b"origin"]
+    if len(hosts) != 1 or not _HOST_RE.fullmatch(hosts[0].decode("latin-1").lower()):
+        return "This server only answers requests addressed to 127.0.0.1 or localhost in manual WhatsApp mode."
+    if origins and (len(origins) > 1 or origins[0].decode("latin-1") not in LOCAL_DASHBOARD_ORIGINS):
+        return "This server only answers the local dashboard (or a local tool) in manual WhatsApp mode."
+    return None
+
+
+class ModeCORS:
+    """By outbound mode, decided per request. Cloud: CORS for any origin, nothing else (unchanged). Otherwise: the
+    local request boundary first (403 before any route runs, so nothing is changed), then CORS for the local
+    dashboard (preflights included)."""
+
+    def __init__(self, app):
+        self.open = CORSMiddleware(app, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+        self.local = CORSMiddleware(app, allow_origins=list(LOCAL_DASHBOARD_ORIGINS), allow_methods=["*"],
+                                    allow_headers=["*"])
+
+    async def __call__(self, scope, receive, send):
+        if whatsapp.outbound_mode() == "cloud":
+            return await self.open(scope, receive, send)
+        if scope["type"] in ("http", "websocket"):
+            why = local_request_refusal(scope.get("headers") or [])
+            if why:
+                log.warning("refused a request to %s: not from the local dashboard or a local tool", scope.get("path"))
+                if scope["type"] == "websocket":
+                    return await send({"type": "websocket.close", "code": 1008})
+                return await JSONResponse({"detail": why}, status_code=403)(scope, receive, send)
+        await self.local(scope, receive, send)
+
+
+app.add_middleware(ModeCORS)
 app.include_router(whatsapp.router)
 app.include_router(approvals.router)
 app.include_router(assisted.router)  # POST /assisted/import (ASSISTED_ENABLED=1 and dry run only)
+app.include_router(manual.router)  # Click-to-Chat link and owner-confirmed sending (WHATSAPP_OUTBOUND_MODE=manual)
 
 
 @app.exception_handler(AgentUnavailable)
@@ -372,9 +427,11 @@ class SimIn(BaseModel):
 
 
 def _require_simulation() -> None:
-    """Every /simulate route: 404 unless SIMULATE_ENABLED=1 AND WhatsApp dry run (WHATSAPP_DRY_RUN is not "0").
+    """Every /simulate route: 404 unless SIMULATE_ENABLED=1 AND WhatsApp dry run (WHATSAPP_DRY_RUN is not "0") AND
+    the cloud outbound mode (never in manual mode: simulated identities never mix with real recipients).
     These flags are not authentication: the API is unauthenticated, run it locally / privately only."""
-    if os.getenv("SIMULATE_ENABLED") != "1" or not whatsapp.is_dry_run():
+    if (os.getenv("SIMULATE_ENABLED") != "1" or not whatsapp.is_dry_run()
+            or whatsapp.outbound_mode() != "cloud"):
         raise HTTPException(404)
 
 

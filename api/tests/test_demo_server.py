@@ -209,3 +209,65 @@ def test_env_file_is_only_read(tmp_path, ran):
     before = digest(envf)
     assert launch(tmp_path, ["--live"], {}, envf) == 0
     assert digest(envf) == before
+
+
+# ---------------------------------------------------------------- Assisted WhatsApp batch 2: the three modes
+MODE_KEYS = ("WHATSAPP_OUTBOUND_MODE", "SIMULATE_ENABLED", "WHATSAPP_DRY_RUN", "USE_FAKE_LLM")
+CONTACT = "910000009021"  # a made-up test contact
+
+
+@pytest.mark.parametrize("argv,want", [
+    (["--live"], {"WHATSAPP_OUTBOUND_MODE": "cloud", "SIMULATE_ENABLED": "1", "WHATSAPP_DRY_RUN": "1",
+                  "USE_FAKE_LLM": "0"}),
+    (["--offline"], {"WHATSAPP_OUTBOUND_MODE": "cloud", "SIMULATE_ENABLED": "1", "WHATSAPP_DRY_RUN": "1",
+                     "USE_FAKE_LLM": "1"}),
+    (["--manual"], {"WHATSAPP_OUTBOUND_MODE": "manual", "SIMULATE_ENABLED": "0", "WHATSAPP_DRY_RUN": "1",
+                    "USE_FAKE_LLM": "0"}),
+])
+def test_each_mode_forces_its_outbound_settings(tmp_path, ran, argv, want):
+    """live/offline stay simulated (cloud mode, simulation on) whatever .env says; manual turns simulation off."""
+    envf = env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY, WHATSAPP_OUTBOUND_MODE="manual" if argv != ["--manual"]
+                    else "cloud", SIMULATE_ENABLED="0" if argv != ["--manual"] else "1", WHATSAPP_DRY_RUN="0",
+                    MANUAL_WHATSAPP_CONTACTS=f"b_auto={CONTACT}")
+    environ = {}
+    assert launch(tmp_path, argv, environ, envf) == 0
+    assert {k: environ[k] for k in MODE_KEYS} == want
+    assert ("ASSISTED_ENABLED" in environ) == (argv == ["--manual"])
+    if argv == ["--manual"]:
+        assert environ["ASSISTED_ENABLED"] == "1"
+    ((_, kwargs),) = ran
+    assert kwargs["host"] == "127.0.0.1" and kwargs["workers"] == 1
+
+
+def test_manual_mode_needs_the_gemini_key(tmp_path, ran, capsys):
+    assert launch(tmp_path, ["--manual"], {}) == 2
+    assert "GEMINI_API_KEY" in capsys.readouterr().err and ran == [] and not (tmp_path / "demo").exists()
+
+
+@pytest.mark.parametrize("contacts", ["b_auto", "b_none=910000009021", "b_auto=910000000099",
+                                      "b_auto=910000009021,s_sharma=910000009021",
+                                      "b_auto=910000000021",  # its own seed number
+                                      "b_auto=910000009021,s_sharma=910000000013"])  # another party's seed number
+def test_manual_mode_refuses_invalid_contacts_and_creates_nothing(tmp_path, ran, capsys, contacts):
+    envf = env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY, MANUAL_WHATSAPP_CONTACTS=contacts)
+    assert launch(tmp_path, ["--manual"], {}, envf) == 2
+    err = capsys.readouterr().err
+    assert "MANUAL_WHATSAPP_CONTACTS is not valid" in err
+    for number in ("910000009021", "910000000099", "910000000021", "910000000013"):
+        assert number not in err
+    if "9100000000" in contacts.replace("910000000099", ""):
+        assert "made-up demo number" in err
+    assert ran == [] and not (tmp_path / "demo").exists()
+
+
+def test_manual_mode_output_names_parties_never_numbers(tmp_path, ran, capsys):
+    envf = env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY, MANUAL_WHATSAPP_CONTACTS=f"s_sharma=910000009001,b_auto={CONTACT}")
+    assert launch(tmp_path, ["--manual"], {}, envf) == 0
+    out = capsys.readouterr().out
+    assert "MANUAL" in out and "b_auto, s_sharma" in out and "sends nothing" in out and "public tunnel" in out
+    assert CONTACT not in out and "910000009001" not in out and SECRET_KEY not in out
+
+
+def test_manual_mode_without_contacts_starts_and_says_no_link_can_be_made(tmp_path, ran, capsys):
+    assert launch(tmp_path, ["--manual"], {}, env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY)) == 0
+    assert "none (no WhatsApp link can be made)" in capsys.readouterr().out

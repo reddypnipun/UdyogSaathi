@@ -640,6 +640,19 @@ def is_dry_run() -> bool:
     return os.getenv("WHATSAPP_DRY_RUN", "1") != "0"
 
 
+OUTBOUND_MODES = ("cloud", "manual")
+
+
+def outbound_mode() -> str:
+    """WHATSAPP_OUTBOUND_MODE: "cloud" (unset or empty: the default; dry run or the WhatsApp Cloud API as before) or
+    "manual" (Assisted WhatsApp: the app never sends; the owner sends approved messages through Click-to-Chat).
+    Anything else is "invalid" and fails closed: nothing is sent and approvals cannot be approved."""
+    v = os.getenv("WHATSAPP_OUTBOUND_MODE", "")
+    if v == "":
+        return "cloud"
+    return v if v in OUTBOUND_MODES else "invalid"
+
+
 def transport_log() -> list[dict]:
     """Copies of the logged send attempts, oldest first (values are immutable: str, tuple, int, None)."""
     with _transport_lock:
@@ -712,6 +725,10 @@ def _payload(to: str, kind: str, body: str, buttons) -> dict:
 def _send(to, kind: str, body, buttons=(), *, client: httpx.Client | None = None) -> dict:
     """Validate, then dry run or one live POST. Never raises for a send outcome: returns the logged entry."""
     ids = _button_ids(buttons) if kind == "buttons" else ()
+    mode = outbound_mode()
+    if mode != "cloud":  # manual or misconfigured: never a dry run that looks like a send, never a Meta call
+        return _record(to, kind, ids, "failed", reason="automatic WhatsApp sending is off (manual outbound mode)"
+                       if mode == "manual" else "WHATSAPP_OUTBOUND_MODE is not valid: nothing is sent")
     problem = _check_message(to, kind, body, buttons)
     if problem:
         return _record(to, kind, ids, "failed", reason=problem)
@@ -835,6 +852,13 @@ def deliver_run_notifications(store, owner_texts, staged_rates, approvals) -> li
         owner = store.settings().owner_phone
     except Exception:  # noqa: BLE001 - a broken store must not break delivery bookkeeping
         owner = ""
+    if outbound_mode() != "cloud":
+        # Manual (or misconfigured) mode: nothing goes to WhatsApp, the owner included. The owner reads the same
+        # news on the dashboard: the owner outbox (GET /owner/outbox, already stored by notify_owner), rates
+        # awaiting confirmation (GET /rates) and pending approvals (GET /approvals). Recorded as skipped, no body.
+        reason = "manual outbound mode: the owner reads this on the dashboard"
+        return [_record(owner, "text", (), "skipped", reason=reason)
+                for _ in range(len(owner_texts) + len(staged_rates) + len(approvals))]
     items = [("text", t, ()) for t in owner_texts]
     for r in staged_rates:
         items.append(_safely_build(lambda r=r: _rate_item(store, r)))

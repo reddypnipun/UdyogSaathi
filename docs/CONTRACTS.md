@@ -9,6 +9,9 @@ T3.4: `DeliveryStatus` (enum) and read-only `ApprovalRequest.delivery_status`, `
 Assisted WhatsApp (batch 1): `Channel.manual_text` = a written message the owner copied from their own WhatsApp and
 imported with `POST /assisted/import`, naming its sender from the party book. Owner-provided, not webhook-verified,
 still untrusted. Stored as text in SqlStore's `raw_inputs.channel` (no schema change); counts as written.
+Assisted WhatsApp (batch 2, manual outbound): `DeliveryStatus.awaiting_manual_send` (approved; the app sent nothing;
+the owner sends it from their own WhatsApp) and `owner_confirmed_sent` (the owner says they sent it: their statement,
+not verified delivery). Stored as text in `approval_deliveries.delivery_status` (no schema change).
 Money/weight: `Decimal`, serialised as strings in JSON.
 
 ## 2. Engine API - `engine/__init__.py` (Nipun)
@@ -87,6 +90,11 @@ Added in T3.4 (approved by Nipun):
   made the change. SqlStore: one transaction; the first record is an INSERT on the `approval_id` primary key, later
   ones a guarded `UPDATE ... WHERE delivery_status = 'sending'`. InMemoryStore: the approval lock.
 - Approvals read back with their record (`delivery_*` fields; `None` = no record).
+- Assisted batch 2 (approved by Nipun), `agent.store.delivery_move_allowed`, both stores: `awaiting_manual_send` only as
+  the first record of an approved approval (like `sending`); `owner_confirmed_sent` only from `awaiting_manual_send`;
+  `refused` also from `awaiting_manual_send` (approved, link re-check failed), not only as the first record of a
+  rejected one. Nothing moves out of `owner_confirmed_sent` or `refused`. SqlStore: later records are an UPDATE
+  guarded on the status read in the same transaction (was: guarded on `sending`).
 
 Owner identity: the owner's number is configuration (`OWNER_PHONE`, passed to the store at start-up), never stored
 data. `settings().owner_phone` is that number; `save_settings` cannot change it; SqlStore has no owner column.
@@ -232,6 +240,60 @@ Delivery record and run status (T3.4):
   crash between the decision and the send claim leaves an approved approval with no record: the run then stays
   `waiting_approval` (honest: the outcome is unknown); there is no automatic recovery or retry.
 
+Manual outbound mode (Assisted WhatsApp batch 2, approved by Nipun; `api/manual.py`):
+- `WHATSAPP_OUTBOUND_MODE`: `cloud` (unset/empty = default; unchanged: dry run unless `WHATSAPP_DRY_RUN=0`, then the
+  Cloud API) or `manual`. Any other value (case and spaces count) is invalid and fails closed: no send of any kind,
+  approve answers 503 (still pending; reject works), the manual routes and `/simulate` answer 404, CORS as manual.
+  `ASSISTED_ENABLED` and this mode never turn each other on.
+- Manual: the app never sends. `whatsapp._send` refuses every message before any network use whatever
+  `WHATSAPP_DRY_RUN` says (recorded `failed`, "automatic WhatsApp sending is off"); after each run the owner's news is
+  recorded `skipped` (no body) and read on the dashboard: `GET /owner/outbox`, `GET /rates`, `GET /approvals`. No
+  owner WhatsApp number is needed. Every `/simulate` route answers 404. CORS allows only `http://127.0.0.1:3000` and
+  `http://localhost:3000` (cloud mode: any origin, unchanged).
+- Local request boundary (manual and invalid mode, every route, before any handler; cloud mode unchanged): **403**
+  `{"detail": ...}` and nothing changed unless the `Host` is `127.0.0.1` or `localhost` (any port) and the `Origin` is
+  absent (a local tool such as curl) or exactly one of the two dashboard origins. `Origin: null` is refused. A
+  dashboard preflight still works; a preflight from elsewhere gets 403. Defence in depth against other websites
+  and DNS rebinding in the owner's browser, NOT authentication: anything able to reach the port without a browser
+  passes.
+- Recipients: `MANUAL_WHATSAPP_CONTACTS` = `party_id=digits,...` (8-15 digits, no "+"; `.env` only, never committed):
+  consenting demo/test contacts for existing suppliers, transporters and buyers. `Party.phone` and seed numbers are
+  never used for a link. Read once per server process and then fixed. Invalid (malformed entry, duplicate party or
+  number, unknown party, owner or other non-recipient type, the owner's own number, any made-up number of the demo
+  seed `engine/seed/steel_brackets.json`, for whichever party): every manual approve and link answers 503, naming
+  parties, never numbers. The seed-number rule applies to this register only, not to party phones. Passing does not
+  prove who owns a number or that they agreed; whoever configures it is responsible. Not production contact
+  management.
+- Approve (`/decide`, or a WhatsApp `approve:` button): no registered contact for the recipient = 422, the approval
+  stays pending, nothing recorded. Then every existing check (section 4) unchanged; then the atomic decision; then the
+  record `awaiting_manual_send`; the registered number is bound to the approval for this server process. `sent` =
+  `{"manual": true, "delivery_status": "awaiting_manual_send"}`. The agent's `approval_decided` text says the app sent
+  nothing and that it is not known whether the owner has.
+- Link: only for an approved approval with `awaiting_manual_send`, whose bound contact still equals the register (an
+  approval from an earlier server process has no binding: 409, draft and approve it again; nothing recorded). Every
+  request repeats the approval-time checks on the stored record (expiry, re-cost now, G5, G7, G8; the rate-request
+  template, recipient and `UNIT_NAME`). A failure records `refused` (no link ever again for it; a link given earlier
+  may already have been used) and answers 422. The URL is
+  `https://wa.me/<registered digits>?text=<stored preview_text, UTF-8 percent-encoded, nothing left unencoded>`;
+  never logged or put in a trace. Link requests, refusals and owner confirmations are serialised in-process and the
+  approval is read again before a link is returned. Asking for a link never changes the record or proves anything
+  was sent or that WhatsApp opened.
+- Run settlement: `awaiting_manual_send` and `owner_confirmed_sent` count as done (not an error); an approved message
+  whose link was refused makes the run `blocked`. Outcome lines: "approved; the app sent nothing: send it yourself on
+  WhatsApp", "approved; you marked it as sent on WhatsApp (your confirmation, not verified by the app)".
+- `GET /quotes`: a manual quote stays `approved` (`sent` only ever means the Cloud API accepted it); see
+  `delivery_status`.
+- Limits: the register binding and the serialisation are process-local (one worker, as the launcher runs); a restart
+  needs a new approval for a link. Local only: links hold real numbers and quotes; the flag, CORS, the request
+  boundary and the 127.0.0.1 binding are not authentication; never expose manual mode (no public tunnel).
+- Dashboard before Batch 3 (Priyanshu) is NOT compatible with manual mode: the Approve button says "Approve and send";
+  after approving, the result reads "Send result not recognised" and Recent decisions shows the raw status in the
+  failure colour (`delivery.ts` has no label for the new states); the costing view shows the raw status; there is no
+  way to get the link or mark it sent; the Simulate box reports "Simulation is off" (expected) and the owner phone
+  panel falls back to the outbox notes. Batch 3: add the two states to `DeliveryStatus` / `DELIVERY` labels, read
+  `sent.manual`, an "Open WhatsApp" action (POST the link route, open the URL, never cache it) and a separate "I sent
+  it" action.
+
 ## 5. REST API - `api/main.py` (Tarang) used by `web/` (Priyanshu)
 | Method + path | Returns | Ready |
 |---|---|---|
@@ -248,6 +310,9 @@ Delivery record and run status (T3.4):
 | GET /approvals?status=pending | ApprovalRequest[] oldest first, each with its read-only `delivery_status` (`not_attempted`, `sending`, `dry_run`, `accepted`, `failed`, `unknown`, `refused`, or null = no record), `delivery_message_id`, `delivery_error`, `delivery_updated_at` | Day 2; T3.4 |
 | GET /quotes | Quote[] oldest first, derived from `send_quote` approvals and their delivery records (no separate store), each plus `delivery_status`, `delivery_message_id`, `delivery_error`. `id` = `approval_id`. `status`: `pending_approval` (`expired` once `valid_until` has passed), `rejected` (owner or a check), `sent` ONLY when WhatsApp accepted it, otherwise `approved` (dry run = simulated, failed, unknown or no record: see `delivery_status`). Approvals that cannot be read as a quote are left out | T3.4 |
 | POST /approvals/{id}/decide {approved, note} | {ok, status, sent}; `sent` = `{dry_run: true}`, `{status: "sent", message_id}` (WhatsApp accepted it; not proof of delivery) or null (rejected / no recipient). 409 not pending (or another decision won first: only the winner can send), 422 a refused message (G3/G5/G7/G8, expired or no readable validity, not costable today, an unverifiable quote or rate request; checked on the stored record before the approval is claimed, see section 4; the approval is stored as rejected; if another decision won meanwhile it is a 409 and that decision stands), **502** `{detail: string}` when the approved message failed or its outcome is unknown: the approval stays approved and nothing is resent automatically; the detail says whether it was not sent or may already have been delivered (check before resending by hand) | Day 2 |
+| POST /approvals/{id}/decide, manual mode (Assisted B2) | As above, but nothing is sent: `sent` = `{"manual": true, "delivery_status": "awaiting_manual_send"}`. Also **422** no registered contact for the recipient (still pending, nothing recorded) and **503** misconfigured contacts or an invalid `WHATSAPP_OUTBOUND_MODE` (still pending). Never 502 (no send) | Assisted B2 |
+| POST /approvals/{id}/whatsapp-link (no body) | Manual mode only (else 404). 200 `{approval_id, url, recipient: {party_id, name, phone_masked}, delivery_status: "awaiting_manual_send"}` with `Cache-Control: no-store`; `url` = `https://wa.me/<digits>?text=<encoded approved text>`. May be repeated (same link; nothing changes). **404** unknown approval; **409** pending, rejected, refused, already marked sent, approved in another mode, or approved in an earlier server session (draft and approve again); **422** no registered contact, or the re-check failed (recorded `refused`: no link again); **503** misconfigured contacts. POST because a failed re-check writes `refused`. In manual mode every route (these three included) answers **403** to a foreign Host or Origin (section 4, local request boundary) | Assisted B2 |
+| POST /approvals/{id}/manual-sent (no body) | Manual mode only (else 404). The owner says they sent it on WhatsApp: 200 `{ok: true, approval_id, delivery_status: "owner_confirmed_sent"}` (their statement, not verified). **404** unknown approval; **409** not `awaiting_manual_send` (pending, rejected, refused, already marked) | Assisted B2 |
 | GET /runs | AgentRun[] newest first | Day 2 |
 | GET /runs/{id}/steps | AgentStep[] | Day 2 |
 | GET /owner/outbox | string[] (messages the agent sent the owner) | Day 2 |
@@ -259,7 +324,8 @@ Delivery record and run status (T3.4):
 | GET/POST /webhook/whatsapp | Meta webhook | Day 1-2 |
 | POST /assisted/import {party_id, text, request_id} | {raw_input_id, run_id, status, replayed}. Assisted WhatsApp: the owner pastes a same-day written message and picks its sender. `party_id` 1-64 of `[A-Za-z0-9_-]`; `text` 1-4096 characters, not only whitespace, stored exactly as pasted; `request_id` a UUID (8-4-4-4-12 hex, case-insensitive) chosen per submission; unknown keys = 422. The sender must be a supplier, transporter or buyer in the party book (404 unknown party; 422 any other type, or a party whose phone is `OWNER_PHONE`): it is always an `inbound_message` from that party (its G1 tools, G10, G15), never an `owner_message`. Saved as a `RawInput` with channel `manual_text`, `received_at` = import time (no original WhatsApp time is claimed), then the same path as a WhatsApp message (`whatsapp.run_inbound` -> `process_event`). 503 agent not available: nothing stored or claimed, the same `request_id` may be retried. Idempotency (process-local, at most 1000 ids, lost on restart, one worker): same id and content again = the first answer with `replayed: true` and no new run; 409 while it is still processing, if it failed after it was accepted (it may already have had effects: check Agent activity, rates, enquiries and approvals before importing again; never retried automatically), or if the id was used for another sender or text; 503 when every remembered id is still processing (nothing stored); the oldest finished id is forgotten first, one in progress never. 500 a failure after it was accepted (same detail as that 409). 404 unless `ASSISTED_ENABLED=1` AND dry run (also for well-formed JSON with invalid fields; a body that is not valid JSON may be answered 422 first; nothing is stored or claimed either way). Not authentication: local only | Assisted B1 |
 
-Simulation gate (every `/simulate` route): 404 unless `SIMULATE_ENABLED=1` AND dry run (`WHATSAPP_DRY_RUN` not "0").
+Simulation gate (every `/simulate` route): 404 unless `SIMULATE_ENABLED=1` AND dry run (`WHATSAPP_DRY_RUN` not "0")
+AND `WHATSAPP_OUTBOUND_MODE` is cloud (Assisted B2: never in manual or an invalid mode).
 Simulated transport, real workflow: same handlers, checks, decisions and stores. Local and demo use only: the flags
 are not authentication and the API has no login, so it must not be exposed publicly.
 

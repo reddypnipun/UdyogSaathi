@@ -761,7 +761,8 @@ class SqlStore:
     def record_delivery(self, approval_id, status, message_id=None, error=None) -> bool:
         """One write transaction: read the approval's decision and delivery record, apply the one-way rule
         (agent.store.delivery_move_allowed), write. The first record is an INSERT on the approval_id primary key
-        (a concurrent second claim conflicts and changes nothing); later ones are guarded UPDATEs from 'sending'."""
+        (a concurrent second claim conflicts and changes nothing); later ones are UPDATEs guarded on the status read
+        in this transaction (compare-and-set: a concurrent change makes it update nothing)."""
         status = DeliveryStatus(status)
         d = approval_deliveries
         with self._write() as c:
@@ -781,7 +782,7 @@ class SqlStore:
                 done = 1 if inserted is not None else 0
             else:
                 done = c.execute(update(d).where(d.c.approval_id == approval_id,
-                                                 d.c.delivery_status == DeliveryStatus.sending.value)
+                                                 d.c.delivery_status == current)
                                  .values(**values)).rowcount
             return done == 1
 
