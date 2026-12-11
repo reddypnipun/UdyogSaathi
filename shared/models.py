@@ -36,6 +36,10 @@ class Channel(str, Enum):
     # Assisted WhatsApp: a written message the owner copied from their own WhatsApp and imported, naming its sender
     # from the party book (POST /assisted/import). Owner-provided, NOT webhook-verified; the text is still untrusted.
     manual_text = "manual_text"
+    # Assisted WhatsApp batch 4: a voice note the owner saved from their own WhatsApp and uploaded, naming its sender
+    # (POST /assisted/import-audio), transcribed by the real STT provider. Owner-provided, NOT webhook-verified, and
+    # SPOKEN: never a written quotation (read_tools.is_written), so its rates are never firm. Transcript untrusted.
+    manual_voice = "manual_voice"
 
 
 class Unit(str, Enum):

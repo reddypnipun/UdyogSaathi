@@ -4,6 +4,8 @@ from datetime import date, datetime, timezone
 from decimal import Decimal as D
 from types import SimpleNamespace
 
+import pytest
+
 from agent.store import InMemoryStore
 from agent.tools.read_tools import ExtractIn, extract_quote, message_date, quote_input
 from shared.models import AgentEvent, Channel, EventKind, QuoteDraft, RawInput
@@ -81,6 +83,26 @@ def test_voice_note_draft_is_not_written_whatever_the_model_says():
 def test_text_and_photo_messages_are_written():
     assert run_extract(Channel.text, model_says=False) is True
     assert run_extract(Channel.photo, model_says=False) is True
+
+
+def test_an_imported_voice_note_is_not_written_whatever_the_model_says():
+    assert run_extract(Channel.manual_voice, model_says=True) is False
+
+
+@pytest.mark.parametrize("channel,written", [
+    (Channel.text, True), (Channel.photo, True), (Channel.dashboard, True), (Channel.simulate, True),
+    (Channel.manual_text, True), (Channel.voice, False), (Channel.manual_voice, False),
+])
+def test_every_channel_keeps_its_classification(channel, written):
+    """Each existing channel as before the allow-list; both spoken channels are never written."""
+    for model_says in (True, False):
+        assert run_extract(channel, model_says=model_says) is written
+
+
+def test_every_channel_is_classified_and_only_the_known_written_ones_are_written():
+    from agent.tools.read_tools import WRITTEN_CHANNELS
+    assert WRITTEN_CHANNELS == {Channel.text, Channel.photo, Channel.dashboard, Channel.simulate, Channel.manual_text}
+    assert set(Channel) - WRITTEN_CHANNELS == {Channel.voice, Channel.manual_voice}
 
 
 def test_no_stored_message_keeps_the_model_value():

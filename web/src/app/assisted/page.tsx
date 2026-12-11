@@ -29,7 +29,7 @@ export default function AssistedPage() {
         <ErrorNote message={`${mode.label}: importing messages and instructing the agent are not open on this server.`} />
       )}
       <div className="grid gap-6 lg:grid-cols-2">
-        <MessageForm kind="import" enabled={!!caps?.assisted_import} />
+        <MessageForm kind="import" enabled={!!caps?.assisted_import} audio={caps?.audio_import === true} />
         <MessageForm kind="instruction" enabled={!!caps?.owner_instructions} />
       </div>
     </div>

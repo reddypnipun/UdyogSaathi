@@ -129,7 +129,8 @@ def test_capabilities_match_the_route_gates(store, monkeypatch, env_over, want):
     for k, v in env_over.items():
         monkeypatch.setenv(k, v)
     r = client.get("/capabilities")
-    assert r.status_code == 200 and r.json() == want
+    # batch 4 adds audio_import: off here (fake STT); its own gate is tested in test_audio_import.py
+    assert r.status_code == 200 and r.json() == want | {"audio_import": False}
     assert r.headers["cache-control"] == "no-store"
     # each flag is what its route actually does (an invalid body: 422 when open, 404 when closed; nothing runs)
     assert (client.post("/assisted/import", json={"bogus": 1}).status_code == 422) == want["assisted_import"]

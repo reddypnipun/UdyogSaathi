@@ -271,3 +271,39 @@ def test_manual_mode_output_names_parties_never_numbers(tmp_path, ran, capsys):
 def test_manual_mode_without_contacts_starts_and_says_no_link_can_be_made(tmp_path, ran, capsys):
     assert launch(tmp_path, ["--manual"], {}, env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY)) == 0
     assert "none (no WhatsApp link can be made)" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- Assisted WhatsApp batch 4: voice-note imports
+STT_SECRET = "gsk-test-stt-secret-do-not-print"
+
+
+def test_manual_keeps_real_stt_when_configured_and_never_prints_the_key(tmp_path, ran, capsys):
+    envf = env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY, STT_PROVIDER="groq", STT_API_KEY=STT_SECRET)
+    environ = {}
+    assert launch(tmp_path, ["--manual"], environ, envf) == 0
+    assert environ["STT_PROVIDER"] == "groq" and environ["ASSISTED_ENABLED"] == "1"
+    out = capsys.readouterr()
+    assert "voice-note import: ON" in out.out and "not yet verified" in out.out
+    assert STT_SECRET not in out.out + out.err
+
+
+@pytest.mark.parametrize("values", [{}, {"STT_PROVIDER": "groq"}, {"STT_PROVIDER": "groq", "STT_API_KEY": "  "},
+                                    {"STT_PROVIDER": "fake", "STT_API_KEY": STT_SECRET},
+                                    {"STT_PROVIDER": "openai", "STT_API_KEY": STT_SECRET}],
+                         ids=["none", "no-key", "blank-key", "fake", "other-provider"])
+def test_manual_without_real_stt_forces_fake_and_keeps_text_imports(tmp_path, ran, capsys, values):
+    environ = {}
+    assert launch(tmp_path, ["--manual"], environ, env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY, **values)) == 0
+    assert environ["STT_PROVIDER"] == "fake" and environ["ASSISTED_ENABLED"] == "1"
+    out = capsys.readouterr().out
+    assert "voice-note import: off" in out and "text imports are on" in out and STT_SECRET not in out
+
+
+@pytest.mark.parametrize("argv", [["--live"], ["--offline"]])
+def test_live_and_offline_stay_on_fake_stt_even_when_groq_is_configured(tmp_path, ran, capsys, argv):
+    environ = {}
+    envf = env_file(tmp_path, GEMINI_API_KEY=SECRET_KEY, STT_PROVIDER="groq", STT_API_KEY=STT_SECRET)
+    assert launch(tmp_path, argv, environ, envf) == 0
+    assert environ["STT_PROVIDER"] == "fake" and "ASSISTED_ENABLED" not in environ
+    out = capsys.readouterr().out
+    assert "speech-to-text: fake transcript" in out and "voice-note import" not in out and STT_SECRET not in out

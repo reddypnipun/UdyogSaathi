@@ -76,7 +76,35 @@ export const api = {
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body ?? {}),
   /** A POST that runs the agent: waits up to AGENT_TIMEOUT_MS, then fails with status -1 (outcome unknown). */
   postLong: <T>(path: string, body: unknown) => request<T>("POST", path, body, AGENT_TIMEOUT_MS),
+  postAudio,
 };
+
+/** POST /assisted/import-audio: the file's bytes as the raw body (no multipart), sender and request id in the query.
+ *  Transcription and the agent run take a while: same timeout as postLong. Mocks never fake a transcript: the route
+ *  is not there in mock mode (404), and mock capabilities never offer it. */
+async function postAudio<T>(partyId: string, requestId: string, file: Blob): Promise<T> {
+  if (USE_MOCKS) throw new ApiError(404, "Voice-note import is not available with mock data.");
+  const q = new URLSearchParams({ party_id: partyId, request_id: requestId });
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), AGENT_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}/assisted/import-audio?${q}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+      cache: "no-store",
+      signal: abort.signal,
+    });
+  } catch {
+    if (abort.signal.aborted) throw new ApiError(-1, `No answer from the API within ${Math.round(AGENT_TIMEOUT_MS / 1000)} s.`);
+    throw new ApiError(0, `Cannot reach the API at ${API_URL}. Is it running?`);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) throw new ApiError(res.status, await readError(res));
+  return (await res.json()) as T;
+}
 
 // ---------------- mock mode
 // Everything the mocks can change lives in memory (reload the page to reset): Approve / Reject removes the card,
@@ -124,8 +152,8 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
     if (p === "/capabilities")
       return (
         MOCK_MANUAL
-          ? { outbound_mode: "manual", assisted_import: true, owner_instructions: true, simulation: false, dry_run: true }
-          : { outbound_mode: "cloud", assisted_import: false, owner_instructions: false, simulation: true, dry_run: true }
+          ? { outbound_mode: "manual", assisted_import: true, owner_instructions: true, simulation: false, dry_run: true, audio_import: false }
+          : { outbound_mode: "cloud", assisted_import: false, owner_instructions: false, simulation: true, dry_run: true, audio_import: false }
       ) satisfies Capabilities as T;
     if (p === "/runs") return structuredClone(world.runs) as T;
     if ((m = p.match(/^\/runs\/([^/]+)\/steps$/))) return world.steps.filter((s) => s.run_id === m![1]) as T;

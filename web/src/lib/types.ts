@@ -304,6 +304,7 @@ export interface Capabilities {
   owner_instructions: boolean; // POST /owner/instruction is open
   simulation: boolean; // /simulate/* are open
   dry_run: boolean;
+  audio_import: boolean; // POST /assisted/import-audio is open (real speech-to-text configured, not verified)
 }
 
 // POST /assisted/import (a supplier's, transporter's or buyer's WhatsApp message, pasted by the owner) and
@@ -322,6 +323,10 @@ export interface SubmitOut {
   run_id: string;
   status: RunStatus;
   replayed: boolean;
+}
+// POST /assisted/import-audio?party_id=&request_id= with the audio file as the raw body: also what was heard.
+export interface AudioSubmitOut extends SubmitOut {
+  transcript: string;
 }
 
 // POST /approvals/{id}/whatsapp-link (manual mode). Cache-Control: no-store; never stored by the dashboard.

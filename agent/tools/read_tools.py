@@ -124,16 +124,22 @@ def message_date(ctx: ToolContext) -> Optional[date]:
     return (when.astimezone(IST) if when.tzinfo else when).date()
 
 
+# Channels whose message was WRITTEN by the sender. An allow-list, so anything else (voice, manual_voice, and any
+# channel added later) counts as spoken: it fails safe, never turning a spoken rate into a firm written quote.
+WRITTEN_CHANNELS = frozenset({Channel.text, Channel.photo, Channel.dashboard, Channel.simulate, Channel.manual_text})
+
+
 def is_written(ctx: ToolContext) -> Optional[bool]:
-    """Whether the message being handled was written (text, photo, dashboard) or spoken (voice note), from its
-    RawInput channel. None if the event has no stored message: then the extract model's value stays.
-    The extract model only sees the text, so it cannot know; found live: a voice transcript came back is_written=true."""
+    """Whether the message being handled was written (text, photo, dashboard, simulate, manual_text) or spoken (voice,
+    manual_voice, anything else), from its RawInput channel. None if the event has no stored message: then the extract
+    model's value stays. The extract model only sees the text, so it cannot know; found live: a voice transcript came
+    back is_written=true. An owner-confirmed transcript is still not a written commitment from the sender."""
     raw_id = getattr(ctx.event, "raw_input_id", None)
     store = getattr(ctx, "store", None)
     raw = store.get_raw_input(raw_id) if raw_id and store is not None else None
     if raw is None:
         return None
-    return raw.channel != Channel.voice
+    return raw.channel in WRITTEN_CHANNELS
 
 
 def quote_input(party_kind: str, text: str, msg_date: Optional[date]) -> str:

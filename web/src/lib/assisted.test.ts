@@ -2,8 +2,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  AUDIO_ACCEPT,
+  AUDIO_MAX_BYTES,
+  type AudioPayload,
   type LinkWindow,
   MOCK_WHATSAPP_URL,
+  audioFileProblem,
+  fileSize,
+  nextAudioSubmission,
   type Retryable,
   approveThenLink,
   openFreshLink,
@@ -28,6 +34,7 @@ const caps = (over: Partial<Capabilities>): Capabilities => ({
   owner_instructions: false,
   simulation: false,
   dry_run: true,
+  audio_import: false,
   ...over,
 });
 const URL_OK = "https://wa.me/910000009021?text=Namaste%20ji%0AQuote%3A%20Rs%20126.73%2Fpc%20%26%20GST%20%E2%82%B9";
@@ -421,5 +428,119 @@ describe("imports and instructions", () => {
       payload: p,
       why: "ambiguous",
     });
+  });
+});
+
+describe("batch 4: voice-note imports", () => {
+  test("the accepted formats match the API's list (.opus is an Ogg voice note)", () => {
+    assert.equal(AUDIO_ACCEPT, ".opus,.ogg,.m4a,.mp3,.wav,.webm");
+    assert.equal(AUDIO_MAX_BYTES, 16 * 1024 * 1024);
+  });
+  test("a WhatsApp voice note and the other formats pass the browser's check", () => {
+    for (const name of ["PTT-20261212-WA0003.opus", "voice.OGG", "a.m4a", "a.mp3", "a.wav", "a.webm"])
+      assert.equal(audioFileProblem({ name, size: 2048 }), null, name);
+  });
+  test("unsupported, empty and oversized files get a clear reason", () => {
+    assert.match(audioFileProblem({ name: "note.amr", size: 10 })!, /Not a supported voice note/);
+    assert.match(audioFileProblem({ name: "setup.exe", size: 10 })!, /Not a supported voice note/);
+    assert.match(audioFileProblem({ name: "voice.opus.exe", size: 10 })!, /Not a supported voice note/);
+    assert.match(audioFileProblem({ name: "voice.opus", size: 0 })!, /empty/);
+    assert.match(audioFileProblem({ name: "voice.opus", size: AUDIO_MAX_BYTES + 1 })!, /limit is 16\.0 MB/);
+    assert.equal(audioFileProblem({ name: "voice.opus", size: AUDIO_MAX_BYTES }), null);
+  });
+  test("file sizes read plainly", () => {
+    assert.equal(fileSize(900), "900 bytes");
+    assert.equal(fileSize(2048), "2.0 KB");
+    assert.equal(fileSize(3 * 1024 * 1024), "3.0 MB");
+  });
+
+  const fileA = { name: "voice.opus" }; // stands in for a File object: identity is what counts
+  const fileB = { name: "voice.opus" }; // same name, different file
+  let n = 0;
+  const newId = () => `id-${++n}`;
+  const first = () => {
+    const s = nextAudioSubmission(null, { party_id: "s_sharma", file: fileA }, newId);
+    assert.ok("payload" in s);
+    return s.payload;
+  };
+  const out = (status: string) => ({ raw_input_id: "raw_1", run_id: "run_1", status, replayed: false }) as SubmitOut;
+
+  test("an ambiguous upload is retried with the very same File, sender and id", () => {
+    const payload = first();
+    const pending = retryableAfter(classifySubmit({ ok: false, status: -1, detail: "timeout" }, { audio: true }), payload);
+    assert.deepEqual(pending, { payload, why: "ambiguous" });
+    const again = nextAudioSubmission(pending, { party_id: "s_sharma", file: fileA }, newId);
+    assert.ok("payload" in again && again.reused && again.payload === payload && again.payload.file === fileA);
+  });
+  test("a different file with the same name, or another sender, is not the same submission", () => {
+    const pending: Retryable<AudioPayload> = { payload: first(), why: "ambiguous" };
+    assert.deepEqual(nextAudioSubmission(pending, { party_id: "s_sharma", file: fileB }, newId), { needsConfirm: true });
+    assert.deepEqual(nextAudioSubmission(pending, { party_id: "b_auto", file: fileA }, newId), { needsConfirm: true });
+    const chosen = nextAudioSubmission(pending, { party_id: "s_sharma", file: fileB }, newId, true);
+    assert.ok("payload" in chosen && !chosen.reused && chosen.payload.request_id !== pending.payload.request_id);
+  });
+  test("a failed transcription (502) stored nothing: the same voice note may simply be retried", () => {
+    const payload = first();
+    const o = classifySubmit({ ok: false, status: 502, detail: "Speech-to-text failed, so nothing was stored." }, { audio: true });
+    assert.equal(o.kind, "not_started");
+    const pending = retryableAfter(o, payload);
+    assert.deepEqual(pending, { payload, why: "not_started" });
+    const again = nextAudioSubmission(pending, { party_id: "s_sharma", file: fileA }, newId);
+    assert.ok("payload" in again && again.reused);
+  });
+  test("too large, unsupported and no-speech answers are refusals: nothing to retry", () => {
+    for (const status of [413, 415, 422]) {
+      const o = classifySubmit({ ok: false, status, detail: "refused" }, { audio: true });
+      assert.equal(o.kind, "invalid", String(status));
+      assert.equal(retryableAfter(o, first()), null);
+    }
+  });
+  test("a failure after transcription (500, 409 failed) is never resent quickly", () => {
+    for (const r of [{ status: 500, detail: "failed while it was processed" }, { status: 409, detail: "failed while it was processed" }]) {
+      const pending = retryableAfter(classifySubmit({ ok: false, ...r }, { audio: true }), first());
+      assert.equal(pending?.why, "failed");
+      assert.deepEqual(nextAudioSubmission(pending, { party_id: "s_sharma", file: fileA }, newId), { needsConfirm: true });
+    }
+  });
+  test("a run that ended in error or budget_exceeded gets retry caution, not success", () => {
+    for (const status of ["error", "budget_exceeded", "running"]) {
+      const o = classifySubmit({ ok: true, out: out(status) }, { audio: true });
+      const pending = retryableAfter(o, first());
+      assert.equal(pending?.why, "failed", status);
+      assert.deepEqual(nextAudioSubmission(pending, { party_id: "s_sharma", file: fileA }, newId), { needsConfirm: true });
+    }
+    assert.equal(retryableAfter(classifySubmit({ ok: true, out: out("done") }, { audio: true }), first()), null);
+  });
+  // Exact wording of api/assisted.py AUDIO_IN_PROGRESS_DETAIL, AUDIO_FAILED_DETAIL and AUDIO_CONFLICT_DETAIL.
+  const AUDIO_IN_PROGRESS =
+    "This voice note is still being transcribed or processed. Wait for it and check Agent activity; do not upload it again.";
+  const AUDIO_FAILED =
+    "This voice note was transcribed but failed while it was processed. The agent may already have stored the message " +
+    "or done part of the work, so it will not be processed again automatically. Check Agent activity, the rate book, " +
+    "enquiries and approvals before deciding whether another import is needed.";
+  const AUDIO_CONFLICT =
+    "This request_id was already used for a different sender or audio file. Nothing was processed. Each new import " +
+    "needs its own request_id.";
+
+  test("409 'still being transcribed' is in_progress: same File, sender and id are kept and reused", () => {
+    const payload = first();
+    const o = classifySubmit({ ok: false, status: 409, detail: AUDIO_IN_PROGRESS }, { audio: true });
+    assert.equal(o.kind, "in_progress");
+    const pending = retryableAfter(o, payload);
+    assert.deepEqual(pending, { payload, why: "ambiguous" });
+    assert.ok(pending && pending.payload.file === fileA && pending.payload.party_id === "s_sharma");
+    const again = nextAudioSubmission(pending, { party_id: "s_sharma", file: fileA }, newId);
+    assert.ok("payload" in again && again.reused && again.payload.request_id === payload.request_id);
+  });
+  test("the voice-note 409s stay distinct: in progress, failed after transcription, id conflict", () => {
+    const k = (detail: string) => classifySubmit({ ok: false, status: 409, detail }, { audio: true }).kind;
+    assert.equal(k(AUDIO_IN_PROGRESS), "in_progress");
+    assert.equal(k(AUDIO_FAILED), "processing_failed");
+    assert.equal(k(AUDIO_CONFLICT), "id_conflict");
+    assert.equal(retryableAfter(classifySubmit({ ok: false, status: 409, detail: AUDIO_FAILED }, { audio: true }), first())?.why, "failed");
+    assert.equal(retryableAfter(classifySubmit({ ok: false, status: 409, detail: AUDIO_CONFLICT }, { audio: true }), first()), null);
+  });
+  test("502 keeps its old meaning for text imports (not a transcription failure)", () => {
+    assert.equal(classifySubmit({ ok: false, status: 502, detail: "bad gateway" }).kind, "processing_failed");
   });
 });

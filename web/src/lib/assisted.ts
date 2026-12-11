@@ -207,8 +207,8 @@ export interface Payload {
  *  failed      = processing failed, or the run ended in error / budget_exceeded / an unknown state, and may have
  *                had effects: never retried under its id; a new submission needs
  *                the owner's explicit choice after checking Agent activity. */
-export interface Retryable {
-  payload: Payload;
+export interface Retryable<P = Payload> {
+  payload: P;
   why: "ambiguous" | "not_started" | "failed";
 }
 
@@ -224,9 +224,19 @@ export type SubmitOutcome =
 
 /** Classify a submission's answer. status 0 = unreachable, -1 = timed out (see api.ts). 409 and 404 are told apart
  *  by the API's detail, not by the code alone. */
-export function classifySubmit(result: { ok: true; out: SubmitOut } | { ok: false; status: number; detail: string }): SubmitOutcome {
+export function classifySubmit(
+  result: { ok: true; out: SubmitOut } | { ok: false; status: number; detail: string },
+  opts: { audio?: boolean } = {}
+): SubmitOutcome {
   if (result.ok) return { kind: "done", out: result.out, run: runOutcome(result.out.status) };
   const { status, detail } = result;
+  if (opts.audio) {
+    // POST /assisted/import-audio: a failed transcription stored nothing and released its id (502); a file the
+    // server will not take (413 too large, 415 not a supported audio file) was refused before anything happened.
+    if (status === 502)
+      return { kind: "not_started", message: `Not processed: ${detail} You can retry the same voice note.` };
+    if (status === 413 || status === 415) return { kind: "invalid", message: detail };
+  }
   if (status === 0 || status === -1)
     return {
       kind: "ambiguous",
@@ -234,7 +244,8 @@ export function classifySubmit(result: { ok: true; out: SubmitOut } | { ok: fals
     };
   if (status === 503) return { kind: "not_started", message: `Not processed: ${detail} You can retry the same message.` };
   if (status === 409) {
-    if (/still being (processed|worked on)/i.test(detail)) return { kind: "in_progress", message: detail };
+    // "still being processed" (text), "still being worked on" (instruction), "still being transcribed" (voice note)
+    if (/still being (processed|worked on|transcribed)/i.test(detail)) return { kind: "in_progress", message: detail };
     if (/already used for a different/i.test(detail)) return { kind: "id_conflict", message: detail };
     return { kind: "processing_failed", message: detail };
   }
@@ -246,7 +257,7 @@ export function classifySubmit(result: { ok: true; out: SubmitOut } | { ok: fals
 }
 
 /** What a submission leaves behind (with its exact payload), or null when it finished or was refused outright. */
-export function retryableAfter(outcome: SubmitOutcome, payload: Payload): Retryable | null {
+export function retryableAfter<P>(outcome: SubmitOutcome, payload: P): Retryable<P> | null {
   if (outcome.kind === "ambiguous" || outcome.kind === "in_progress") return { payload, why: "ambiguous" };
   if (outcome.kind === "not_started") return { payload, why: "not_started" };
   if (outcome.kind === "processing_failed") return { payload, why: "failed" };
@@ -274,4 +285,48 @@ export function nextSubmission(
   const payload: Payload = { text: form.text, request_id: newId() };
   if (form.party_id !== undefined) payload.party_id = form.party_id;
   return { payload, reused: false };
+}
+
+// ---------------------------------------------------------------- voice-note imports (batch 4)
+// The same list as the API's (api/assisted.py AUDIO_FORMATS; .opus is an Ogg file). The browser checks the name and
+// size only to help; the server decides from the file's content.
+export const AUDIO_EXTENSIONS = [".opus", ".ogg", ".m4a", ".mp3", ".wav", ".webm"] as const;
+export const AUDIO_ACCEPT = AUDIO_EXTENSIONS.join(",");
+export const AUDIO_MAX_BYTES = 16 * 1024 * 1024; // the API's bound (WhatsApp's own audio limit)
+
+export function fileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Why this file cannot be sent, or null. A hint only: the API checks the content itself. */
+export function audioFileProblem(file: { name: string; size: number }): string | null {
+  const name = file.name.toLowerCase();
+  if (!AUDIO_EXTENSIONS.some((ext) => name.endsWith(ext)))
+    return `Not a supported voice note. Use a file saved from WhatsApp (.opus or .ogg), or ${AUDIO_EXTENSIONS.slice(2).join(", ")} audio.`;
+  if (file.size === 0) return "The file is empty.";
+  if (file.size > AUDIO_MAX_BYTES) return `The file is ${fileSize(file.size)}; the limit is ${fileSize(AUDIO_MAX_BYTES)}.`;
+  return null;
+}
+
+/** One voice-note submission: the exact File object (kept in memory only), its sender and its request id. */
+export interface AudioPayload<F = unknown> {
+  party_id: string;
+  file: F;
+  request_id: string;
+}
+
+/** As nextSubmission, for voice notes: "the same" means the same sender AND the very same File object (never only
+ *  its name), so a retry re-sends exactly what was sent under that request id. */
+export function nextAudioSubmission<F>(
+  pending: Retryable<AudioPayload<F>> | null,
+  form: { party_id: string; file: F },
+  newId: () => string,
+  confirmedNew = false
+): { payload: AudioPayload<F>; reused: boolean } | { needsConfirm: true } {
+  const same = pending !== null && pending.payload.party_id === form.party_id && pending.payload.file === form.file;
+  if (pending && pending.why !== "failed" && same) return { payload: pending.payload, reused: true };
+  if (pending && pending.why !== "not_started" && !confirmedNew) return { needsConfirm: true };
+  return { payload: { party_id: form.party_id, file: form.file, request_id: newId() }, reused: false };
 }

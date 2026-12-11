@@ -447,7 +447,9 @@ def capabilities(response: Response):
     response.headers["Cache-Control"] = "no-store"
     return {"outbound_mode": whatsapp.outbound_mode(), "assisted_import": assisted.assisted_enabled(),
             "owner_instructions": assisted.owner_instructions_enabled(), "simulation": simulation_enabled(),
-            "dry_run": whatsapp.is_dry_run()}
+            "dry_run": whatsapp.is_dry_run(),
+            # configured, not verified: no provider request is made to answer this
+            "audio_import": assisted.audio_import_enabled()}
 
 
 @app.post("/simulate/message")
