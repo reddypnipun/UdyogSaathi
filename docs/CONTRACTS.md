@@ -133,9 +133,13 @@ existing table or row changes. Approvals decided before T3.4 have no record: `de
 held across a send or an agent run. PostgreSQL: the T3.1 store (schema, seed, protocol methods) passed live
 verification on Supabase. T3.5 at commit 751fd51 also passed live on Supabase: schema initialisation (the
 `price_history` table on an existing database), the backfill of exactly the three seed history rows, and repeated
-seeding (no duplicates). Still unverified on a live PostgreSQL server (tested offline on SQLite only): the atomic
-`save_settings_and_results` (settings row `FOR UPDATE`, compare-and-set) and its rollback; the T3.4
-`approval_deliveries` table initialisation and `record_delivery`.
+seeding (no duplicates). PR #41 then fixed the atomic delivery claim on PostgreSQL, and a later live Supabase
+verification passed 32/32 checks: concurrent delivery claims and approval decisions, persistence after reopening,
+the atomic `save_settings_and_results` (settings and costing-result updates, stale compare-and-set rejection, row
+locking) and transaction rollback (earlier team acceptance results, not re-run for the Assisted WhatsApp release).
+Not verified on a live PostgreSQL server: the Assisted WhatsApp channels (`manual_text`, `manual_voice`) and manual
+delivery states (`awaiting_manual_send`, `owner_confirmed_sent`); stored as text with no schema change and covered
+by the automated store tests on InMemoryStore and SQLite only.
 
 Tests: `api/tests/test_store_contract.py` runs every protocol method on both stores; `api/tests/test_store_flows.py`
 runs the app flows (webhook/simulate, agent runs, read-backs, buttons, approvals and send failures, settings,
