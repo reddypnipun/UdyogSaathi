@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
@@ -426,13 +426,28 @@ class SimIn(BaseModel):
     media_id: str | None = None  # use a key of agent.evals.fixtures.FAKE_TRANSCRIPTS for voice
 
 
+def simulation_enabled() -> bool:
+    """Every /simulate route is open: SIMULATE_ENABLED=1 AND WhatsApp dry run (WHATSAPP_DRY_RUN is not "0") AND the
+    cloud outbound mode (never in manual mode: simulated identities never mix with real recipients)."""
+    return (os.getenv("SIMULATE_ENABLED") == "1" and whatsapp.is_dry_run()
+            and whatsapp.outbound_mode() == "cloud")
+
+
 def _require_simulation() -> None:
-    """Every /simulate route: 404 unless SIMULATE_ENABLED=1 AND WhatsApp dry run (WHATSAPP_DRY_RUN is not "0") AND
-    the cloud outbound mode (never in manual mode: simulated identities never mix with real recipients).
-    These flags are not authentication: the API is unauthenticated, run it locally / privately only."""
-    if (os.getenv("SIMULATE_ENABLED") != "1" or not whatsapp.is_dry_run()
-            or whatsapp.outbound_mode() != "cloud"):
+    """404 unless simulation_enabled(). These flags are not authentication: the API is unauthenticated, run it
+    locally / privately only."""
+    if not simulation_enabled():
         raise HTTPException(404)
+
+
+@app.get("/capabilities")
+def capabilities(response: Response):
+    """What this server allows right now, for the dashboard to choose its controls. Each flag is the very predicate
+    that gates its route, read per request (never cached: no-store). Switches only: no numbers, contacts or keys."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"outbound_mode": whatsapp.outbound_mode(), "assisted_import": assisted.assisted_enabled(),
+            "owner_instructions": assisted.owner_instructions_enabled(), "simulation": simulation_enabled(),
+            "dry_run": whatsapp.is_dry_run()}
 
 
 @app.post("/simulate/message")

@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, api } from "@/lib/api";
+import { api } from "@/lib/api";
+import { useCapabilities } from "@/lib/capabilities";
 import { type ButtonResult, OWNER_MASKED, OWNER_PHONE, pressButton } from "@/lib/simulate";
 import type { ApprovalRequest, OwnerOutbox, RateRow, SimOutboxMessage } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
@@ -26,31 +27,62 @@ async function openIds(): Promise<Set<string> | null> {
   }
 }
 
-// Phone-shaped panel: the owner's WhatsApp.
-// Simulation on (API: SIMULATE_ENABLED=1, dry run): the messages the app would have sent the owner, from
-// GET /simulate/outbox, with their real buttons. A button asks for a second tap, then goes to POST /simulate/button
-// (the WhatsApp button handler). Buttons of a rate or approval already decided are shown disabled.
-// The outbox lists every simulated recipient; keeping only those whose masked number matches the configured owner
-// (last 4 digits) is a local demo display filter, not authentication or privacy isolation.
-// Simulation off (404): the agent's notes to the owner from GET /owner/outbox, read-only, and the panel says so.
+// Simulation on (GET /capabilities says so): a phone-shaped panel, the owner's simulated WhatsApp: the messages the
+// app would have sent the owner, from GET /simulate/outbox, with their real buttons. A button asks for a second tap,
+// then goes to POST /simulate/button (the WhatsApp button handler). Buttons of a rate or approval already decided are
+// shown disabled. The outbox lists every simulated recipient; keeping only those whose masked number matches the
+// configured owner (last 4 digits) is a local demo display filter, not authentication or privacy isolation.
+// Otherwise (Assisted WhatsApp, live, or mode unknown): "Agent notes", a plain dashboard list from GET /owner/outbox,
+// with no phone look: these notes were not sent to anyone's WhatsApp. Rates and approvals are decided on their pages.
 export function OwnerChatPanel() {
-  const feed = usePoll<Feed>(async () => {
-    try {
-      const all = await api.get<SimOutboxMessage[]>("/simulate/outbox");
-      const open = await openIds();
-      return { mode: "simulate", messages: OWNER_MASKED ? all.filter((m) => m.to === OWNER_MASKED) : [], open };
-    } catch (e) {
-      if (!(e instanceof ApiError && e.status === 404)) throw e;
+  const { caps } = useCapabilities();
+  const simulated = !!caps?.simulation;
+  const feed = usePoll<Feed>(
+    async () => {
+      if (simulated) {
+        const all = await api.get<SimOutboxMessage[]>("/simulate/outbox");
+        const open = await openIds();
+        return { mode: "simulate", messages: OWNER_MASKED ? all.filter((m) => m.to === OWNER_MASKED) : [], open };
+      }
       const notes = await api.get<OwnerOutbox>("/owner/outbox");
-      return { mode: "notes", messages: notes, why: "Simulation is off on the API: showing the agent's notes only, without buttons." };
-    }
-  });
+      return {
+        mode: "notes",
+        messages: notes,
+        why:
+          caps?.outbound_mode === "manual"
+            ? "The agent's notes to you, shown here on the dashboard only (not sent on WhatsApp). Confirm rates on Rate book and decide on Approvals."
+            : "The agent's notes to you. Confirm rates on Rate book and decide on Approvals.",
+      };
+    },
+    2000,
+    true,
+    simulated ? "simulate" : "notes"
+  );
   const data = feed.data;
   const endRef = useRef<HTMLDivElement>(null);
   const count = data?.messages.length ?? 0;
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [count]);
+
+  if (!simulated)
+    return (
+      <div className="flex flex-col gap-2 rounded-lg border bg-card p-3">
+        {!data && !feed.error && <p className="text-sm text-muted-foreground">Loading notes...</p>}
+        {feed.error && <p className="text-sm text-red-700">{data ? "Not refreshed: " : ""}{feed.error}</p>}
+        {data?.mode === "notes" && <p className="text-xs text-muted-foreground">{data.why}</p>}
+        {data?.messages.length === 0 && <p className="text-sm text-muted-foreground">No notes yet</p>}
+        <ol className="flex max-h-[min(28rem,calc(100vh-14rem))] flex-col gap-2 overflow-y-auto">
+          {data?.mode === "notes" &&
+            data.messages.map((m, i) => (
+              <li key={i} className="step-in rounded-md border-l-4 border-sky-400 bg-sky-50/50 px-3 py-2 text-base whitespace-pre-wrap">
+                {m}
+              </li>
+            ))}
+        </ol>
+        <div ref={endRef} />
+      </div>
+    );
 
   return (
     <div className="mx-auto w-full max-w-sm rounded-[2rem] border-8 border-slate-900 bg-slate-900 shadow-xl">

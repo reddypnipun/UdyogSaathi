@@ -4,6 +4,7 @@ import { CheckCircle2, Loader2, Send, X, XCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { USE_MOCKS, api } from "@/lib/api";
+import { useCapabilities } from "@/lib/capabilities";
 import { dateOf } from "@/lib/format";
 import { OWNER_PHONE, PRESETS, SIM_PHONES, pressButton, sendMessage, type SimMessageIn } from "@/lib/simulate";
 import type { ApprovalRequest, Party, RateRow } from "@/lib/types";
@@ -12,10 +13,17 @@ import { cn } from "@/lib/utils";
 
 type Outcome = { kind: "pending" | "ok" | "error"; text: string };
 
+// Only when GET /capabilities says simulation is open (never in Assisted WhatsApp, a configuration error, or while the
+// mode is unknown): no simulated controls that could not work, and no Alt+S shortcut either.
+export function SimulateBox() {
+  const { caps } = useCapabilities();
+  return caps?.simulation ? <SimulateBoxPanel /> : null;
+}
+
 // Hidden demo panel (plan Y4.1). Alt+S (or the ` key) shows or hides it; Esc hides it; the small "Simulate" button
 // in the bottom-right corner opens it too. Messages go through POST /simulate/message (the same agent path as a
 // real WhatsApp message); owner buttons go through POST /simulate/button only, for the rate or approval picked here.
-export function SimulateBox() {
+function SimulateBoxPanel() {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);

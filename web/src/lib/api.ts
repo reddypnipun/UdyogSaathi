@@ -7,17 +7,33 @@ import enquiryResultMock from "../../mock/enquiry_result.json";
 import ratesMock from "../../mock/rates.json";
 import runStepsMock from "../../mock/run_steps.json";
 import { mockAlerts, mockExtraSteps, mockMarket, mockOutbox, mockParties, mockRuns, mockUnconfirmedRates } from "./mock-extra";
-import { MockSimError, type MockWorld, mockDecide, mockSimulateButton, mockSimulateMessage } from "./mock-simulate";
-import type { AgentStep, ApprovalRequest, ConfirmOut, DecideOut, QuoteRow, RateRow } from "./types";
+import {
+  MockSimError,
+  type MockWorld,
+  mockDecide,
+  mockDecideManual,
+  mockManualSent,
+  mockSimulateButton,
+  mockSimulateMessage,
+  mockSubmit,
+  mockWhatsAppLink,
+} from "./mock-simulate";
+import type { AgentStep, ApprovalRequest, Capabilities, ConfirmOut, DecideOut, QuoteRow, RateRow } from "./types";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/$/, "");
 export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "1";
+// Mocks only: NEXT_PUBLIC_MOCK_MODE=manual rehearses Assisted WhatsApp; anything else answers as the simulated demo.
+const MOCK_MANUAL = process.env.NEXT_PUBLIC_MOCK_MODE === "manual";
 
+// status 0 = the API could not be reached (the request may or may not have arrived); -1 = no answer in time.
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
     super(message);
   }
 }
+
+// Long agent work (an imported message or an owner instruction: 11-41 s observed with live Gemini).
+export const AGENT_TIMEOUT_MS = 180_000;
 
 async function readError(res: Response): Promise<string> {
   try {
@@ -30,8 +46,10 @@ async function readError(res: Response): Promise<string> {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
   if (USE_MOCKS) return mockRequest<T>(method, path, body);
+  const abort = timeoutMs ? new AbortController() : null;
+  const timer = abort ? setTimeout(() => abort.abort(), timeoutMs) : null;
   let res: Response;
   try {
     res = await fetch(`${API_URL}${path}`, {
@@ -39,9 +57,14 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: "no-store",
+      signal: abort?.signal,
     });
   } catch {
+    if (abort?.signal.aborted)
+      throw new ApiError(-1, `No answer from the API within ${Math.round((timeoutMs ?? 0) / 1000)} s.`);
     throw new ApiError(0, `Cannot reach the API at ${API_URL}. Is it running?`);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   if (!res.ok) throw new ApiError(res.status, await readError(res));
   return (await res.json()) as T;
@@ -51,6 +74,8 @@ export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body ?? {}),
+  /** A POST that runs the agent: waits up to AGENT_TIMEOUT_MS, then fails with status -1 (outcome unknown). */
+  postLong: <T>(path: string, body: unknown) => request<T>("POST", path, body, AGENT_TIMEOUT_MS),
 };
 
 // ---------------- mock mode
@@ -86,6 +111,7 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
   const url = new URL(path, "http://mock");
   const p = url.pathname;
   let m: RegExpMatchArray | null;
+  if (MOCK_MANUAL && p.startsWith("/simulate/")) throw new ApiError(404, "Not Found"); // like the API in manual mode
 
   const costing = mockCosting(method, url, body); // Day 3: enquiries, price, settings
   if (costing) {
@@ -95,6 +121,12 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
 
   if (method === "GET") {
     if (p === "/health") return { ok: true, time: new Date().toISOString() } as T;
+    if (p === "/capabilities")
+      return (
+        MOCK_MANUAL
+          ? { outbound_mode: "manual", assisted_import: true, owner_instructions: true, simulation: false, dry_run: true }
+          : { outbound_mode: "cloud", assisted_import: false, owner_instructions: false, simulation: true, dry_run: true }
+      ) satisfies Capabilities as T;
     if (p === "/runs") return structuredClone(world.runs) as T;
     if ((m = p.match(/^\/runs\/([^/]+)\/steps$/))) return world.steps.filter((s) => s.run_id === m![1]) as T;
     if (p === "/approvals") {
@@ -146,7 +178,14 @@ async function mockRequest<T>(method: string, path: string, body?: unknown): Pro
     // Mocks never send: an approval answers like the API with WHATSAPP_DRY_RUN=1.
     const { approved, note } = (body ?? {}) as { approved: boolean; note?: string };
     const id = m[1];
-    return sim(() => mockDecide(world, id, approved, note ?? null, "owner_dashboard")) satisfies DecideOut as T;
+    const decideFn = MOCK_MANUAL ? mockDecideManual : mockDecide;
+    return sim(() => decideFn(world, id, approved, note ?? null, "owner_dashboard")) satisfies DecideOut as T;
+  }
+  if (MOCK_MANUAL && method === "POST") {
+    if ((m = p.match(/^\/approvals\/([^/]+)\/whatsapp-link$/))) return sim(() => mockWhatsAppLink(world, m![1])) as T;
+    if ((m = p.match(/^\/approvals\/([^/]+)\/manual-sent$/))) return sim(() => mockManualSent(world, m![1])) as T;
+    if (p === "/assisted/import") return sim(() => mockSubmit(world, "import", (body ?? {}) as object)) as T;
+    if (p === "/owner/instruction") return sim(() => mockSubmit(world, "instruction", (body ?? {}) as object)) as T;
   }
 
   if (method === "POST" && (m = p.match(/^\/rates\/([^/]+)\/confirm$/))) {

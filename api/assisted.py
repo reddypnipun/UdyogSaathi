@@ -1,6 +1,8 @@
-"""Assisted WhatsApp, inbound text (batch 1). OWNER: Tarang.
+"""Assisted WhatsApp, inbound text (batch 1) and owner instructions (batch 3). OWNER: Tarang.
 
-POST /assisted/import  {party_id, text, request_id}  ->  {raw_input_id, run_id, status, replayed}
+POST /assisted/import    {party_id, text, request_id}  ->  {raw_input_id, run_id, status, replayed}
+POST /owner/instruction  {text, request_id}            ->  {raw_input_id, run_id, status, replayed}
+(the second: see owner_instruction; manual outbound mode only, its own request_id namespace)
 
 The owner copies a written message from their own WhatsApp, picks its sender from the party book and pastes it.
 It then takes the same path as a WhatsApp message (whatsapp.run_inbound -> deps.process_event): stored once as a
@@ -62,25 +64,26 @@ CONFLICT_DETAIL = ("This request_id was already used for a different sender or m
 FULL_DETAIL = "Too many imports are being processed right now. Nothing was stored; try again shortly."
 
 
+def _not_blank(v: str) -> str:
+    if not v.strip():
+        raise ValueError("must not be empty or only whitespace")
+    return v  # not stripped: the stored text is exactly what was pasted or typed
+
+
+def _uuid(v: str) -> str:
+    if not _UUID_RE.fullmatch(v):
+        raise ValueError("must be a UUID like 550e8400-e29b-41d4-a716-446655440000")
+    return v.lower()
+
+
 class ImportIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     party_id: str = Field(min_length=1, max_length=PARTY_ID_MAX, pattern=r"^[A-Za-z0-9_-]+$")
     text: str = Field(min_length=1, max_length=TEXT_MAX)  # kept exactly as pasted
     request_id: str = Field(min_length=36, max_length=36)
 
-    @field_validator("text")
-    @classmethod
-    def _not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("must not be empty or only whitespace")
-        return v  # not stripped: the stored message is exactly what was pasted
-
-    @field_validator("request_id")
-    @classmethod
-    def _uuid(cls, v: str) -> str:
-        if not _UUID_RE.fullmatch(v):
-            raise ValueError("must be a UUID like 550e8400-e29b-41d4-a716-446655440000")
-        return v.lower()
+    _text_ok = field_validator("text")(_not_blank)
+    _id_ok = field_validator("request_id")(_uuid)
 
 
 def assisted_enabled() -> bool:
@@ -95,7 +98,7 @@ def _require_assisted() -> None:
         raise HTTPException(404)
 
 
-# ---------------------------------------------------------------- idempotency table
+# ---------------------------------------------------------------- idempotency tables
 @dataclass
 class _Entry:
     fingerprint: str
@@ -103,17 +106,25 @@ class _Entry:
     response: dict | None = None
 
 
-_entries: OrderedDict[str, _Entry] = OrderedDict()
-_lock = threading.Lock()
+class _Table:
+    """One request_id namespace: bounded, thread-safe, process-local."""
+
+    def __init__(self):
+        self.entries: OrderedDict[str, _Entry] = OrderedDict()
+        self.lock = threading.Lock()
+
+
+_imports, _instructions = _Table(), _Table()  # separate namespaces: an id in one means nothing in the other
+_entries, _lock = _imports.entries, _imports.lock  # the import table (batch 1 names)
 
 
 def _fingerprint(party_id: str, text: str) -> str:
     return hashlib.sha256(f"{party_id}\x00{text}".encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _seen(request_id: str, fingerprint: str) -> tuple[str, dict | None] | None:
-    """What an already-known id means for this request, or None if the id is not known. Caller holds _lock."""
-    e = _entries.get(request_id)
+def _seen(request_id: str, fingerprint: str, t: _Table = _imports) -> tuple[str, dict | None] | None:
+    """What an already-known id means for this request, or None if the id is not known. Caller holds t.lock."""
+    e = t.entries.get(request_id)
     if e is None:
         return None
     if e.fingerprint != fingerprint:
@@ -121,51 +132,74 @@ def _seen(request_id: str, fingerprint: str) -> tuple[str, dict | None] | None:
     return e.state, (dict(e.response) if e.response is not None else None)
 
 
-def _lookup(request_id: str, fingerprint: str):
-    with _lock:
-        return _seen(request_id, fingerprint)
+def _lookup(request_id: str, fingerprint: str, t: _Table = _imports):
+    with t.lock:
+        return _seen(request_id, fingerprint, t)
 
 
-def _claim(request_id: str, fingerprint: str) -> tuple[str, dict | None]:
+def _claim(request_id: str, fingerprint: str, t: _Table = _imports) -> tuple[str, dict | None]:
     """Atomic check-and-claim: ("claimed", None), the known id's outcome (as _seen), or ("full", None)."""
-    with _lock:
-        known = _seen(request_id, fingerprint)
+    with t.lock:
+        known = _seen(request_id, fingerprint, t)
         if known is not None:
             return known
-        if len(_entries) >= IDEMPOTENCY_CAPACITY:
-            oldest_finished = next((k for k, e in _entries.items() if e.state != "in_progress"), None)
+        if len(t.entries) >= IDEMPOTENCY_CAPACITY:
+            oldest_finished = next((k for k, e in t.entries.items() if e.state != "in_progress"), None)
             if oldest_finished is None:
                 return "full", None
-            del _entries[oldest_finished]
-        _entries[request_id] = _Entry(fingerprint, "in_progress")
+            del t.entries[oldest_finished]
+        t.entries[request_id] = _Entry(fingerprint, "in_progress")
         return "claimed", None
 
 
-def _finish(request_id: str, state: str, response: dict | None = None) -> None:
-    with _lock:
-        e = _entries.get(request_id)
+def _finish(request_id: str, state: str, response: dict | None = None, t: _Table = _imports) -> None:
+    with t.lock:
+        e = t.entries.get(request_id)
         if e is not None and e.state == "in_progress":  # an in-progress entry is never evicted
             e.state, e.response = state, response
 
 
 def _clear() -> None:
     """Tests only."""
-    with _lock:
-        _entries.clear()
+    for t in (_imports, _instructions):
+        with t.lock:
+            t.entries.clear()
 
 
-def _answer(outcome: str, response: dict | None) -> dict:
+_IMPORT_DETAILS = {"in_progress": (409, IN_PROGRESS_DETAIL), "failed": (409, FAILED_DETAIL),
+                   "conflict": (409, CONFLICT_DETAIL), "full": (503, FULL_DETAIL)}
+
+
+def _answer(outcome: str, response: dict | None, details: dict = _IMPORT_DETAILS) -> dict:
     if outcome == "done":
         return response | {"replayed": True}
-    detail = {"in_progress": (409, IN_PROGRESS_DETAIL), "failed": (409, FAILED_DETAIL),
-              "conflict": (409, CONFLICT_DETAIL), "full": (503, FULL_DETAIL)}[outcome]
-    raise HTTPException(*detail)
+    raise HTTPException(*details[outcome])
+
+
+def _run_once(t: _Table, request_id: str, fp: str, details: dict, what: str, run) -> dict:
+    """Idempotent processing of one request: replay / 409 / 503 for a known id, else claim, run(), remember."""
+    from api.deps import require_agent
+    known = _lookup(request_id, fp, t)
+    if known is not None:
+        return _answer(*known, details)
+    require_agent()  # 503 before anything is stored or claimed: the same request_id can be retried later
+    outcome, response = _claim(request_id, fp, t)
+    if outcome != "claimed":
+        return _answer(outcome, response, details)  # another request claimed it meanwhile (or the table is full)
+    try:
+        out = run()
+    except Exception as e:  # noqa: BLE001 - may have stored or done part of the work: never retried
+        _finish(request_id, "failed", t=t)
+        log.error("%s %s failed after it was claimed (%s)", what, request_id, type(e).__name__)
+        raise HTTPException(500, details["failed"][1]) from None
+    _finish(request_id, "done", dict(out), t=t)
+    return out | {"replayed": False}
 
 
 # ---------------------------------------------------------------- route
 @router.post("/assisted/import", dependencies=[Depends(_require_assisted)])
 def assisted_import(body: ImportIn):
-    from api.deps import get_store, require_agent
+    from api.deps import get_store
     s = get_store()
     party = s.get_party(body.party_id)
     if party is None:
@@ -176,22 +210,61 @@ def assisted_import(body: ImportIn):
     if whatsapp._is_owner(party.phone, s):
         raise HTTPException(422, f"party {party.id!r} has the owner's number; an imported message can never come "
                                  "from the owner")
-    fp = _fingerprint(party.id, body.text)
-    known = _lookup(body.request_id, fp)
-    if known is not None:
-        return _answer(*known)
-    require_agent()  # 503 before anything is stored or claimed: the same request_id can be retried later
-    outcome, response = _claim(body.request_id, fp)
-    if outcome != "claimed":
-        return _answer(outcome, response)  # another request claimed it meanwhile (or the table is full)
-    try:
-        out = whatsapp.run_inbound(s, party_id=party.id, owner=False, text=body.text, media_id=None,
-                                   channel=Channel.manual_text)
-    except Exception as e:  # noqa: BLE001 - may have stored or done part of the work: never retried
-        _finish(body.request_id, "failed")
-        log.error("assisted import %s from %s failed after it was claimed (%s)", body.request_id, party.id,
-                  type(e).__name__)
-        raise HTTPException(500, FAILED_DETAIL) from None
-    out = out | {"replayed": False}
-    _finish(body.request_id, "done", {k: v for k, v in out.items() if k != "replayed"})
-    return out
+    return _run_once(_imports, body.request_id, _fingerprint(party.id, body.text), _IMPORT_DETAILS,
+                     f"assisted import from {party.id}",
+                     lambda: whatsapp.run_inbound(s, party_id=party.id, owner=False, text=body.text, media_id=None,
+                                                  channel=Channel.manual_text))
+
+
+# ---------------------------------------------------------------- owner instructions (batch 3)
+INSTRUCTION_FAILED_DETAIL = ("This instruction was accepted but failed while the agent worked on it. It may already "
+                             "have done part of the work, so it will not be run again automatically. Check Agent "
+                             "activity, enquiries and approvals before giving it again.")
+INSTRUCTION_IN_PROGRESS_DETAIL = ("This instruction is still being worked on. Wait for it and check Agent activity; "
+                                  "do not send it again.")
+INSTRUCTION_CONFLICT_DETAIL = ("This request_id was already used for a different instruction. Nothing was run. Each "
+                               "new instruction needs its own request_id.")
+INSTRUCTION_FULL_DETAIL = "Too many instructions are being worked on right now. Nothing was stored; try again shortly."
+_INSTRUCTION_DETAILS = {"in_progress": (409, INSTRUCTION_IN_PROGRESS_DETAIL),
+                        "failed": (409, INSTRUCTION_FAILED_DETAIL),
+                        "conflict": (409, INSTRUCTION_CONFLICT_DETAIL), "full": (503, INSTRUCTION_FULL_DETAIL)}
+
+
+class InstructionIn(BaseModel):
+    """Only the text and the request id: the owner is never named, phoned or typed by the request."""
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=TEXT_MAX)  # kept exactly as typed
+    request_id: str = Field(min_length=36, max_length=36)
+
+    _text_ok = field_validator("text")(_not_blank)
+    _id_ok = field_validator("request_id")(_uuid)
+
+
+def owner_instructions_enabled() -> bool:
+    """POST /owner/instruction is open: manual outbound mode AND assisted mode (ASSISTED_ENABLED=1, dry run)."""
+    return whatsapp.outbound_mode() == "manual" and assisted_enabled()
+
+
+def _require_owner_instructions() -> None:
+    if not owner_instructions_enabled():
+        raise HTTPException(404)
+
+
+@router.post("/owner/instruction", dependencies=[Depends(_require_owner_instructions)])
+def owner_instruction(body: InstructionIn):
+    """The owner typing to the agent in the dashboard (manual mode, where they have no simulated or Cloud API chat).
+    One owner_message run, exactly as the owner's own WhatsApp message would start (whatsapp.run_inbound,
+    owner=True): the owner's G1 tool list and every guardrail unchanged. The identity is the server's own: the
+    configured OWNER_PHONE's owner party, if the party book has one (as the webhook resolves it); nothing in the
+    request names the owner. An instruction approves nothing: anything to a supplier, transporter or buyer still
+    becomes an ApprovalRequest the owner decides separately. Stored with channel dashboard, never manual_text.
+    Same idempotency rules as /assisted/import, in a separate request_id namespace."""
+    from api.deps import get_store
+    s = get_store()
+    owner_phone = s.settings().owner_phone
+    party = s.get_party_by_phone(owner_phone) if owner_phone else None
+    party_id = party.id if party is not None and party.type == PartyType.owner else None
+    return _run_once(_instructions, body.request_id, _fingerprint("owner", body.text), _INSTRUCTION_DETAILS,
+                     "owner instruction",
+                     lambda: whatsapp.run_inbound(s, party_id=party_id, owner=True, text=body.text, media_id=None,
+                                                  channel=Channel.dashboard))

@@ -9,6 +9,8 @@ T3.4: `DeliveryStatus` (enum) and read-only `ApprovalRequest.delivery_status`, `
 Assisted WhatsApp (batch 1): `Channel.manual_text` = a written message the owner copied from their own WhatsApp and
 imported with `POST /assisted/import`, naming its sender from the party book. Owner-provided, not webhook-verified,
 still untrusted. Stored as text in SqlStore's `raw_inputs.channel` (no schema change); counts as written.
+Assisted WhatsApp (batch 3): the existing `Channel.dashboard` = an instruction the owner typed in the dashboard
+(`POST /owner/instruction`); never `manual_text`, which stays an imported message from another party. No model change.
 Assisted WhatsApp (batch 2, manual outbound): `DeliveryStatus.awaiting_manual_send` (approved; the app sent nothing;
 the owner sends it from their own WhatsApp) and `owner_confirmed_sent` (the owner says they sent it: their statement,
 not verified delivery). Stored as text in `approval_deliveries.delivery_status` (no schema change).
@@ -286,13 +288,27 @@ Manual outbound mode (Assisted WhatsApp batch 2, approved by Nipun; `api/manual.
 - Limits: the register binding and the serialisation are process-local (one worker, as the launcher runs); a restart
   needs a new approval for a link. Local only: links hold real numbers and quotes; the flag, CORS, the request
   boundary and the 127.0.0.1 binding are not authentication; never expose manual mode (no public tunnel).
-- Dashboard before Batch 3 (Priyanshu) is NOT compatible with manual mode: the Approve button says "Approve and send";
-  after approving, the result reads "Send result not recognised" and Recent decisions shows the raw status in the
-  failure colour (`delivery.ts` has no label for the new states); the costing view shows the raw status; there is no
-  way to get the link or mark it sent; the Simulate box reports "Simulation is off" (expected) and the owner phone
-  panel falls back to the outbox notes. Batch 3: add the two states to `DeliveryStatus` / `DELIVERY` labels, read
-  `sent.manual`, an "Open WhatsApp" action (POST the link route, open the URL, never cache it) and a separate "I sent
-  it" action.
+- Dashboard (Batch 3, Tarang, after Priyanshu's handover): the mode comes from `GET /capabilities` only (never from a
+  failed `/simulate` call; unknown = mode-dependent actions off). Manual mode: an "Assisted WhatsApp" label; an
+  "Import & instruct" page (`POST /assisted/import`, `POST /owner/instruction`, a UUID per submission kept with its
+  exact payload for a retry); "Approve & open WhatsApp" (decide once, then the link once; a failed link or a blocked
+  tab never repeats the approval); a "Waiting for you to send on WhatsApp" list with "Open WhatsApp" and a confirmed
+  "I've sent it"; the Simulate box hidden; the owner panel shown as dashboard "Agent notes". Labels:
+  `awaiting_manual_send` "Approved — awaiting manual send", `owner_confirmed_sent` "Sent — owner confirmed, not
+  independently verified", approved + `refused` "Link blocked by a safety check". Only a canonical
+  `https://wa.me/<digits>?text=...` URL from the API is opened, and only for the attempt it was asked for: it is
+  never kept in state, storage or a rendered link. Every later "Open WhatsApp" (reopen, popup fallback) POSTs the link
+  route again, so the server re-checks it each time; offered only in known manual mode while the record is
+  `awaiting_manual_send`. Mock data (`NEXT_PUBLIC_USE_MOCKS=1`) never opens a tab or WhatsApp: its link route answers
+  a non-navigable placeholder and the screen says "mock: opens nothing".
+- Owner instructions (batch 3, approved by Nipun; `api/assisted.py`): `POST /owner/instruction` runs one
+  `owner_message` event exactly like the owner's own WhatsApp message (`whatsapp.run_inbound`, owner=True; raw input
+  channel `dashboard`). The owner is the server's: the owner party of `OWNER_PHONE` if the party book has one, else
+  none; the request can name no party, phone or role (extra fields 422). The owner's G1 tools and every guardrail are
+  unchanged (G5 walk-away, G7 exact text and leaks, G13, G14, G15); an instruction approves nothing: anything to a
+  supplier, transporter or buyer is still an `ApprovalRequest` decided separately. `/assisted/import` still refuses
+  the owner as a sender, so it can never start an `owner_message`. Idempotency as `/assisted/import` in its own
+  request_id namespace (process-local; lost on restart).
 
 ## 5. REST API - `api/main.py` (Tarang) used by `web/` (Priyanshu)
 | Method + path | Returns | Ready |
@@ -323,6 +339,8 @@ Manual outbound mode (Assisted WhatsApp batch 2, approved by Nipun; `api/manual.
 | GET /simulate/outbox | `[{seq, at, to (masked), kind: "text"/"buttons", body, buttons: [{id, title}]}]`, dry-run sends only, oldest first, at most 200 | T2.2 |
 | GET/POST /webhook/whatsapp | Meta webhook | Day 1-2 |
 | POST /assisted/import {party_id, text, request_id} | {raw_input_id, run_id, status, replayed}. Assisted WhatsApp: the owner pastes a same-day written message and picks its sender. `party_id` 1-64 of `[A-Za-z0-9_-]`; `text` 1-4096 characters, not only whitespace, stored exactly as pasted; `request_id` a UUID (8-4-4-4-12 hex, case-insensitive) chosen per submission; unknown keys = 422. The sender must be a supplier, transporter or buyer in the party book (404 unknown party; 422 any other type, or a party whose phone is `OWNER_PHONE`): it is always an `inbound_message` from that party (its G1 tools, G10, G15), never an `owner_message`. Saved as a `RawInput` with channel `manual_text`, `received_at` = import time (no original WhatsApp time is claimed), then the same path as a WhatsApp message (`whatsapp.run_inbound` -> `process_event`). 503 agent not available: nothing stored or claimed, the same `request_id` may be retried. Idempotency (process-local, at most 1000 ids, lost on restart, one worker): same id and content again = the first answer with `replayed: true` and no new run; 409 while it is still processing, if it failed after it was accepted (it may already have had effects: check Agent activity, rates, enquiries and approvals before importing again; never retried automatically), or if the id was used for another sender or text; 503 when every remembered id is still processing (nothing stored); the oldest finished id is forgotten first, one in progress never. 500 a failure after it was accepted (same detail as that 409). 404 unless `ASSISTED_ENABLED=1` AND dry run (also for well-formed JSON with invalid fields; a body that is not valid JSON may be answered 422 first; nothing is stored or claimed either way). Not authentication: local only | Assisted B1 |
+| GET /capabilities | 200 `{outbound_mode: "cloud"/"manual"/"invalid", assisted_import, owner_instructions, simulation, dry_run}` (booleans), `Cache-Control: no-store`, read per request. Each flag is the predicate that gates its route (`assisted.assisted_enabled`, `assisted.owner_instructions_enabled`, `main.simulation_enabled`, `whatsapp.is_dry_run`), so it cannot disagree with them. Switches only: never numbers, contacts, owner phone or keys. In manual mode it is behind the local request boundary like every route. The dashboard treats a failed read as "mode unknown" | Assisted B3 |
+| POST /owner/instruction {text, request_id} | {raw_input_id, run_id, status, replayed}. The owner's own instruction typed in the dashboard (e.g. ask for rates, draft a quote at a price): one `owner_message` run, raw input channel `dashboard`, text stored exactly. Only these two fields (unknown keys, e.g. a party, phone or role = 422); `text` and `request_id` as /assisted/import. The owner identity is the server's own (see section 4). Same idempotency, 409/500/503 rules and wording kind as /assisted/import, in a separate request_id namespace. 404 unless `WHATSAPP_OUTBOUND_MODE=manual` AND `ASSISTED_ENABLED=1` AND dry run. Not authentication: local only | Assisted B3 |
 
 Simulation gate (every `/simulate` route): 404 unless `SIMULATE_ENABLED=1` AND dry run (`WHATSAPP_DRY_RUN` not "0")
 AND `WHATSAPP_OUTBOUND_MODE` is cloud (Assisted B2: never in manual or an invalid mode).

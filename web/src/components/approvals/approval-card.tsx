@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Check, Loader2, Send, X } from "lucide-react";
+import { Check, Loader2, MessageCircle, Send, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
@@ -15,15 +15,19 @@ const ACTION_LABEL: Record<ApprovalAction, string> = {
   award_order: "Give the order",
 };
 
+// mode: "manual" = Assisted WhatsApp (approving opens the owner's WhatsApp; nothing is sent by the app);
+// "auto" = cloud / dry run (unchanged); null = the server's mode is unknown or misconfigured: approving is off.
 export function ApprovalCard({
   approval,
   toName,
   busy,
+  mode,
   onDecide,
 }: {
   approval: ApprovalRequest;
   toName: string;
   busy: boolean;
+  mode: "manual" | "auto" | null;
   onDecide: (approved: boolean, note: string) => void;
 }) {
   const [note, setNote] = useState("");
@@ -44,7 +48,11 @@ export function ApprovalCard({
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         <div>
-          <div className="text-sm text-muted-foreground mb-1">Exactly what will be sent:</div>
+          <div className="text-sm text-muted-foreground mb-1">
+            {mode === "manual"
+              ? "Exactly the message your WhatsApp will open with. Nothing is sent until you press Send there:"
+              : "Exactly what will be sent:"}
+          </div>
           <div className="rounded-xl bg-[#efeae2] p-3">
             <div className="max-w-xl rounded-lg rounded-tr-none bg-[#d9fdd3] px-3 py-2 shadow-sm whitespace-pre-wrap ml-auto w-fit">
               {approval.preview_text}
@@ -59,18 +67,22 @@ export function ApprovalCard({
           className="text-base"
         />
       </CardContent>
-      <CardFooter className="gap-3">
+      <CardFooter className="flex-wrap gap-3">
         <Button
           size="lg"
           className="bg-emerald-600 hover:bg-emerald-700 text-white"
-          disabled={busy}
+          disabled={busy || mode === null}
           onClick={() => onDecide(true, note)}
         >
-          {busy ? <Loader2 className="animate-spin" /> : <Check />} Approve and send
+          {busy ? <Loader2 className="animate-spin" /> : mode === "manual" ? <MessageCircle /> : <Check />}
+          {mode === "manual" ? "Approve & open WhatsApp" : "Approve and send"}
         </Button>
         <Button size="lg" variant="outline" disabled={busy} onClick={() => onDecide(false, note)}>
           <X /> Reject
         </Button>
+        {mode === null && (
+          <span className="text-sm text-red-700">The server&apos;s mode is unknown or misconfigured: approving is off. Rejecting still works.</span>
+        )}
       </CardFooter>
     </Card>
   );

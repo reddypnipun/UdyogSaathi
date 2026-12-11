@@ -5,7 +5,7 @@ import { ArrowLeft, Clock, SearchX, TriangleAlert } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ErrorNote, Loading } from "@/components/state";
 import { ApiError, api } from "@/lib/api";
-import { DELIVERY } from "@/lib/delivery";
+import { deliveryLabel } from "@/lib/delivery";
 import type { EnquiryResult, Party, PricePoint, QuoteRow } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 import { BreakdownBar } from "./breakdown-bar";
@@ -129,7 +129,7 @@ function QuoteStates({ quotes, error }: { quotes?: QuoteRow[]; error: string | n
             <li key={q.id} className="text-base">
               <span className="font-semibold">{q.id}</span>: {rs(q.price_per_piece)} a piece, valid until {q.valid_until}.{" "}
               {QUOTE_WORDS[q.status] ?? q.status}
-              {q.delivery_status ? ` · ${DELIVERY[q.delivery_status]?.label ?? q.delivery_status}` : ""}
+              {q.delivery_status ? ` · ${deliveryLabel(q.delivery_status, q.status)?.label}` : ""}
             </li>
           ))}
         </ul>
