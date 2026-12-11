@@ -33,6 +33,9 @@ class Channel(str, Enum):
     photo = "photo"
     dashboard = "dashboard"
     simulate = "simulate"
+    # Assisted WhatsApp: a written message the owner copied from their own WhatsApp and imported, naming its sender
+    # from the party book (POST /assisted/import). Owner-provided, NOT webhook-verified; the text is still untrusted.
+    manual_text = "manual_text"
 
 
 class Unit(str, Enum):

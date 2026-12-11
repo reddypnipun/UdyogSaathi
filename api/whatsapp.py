@@ -258,19 +258,28 @@ async def inbound(request: Request, background: BackgroundTasks):
 
 
 def handle_inbound(from_phone: str, text: str | None, media_id: str | None, channel: str):
-    from api.deps import get_store, process_event
+    from api.deps import get_store
     s = get_store()
     party = s.get_party_by_phone(from_phone)
     is_owner = _is_owner(from_phone, s)
     if media_id and not text and os.getenv("STT_PROVIDER", "fake") == "fake":
         from agent.evals.fixtures import FAKE_TRANSCRIPTS  # STT_PROVIDER=fake path for the demo
         text = FAKE_TRANSCRIPTS.get(media_id)
-    raw = RawInput(id=s.new_id("raw"), party_id=party.id if party else None,
-                   channel=Channel.voice if media_id else Channel(channel if channel != "voice" else "voice"),
-                   text=text, media_id=media_id, received_at=datetime.now())
-    s.save_raw_input(raw)  # stored with its transcript (if any) before the agent runs
-    kind = EventKind.owner_message if is_owner else EventKind.inbound_message
-    run = process_event(AgentEvent(id=s.new_id("ev"), kind=kind, party_id=None if is_owner else raw.party_id,
+    return run_inbound(s, party_id=party.id if party else None, owner=is_owner, text=text, media_id=media_id,
+                       channel=Channel.voice if media_id else Channel(channel if channel != "voice" else "voice"))
+
+
+def run_inbound(s, *, party_id: str | None, owner: bool, text: str | None, media_id: str | None,
+                channel: Channel) -> dict:
+    """The one inbound core, after the sender is resolved (by phone: handle_inbound; by party id: api.assisted).
+    Stores the RawInput unchanged (with its transcript, if any) before the agent runs, then one agent run:
+    owner_message for the owner, otherwise inbound_message from party_id (untrusted; G1 by that party's role)."""
+    from api.deps import process_event
+    raw = RawInput(id=s.new_id("raw"), party_id=party_id, channel=channel, text=text, media_id=media_id,
+                   received_at=datetime.now())
+    s.save_raw_input(raw)
+    kind = EventKind.owner_message if owner else EventKind.inbound_message
+    run = process_event(AgentEvent(id=s.new_id("ev"), kind=kind, party_id=None if owner else raw.party_id,
                                    raw_input_id=raw.id, text=raw.text, created_at=raw.received_at))
     return {"raw_input_id": raw.id, "run_id": run.id, "status": run.status}
 

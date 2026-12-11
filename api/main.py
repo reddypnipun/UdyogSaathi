@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 
 load_dotenv()
 
-from api import approvals, whatsapp  # noqa: E402
+from api import approvals, assisted, whatsapp  # noqa: E402
 from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
@@ -40,6 +40,7 @@ app = FastAPI(title="UdyogSaathi API", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.include_router(whatsapp.router)
 app.include_router(approvals.router)
+app.include_router(assisted.router)  # POST /assisted/import (ASSISTED_ENABLED=1 and dry run only)
 
 
 @app.exception_handler(AgentUnavailable)
