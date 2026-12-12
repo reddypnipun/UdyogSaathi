@@ -3,13 +3,23 @@
     python -m scripts.demo_server --live              # real Gemini, fake STT, simulated WhatsApp (the demo)
     python -m scripts.demo_server --offline           # scripted FakeLLM, no API key (UI work, smoke tests)
     python -m scripts.demo_server --live --port 8001  # another port; an occupied port is reported, never freed
+    python -m scripts.demo_server --manual            # Assisted WhatsApp: real Gemini, imports on, manual sending
+
+--manual (Assisted WhatsApp): live Gemini, ASSISTED_ENABLED=1, WHATSAPP_OUTBOUND_MODE=manual, SIMULATE_ENABLED=0. The
+app sends nothing; the owner sends approved messages from their own WhatsApp through Click-to-Chat links, only to
+consenting contacts registered in MANUAL_WHATSAPP_CONTACTS (.env; checked at start, numbers never printed). The links
+hold real numbers and quotes: keep it on this computer, never behind a public tunnel. Voice-note imports (batch 4)
+are on only when .env sets STT_PROVIDER=groq with a non-empty STT_API_KEY: then real speech-to-text is kept for
+--manual; otherwise STT is forced to fake and voice-note import is off (text imports work either way).
 
 Each run creates a NEW SQLite file in .demo-db/ (unique name, created exclusively) and seeds it with the existing
 SqlStore.seed(). That is the reset: no database is ever deleted, overwritten or truncated, and DATABASE_URL from .env
 or the shell is never used. Old demo files stay for troubleshooting (no automatic cleanup).
 
-Forced for this process whatever .env or the shell says: WHATSAPP_DRY_RUN=1, SIMULATE_ENABLED=1, STT_PROVIDER=fake,
-LOCAL_MEDIA_ENABLED=0, USE_FAKE_LLM by mode, the demo owner number and unit name. The API binds 127.0.0.1 only, one
+Forced for this process whatever .env or the shell says: WHATSAPP_DRY_RUN=1, STT_PROVIDER=fake (--manual: groq if
+configured, above), LOCAL_MEDIA_ENABLED=0,
+USE_FAKE_LLM by mode, the demo owner number and unit name; --live / --offline: SIMULATE_ENABLED=1 and
+WHATSAPP_OUTBOUND_MODE=cloud (simulated WhatsApp, as before); --manual: the settings above. The API binds 127.0.0.1 only, one
 worker, no reload: /simulate has no login and must never be public. Stop it with Ctrl+C.
 """
 from __future__ import annotations
@@ -45,6 +55,8 @@ class Launch:
     port: int
     db_path: Path
     database_url: str
+    contacts: tuple = ()  # --manual: registered party ids (never numbers)
+    audio_import: bool = False  # --manual with real STT configured: voice-note imports on
 
     @property
     def url(self) -> str:
@@ -58,6 +70,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                       help="real Gemini (GEMINI_API_KEY from .env), fake STT, simulated WhatsApp")
     mode.add_argument("--offline", dest="mode", action="store_const", const="offline",
                       help="scripted FakeLLM, no API key needed")
+    mode.add_argument("--manual", dest="mode", action="store_const", const="manual",
+                      help="Assisted WhatsApp: real Gemini, text imports, owner sends approved messages by hand")
     p.add_argument("--port", type=_port, default=DEFAULT_PORT, help=f"localhost port (default {DEFAULT_PORT})")
     return p.parse_args(argv)
 
@@ -80,10 +94,39 @@ def load_env(environ: MutableMapping[str, str], env_file: Path = ENV_FILE) -> No
                 environ[k] = v
 
 
-def safety_env(mode: str, database_url: str) -> dict[str, str]:
-    return {"WHATSAPP_DRY_RUN": "1", "SIMULATE_ENABLED": "1", "STT_PROVIDER": "fake", "LOCAL_MEDIA_ENABLED": "0",
-            "USE_FAKE_LLM": "1" if mode == "offline" else "0", "OWNER_PHONE": DEMO_OWNER_PHONE,
-            "UNIT_NAME": DEMO_UNIT_NAME, "DATABASE_URL": database_url}
+def real_stt_configured(environ: MutableMapping[str, str]) -> bool:
+    """--manual only: .env (or the shell) asks for real speech-to-text, STT_PROVIDER=groq with a non-empty
+    STT_API_KEY. Configured, not verified: nothing is sent to the provider here. The key is never printed."""
+    return environ.get("STT_PROVIDER") == "groq" and bool((environ.get("STT_API_KEY") or "").strip())
+
+
+def safety_env(mode: str, database_url: str, real_stt: bool = False) -> dict[str, str]:
+    env = {"WHATSAPP_DRY_RUN": "1", "SIMULATE_ENABLED": "1", "STT_PROVIDER": "fake", "LOCAL_MEDIA_ENABLED": "0",
+           "USE_FAKE_LLM": "1" if mode == "offline" else "0", "OWNER_PHONE": DEMO_OWNER_PHONE,
+           "UNIT_NAME": DEMO_UNIT_NAME, "DATABASE_URL": database_url, "WHATSAPP_OUTBOUND_MODE": "cloud"}
+    if mode == "manual":  # no simulated identities next to real recipients; dry run stays on as a second guard
+        env |= {"SIMULATE_ENABLED": "0", "ASSISTED_ENABLED": "1", "WHATSAPP_OUTBOUND_MODE": "manual"}
+        if real_stt:  # voice-note imports (batch 4): the real provider, never fake (fake turns them off)
+            env["STT_PROVIDER"] = "groq"
+    return env
+
+
+def check_manual_contacts(environ: MutableMapping[str, str]) -> list[str]:
+    """--manual: the registered contacts must be valid against the seed's party book (api.manual rules), else the
+    demo does not start and nothing is created. Returns the registered party ids (never numbers)."""
+    import json
+    from api.deps import SEED
+    from api.manual import ContactsError, check_contacts, parse_contacts, seed_numbers
+    from shared.models import Party
+    parties = [Party(**{k: v for k, v in p.items() if not k.startswith("_")})
+               for p in json.loads(SEED.read_text(encoding="utf-8"))["parties"]]
+    try:
+        contacts = parse_contacts(environ.get("MANUAL_WHATSAPP_CONTACTS"))
+        check_contacts(contacts, parties, DEMO_OWNER_PHONE, seed_numbers())
+    except ContactsError as e:
+        raise LauncherError(f"MANUAL_WHATSAPP_CONTACTS is not valid ({e}). Fix it in .env; no WhatsApp link "
+                            "would be made with it.") from None
+    return sorted(contacts)
 
 
 def require_live_key(environ: MutableMapping[str, str]) -> None:
@@ -144,23 +187,38 @@ def prepare(mode: str, port: int, environ: MutableMapping[str, str], env_file: P
             demo_dir: Path = DEMO_DIR) -> Launch:
     """Everything before the server starts; raises LauncherError before creating anything when it cannot run."""
     load_env(environ, env_file)
-    if mode == "live":
+    if mode in ("live", "manual"):
         require_live_key(environ)
+    contacts = check_manual_contacts(environ) if mode == "manual" else []
     if port_in_use(port):
         raise LauncherError(f"Port {port} on {HOST} is already in use. Stop the program using it yourself, or start "
                             f"with --port <another port> (and point NEXT_PUBLIC_API_URL at it).")
+    real_stt = mode == "manual" and real_stt_configured(environ)
     db = new_db_path(demo_dir)
     url = sqlite_url(db)
-    environ.update(safety_env(mode, url))
-    return Launch(mode=mode, port=port, db_path=db, database_url=url)
+    environ.update(safety_env(mode, url, real_stt))
+    return Launch(mode=mode, port=port, db_path=db, database_url=url, contacts=tuple(contacts), audio_import=real_stt)
 
 
 def summary(launch: Launch, counts: dict) -> str:
-    llm = "live Gemini" if launch.mode == "live" else "offline FakeLLM (scripted, no API key)"
+    llm = "offline FakeLLM (scripted, no API key)" if launch.mode == "offline" else "live Gemini"
+    if launch.mode == "manual":
+        whatsapp = [
+            "  WhatsApp:  MANUAL (Assisted): the app sends nothing. Approved messages open in your own WhatsApp",
+            "             (Click-to-Chat) and you press Send. Simulation is off; text imports are on.",
+            f"             registered contacts: {', '.join(launch.contacts) or 'none (no WhatsApp link can be made)'}",
+            "             Real numbers and quotes: keep this on this computer, never behind a public tunnel.",
+            "  voice-note import: " + ("ON (real transcription by Groq; the key is configured, not yet verified)"
+                                       if launch.audio_import else
+                                       "off (set STT_PROVIDER=groq and STT_API_KEY in .env to turn it on)"),
+        ]
+    else:
+        whatsapp = ["  WhatsApp:  SIMULATED (dry run): nothing is sent; see GET /simulate/outbox"]
+    stt = "Groq (real)" if launch.audio_import else "fake transcript"
     return "\n".join([
         "UdyogSaathi demo API",
-        f"  mode:      {llm}; speech-to-text: fake transcript",
-        f"  WhatsApp:  SIMULATED (dry run): nothing is sent; see GET /simulate/outbox",
+        f"  mode:      {llm}; speech-to-text: {stt}",
+        *whatsapp,
         f"  API:       {launch.url}   (localhost only; health: {launch.url}/health)",
         f"  database:  NEW {launch.db_path}",
         f"             seeded: {counts['parties']} parties; {counts['enquiries']} enquiries, "

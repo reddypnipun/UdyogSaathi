@@ -3,6 +3,7 @@
 // appear one by one (like the real trace), then updates the owner's phone, the rate book or the approvals.
 // The numbers are the demo numbers already in web/mock and mock-extra.ts (Rs 84.20, amber at 120, suggested 126.73).
 // Shapes follow shared/models.py. Nothing here is business maths. Reload the page to reset.
+import { MOCK_WHATSAPP_URL } from "./assisted";
 import { maskPhone } from "./phone";
 import type { AgentRun, AgentStep, ApprovalRequest, RateRow, SimButtonOut, SimOutboxMessage, StepType } from "./types";
 
@@ -311,4 +312,66 @@ export function mockDecide(w: MockWorld, id: string, approved: boolean, note: st
     finalText: "Quote approved; dry run, nothing really went out.",
   });
   return { ok: true, status, sent: { dry_run: true } } as const;
+}
+
+// ---------------- Assisted WhatsApp on mocks (NEXT_PUBLIC_MOCK_MODE=manual). Nothing is sent and nothing opens:
+// approving records awaiting_manual_send; the "link" is MOCK_WHATSAPP_URL (not a WhatsApp link, never navigated to:
+// a made-up number may belong to a real person); "I've sent it" records the owner's word.
+const mockSeen = new Map<string, { key: string; out: { raw_input_id: string; run_id: string; status: string } }>();
+
+export function mockDecideManual(w: MockWorld, id: string, approved: boolean, note: string | null, by: string) {
+  const a = w.approvals.find((x) => x.id === id);
+  if (!a || a.status !== "pending") throw new MockSimError(409, "not pending");
+  const at = nowIso();
+  const status = approved ? "approved" : "rejected";
+  w.approvals = w.approvals.map((x) =>
+    x.id === id
+      ? { ...x, status, owner_note: note, decided_by: by, decided_at: at,
+          delivery_status: approved ? "awaiting_manual_send" : null, delivery_updated_at: approved ? at : null }
+      : x
+  );
+  return approved
+    ? ({ ok: true, status, sent: { manual: true, delivery_status: "awaiting_manual_send" } } as const)
+    : ({ ok: true, status, sent: null } as const);
+}
+
+function manualTarget(w: MockWorld, id: string) {
+  const a = w.approvals.find((x) => x.id === id);
+  if (!a) throw new MockSimError(404, `unknown approval ${id}`);
+  if (a.status !== "approved" || a.delivery_status !== "awaiting_manual_send")
+    throw new MockSimError(409, a.delivery_status === "owner_confirmed_sent" ? "You already marked it as sent on WhatsApp; no new link is given." : "It is not waiting for manual sending. No link was made.");
+  return a;
+}
+
+export function mockWhatsAppLink(w: MockWorld, id: string) {
+  const a = manualTarget(w, id);
+  return {
+    approval_id: a.id,
+    url: MOCK_WHATSAPP_URL,
+    recipient: { party_id: a.to_party_id ?? "", name: a.to_party_id ?? null, phone_masked: "mock (no number)" },
+    delivery_status: "awaiting_manual_send" as const,
+  };
+}
+
+export function mockManualSent(w: MockWorld, id: string) {
+  const a = manualTarget(w, id);
+  w.approvals = w.approvals.map((x) => (x.id === a.id ? { ...x, delivery_status: "owner_confirmed_sent", delivery_updated_at: nowIso() } : x));
+  return { ok: true, approval_id: a.id, delivery_status: "owner_confirmed_sent" as const };
+}
+
+/** POST /assisted/import and /owner/instruction on mocks: one scripted run per request_id (replays answer the same). */
+export function mockSubmit(w: MockWorld, kind: "import" | "instruction", body: { party_id?: string; text?: string; request_id?: string }) {
+  const text = body.text ?? "";
+  if (!text.trim()) throw new MockSimError(422, "text: must not be empty or only whitespace");
+  if (!body.request_id) throw new MockSimError(422, "request_id: field required");
+  const key = `${body.party_id ?? "owner"}\u0000${text}`;
+  const seen = mockSeen.get(`${kind}:${body.request_id}`);
+  if (seen) {
+    if (seen.key !== key) throw new MockSimError(409, "This request_id was already used for a different message. Nothing was processed.");
+    return { ...seen.out, replayed: true };
+  }
+  const who = kind === "import" ? body.party_id ?? "a party" : "you";
+  const out = startRun(w, generic(`${who}: ${text}`));
+  mockSeen.set(`${kind}:${body.request_id}`, { key, out });
+  return { ...out, replayed: false };
 }

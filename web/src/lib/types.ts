@@ -64,7 +64,19 @@ export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
 // T3.4 delivery record of an approval (docs/CONTRACTS.md section 4). null = no record (pending, an owner rejection,
 // or an approval decided before T3.4: never "sent"). accepted = WhatsApp took it (not proof of delivery);
 // dry_run = simulated, nothing went out; sending = the one send was claimed and its outcome is not known.
-export type DeliveryStatus = "not_attempted" | "sending" | "dry_run" | "accepted" | "failed" | "unknown" | "refused";
+// Assisted WhatsApp (manual outbound mode): awaiting_manual_send = approved, the app sent nothing, the owner sends it
+// from their own WhatsApp; owner_confirmed_sent = the owner says they pressed Send (their statement, not verified).
+// refused on an APPROVED approval = its WhatsApp link was blocked by a safety re-check (no new link ever).
+export type DeliveryStatus =
+  | "not_attempted"
+  | "sending"
+  | "dry_run"
+  | "accepted"
+  | "failed"
+  | "unknown"
+  | "refused"
+  | "awaiting_manual_send"
+  | "owner_confirmed_sent";
 
 // GET /approvals?status=pending|approved|rejected  (oldest first; mock: web/mock/approvals.json)
 export interface ApprovalRequest {
@@ -93,7 +105,12 @@ export interface DecideIn {
 }
 // sent: null = nothing sent (rejected, or no recipient on file). {dry_run: true} = WHATSAPP_DRY_RUN=1, nothing
 // really went out. {status: "sent", message_id} = WhatsApp accepted it (not proof the buyer got it).
-export type SentInfo = { dry_run: true } | { status: "sent"; message_id?: string | null } | null;
+// {manual: true, delivery_status: "awaiting_manual_send"} = manual mode: nothing sent, the owner sends it.
+export type SentInfo =
+  | { dry_run: true }
+  | { status: "sent"; message_id?: string | null }
+  | { manual: true; delivery_status: "awaiting_manual_send" }
+  | null;
 export interface DecideOut {
   ok: boolean;
   status: ApprovalStatus;
@@ -277,3 +294,51 @@ export interface Alert {
 
 // GET /owner/outbox -> string[]
 export type OwnerOutbox = string[];
+
+// ---------------- Assisted WhatsApp (docs/CONTRACTS.md: manual outbound mode, batch 3)
+// GET /capabilities: what the server allows now. Each flag is the gate of its route (never guessed from a 404).
+export type OutboundMode = "cloud" | "manual" | "invalid";
+export interface Capabilities {
+  outbound_mode: OutboundMode;
+  assisted_import: boolean; // POST /assisted/import is open
+  owner_instructions: boolean; // POST /owner/instruction is open
+  simulation: boolean; // /simulate/* are open
+  dry_run: boolean;
+  audio_import: boolean; // POST /assisted/import-audio is open (real speech-to-text configured, not verified)
+}
+
+// POST /assisted/import (a supplier's, transporter's or buyer's WhatsApp message, pasted by the owner) and
+// POST /owner/instruction (the owner's own instruction to the agent). request_id: a UUID per submission.
+export interface ImportIn {
+  party_id: string;
+  text: string;
+  request_id: string;
+}
+export interface InstructionIn {
+  text: string;
+  request_id: string;
+}
+export interface SubmitOut {
+  raw_input_id: string;
+  run_id: string;
+  status: RunStatus;
+  replayed: boolean;
+}
+// POST /assisted/import-audio?party_id=&request_id= with the audio file as the raw body: also what was heard.
+export interface AudioSubmitOut extends SubmitOut {
+  transcript: string;
+}
+
+// POST /approvals/{id}/whatsapp-link (manual mode). Cache-Control: no-store; never stored by the dashboard.
+export interface WhatsAppLinkOut {
+  approval_id: string;
+  url: string;
+  recipient: { party_id: string; name: string | null; phone_masked: string };
+  delivery_status: "awaiting_manual_send";
+}
+// POST /approvals/{id}/manual-sent (manual mode): the owner's statement that they pressed Send.
+export interface ManualSentOut {
+  ok: boolean;
+  approval_id: string;
+  delivery_status: "owner_confirmed_sent";
+}

@@ -1,17 +1,34 @@
 "use client";
-import { useState } from "react";
+import { Suspense, useState } from "react";
+import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import { MessageSquarePlus } from "lucide-react";
 import { RunList } from "@/components/activity/run-list";
 import { StepTimeline } from "@/components/activity/step-timeline";
 import { OwnerChatPanel } from "@/components/owner-chat-panel";
 import { Empty, ErrorNote, Loading } from "@/components/state";
+import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
+import { useCapabilities } from "@/lib/capabilities";
 import type { AgentRun, AgentStep } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 
+// useSearchParams needs a Suspense boundary for the static build.
 export default function ActivityPage() {
+  return (
+    <Suspense fallback={<Loading />}>
+      <Activity />
+    </Suspense>
+  );
+}
+
+function Activity() {
+  const { caps } = useCapabilities();
+  const assisted = !!caps && (caps.assisted_import || caps.owner_instructions);
   const runs = usePoll(() => api.get<AgentRun[]>("/runs"));
-  // null = follow the newest run automatically; a click pins a run.
-  const [pinned, setPinned] = useState<string | null>(null);
+  // null = follow the newest run automatically; a click pins a run. ?run=<id> (from Import & instruct) pins one.
+  const params = useSearchParams();
+  const [pinned, setPinned] = useState<string | null>(() => params.get("run"));
   const selectedId = pinned ?? runs.data?.[0]?.id ?? null;
 
   // Keyed by the run: switching runs loads the new run at once, shows "Loading" instead of the old run's steps, and
@@ -36,6 +53,13 @@ export default function ActivityPage() {
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h1 className="text-3xl font-bold">Agent activity</h1>
         <LiveDot ok={!runs.error && !steps.error} />
+        {assisted && (
+          <Button asChild size="sm" className="ml-auto">
+            <Link href="/assisted">
+              <MessageSquarePlus /> Import WhatsApp message / Instruct the agent
+            </Link>
+          </Button>
+        )}
       </div>
       <div className="grid gap-6 grid-cols-1 lg:grid-cols-[13rem_minmax(0,1fr)_19rem] 2xl:grid-cols-[16rem_minmax(0,1fr)_22rem]">
         <section>
@@ -49,7 +73,15 @@ export default function ActivityPage() {
           </div>
           {runs.loading && !runs.error && <Loading />}
           {runs.error && <ErrorNote message={runs.data ? `Not refreshed: ${runs.error}` : runs.error} />}
-          {runs.data?.length === 0 && <Empty>No runs yet. Send a WhatsApp message or use Simulate.</Empty>}
+          {runs.data?.length === 0 && (
+            <Empty>
+              {caps?.simulation
+                ? "No runs yet. Send a WhatsApp message or use Simulate."
+                : assisted
+                  ? "No runs yet. Import a WhatsApp message or instruct the agent."
+                  : "No runs yet."}
+            </Empty>
+          )}
           {runs.data && runs.data.length > 0 && (
             <RunList runs={runs.data} selectedId={selectedId} onSelect={setPinned} />
           )}
@@ -67,7 +99,7 @@ export default function ActivityPage() {
         </section>
 
         <section>
-          <h2 className="font-semibold text-muted-foreground mb-2">Owner&apos;s phone</h2>
+          <h2 className="font-semibold text-muted-foreground mb-2">{caps?.simulation ? "Owner's phone" : "Agent notes"}</h2>
           <OwnerChatPanel />
         </section>
       </div>

@@ -30,14 +30,24 @@ _FINAL_FROM_SENDING = (DeliveryStatus.dry_run, DeliveryStatus.accepted, Delivery
 
 
 def delivery_move_allowed(approval_status, current, target) -> bool:
-    """The one rule for record_delivery, shared by both stores."""
+    """The one rule for record_delivery, shared by both stores. One-way:
+    - sending | not_attempted | awaiting_manual_send: only the first record of an APPROVED approval;
+    - refused: the first record of a REJECTED approval, or (manual mode) an approved one still awaiting_manual_send
+      whose link re-check failed;
+    - owner_confirmed_sent: only from awaiting_manual_send (the owner's own statement);
+    - dry_run | accepted | failed | unknown: only from sending."""
     target = DeliveryStatus(target)
-    if target in (DeliveryStatus.sending, DeliveryStatus.not_attempted):
-        return current is None and ApprovalStatus(approval_status) == ApprovalStatus.approved
+    current = DeliveryStatus(current) if current is not None else None
+    approved = ApprovalStatus(approval_status) == ApprovalStatus.approved
+    if target in (DeliveryStatus.sending, DeliveryStatus.not_attempted, DeliveryStatus.awaiting_manual_send):
+        return current is None and approved
     if target == DeliveryStatus.refused:
-        return current is None and ApprovalStatus(approval_status) == ApprovalStatus.rejected
-    return (target in _FINAL_FROM_SENDING and current is not None
-            and DeliveryStatus(current) == DeliveryStatus.sending)
+        if current is None:
+            return ApprovalStatus(approval_status) == ApprovalStatus.rejected
+        return approved and current == DeliveryStatus.awaiting_manual_send
+    if target == DeliveryStatus.owner_confirmed_sent:
+        return approved and current == DeliveryStatus.awaiting_manual_send
+    return target in _FINAL_FROM_SENDING and current == DeliveryStatus.sending
 
 # Owner decision on a staged rate. Only an awaiting rate (neither flag) changes: "confirmed" / "rejected".
 # The same decision again changes nothing ("already_*"); the opposite one is refused ("conflict").
@@ -147,9 +157,10 @@ class AgentStore(Protocol):
     def decide_approval(self, approval_id: str, status: ApprovalStatus, by: str,
                         note: Optional[str] = None) -> Optional[ApprovalRequest]: ...
     # T3.4 delivery record of an approval (kept apart from the approval: preview, recipient, args and decision never
-    # change). Atomic and one-way: "sending" (the one send claim) only on an APPROVED approval with no record yet;
-    # "not_attempted" likewise; "refused" only on a REJECTED one with no record; dry_run | accepted | failed |
-    # unknown only from "sending". Returns True if this call made the change, False otherwise (nothing changed).
+    # change). Atomic and one-way (delivery_move_allowed): "sending" (the one send claim), "not_attempted" and
+    # "awaiting_manual_send" only on an APPROVED approval with no record yet; "refused" on a REJECTED one with no
+    # record, or from "awaiting_manual_send"; "owner_confirmed_sent" only from "awaiting_manual_send";
+    # dry_run | accepted | failed | unknown only from "sending". True if this call made the change, else False.
     def record_delivery(self, approval_id: str, status: DeliveryStatus, message_id: Optional[str] = None,
                         error: Optional[str] = None) -> bool: ...
     def outbox_owner(self, text: str, run_id: str) -> None: ...  # message to the owner (no approval)

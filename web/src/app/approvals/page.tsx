@@ -2,31 +2,58 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Loader2, XCircle } from "lucide-react";
 import { ApprovalCard } from "@/components/approvals/approval-card";
+import {
+  ManualSendList,
+  type ManualNote,
+  openTabForWhatsApp,
+  openWhatsAppFresh,
+  openWords,
+  rereadApproval,
+} from "@/components/approvals/manual-send";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Empty, ErrorNote, Loading } from "@/components/state";
-import { ApiError, api } from "@/lib/api";
-import { DELIVERY, approvalStateWords } from "@/lib/delivery";
+import { ApiError, USE_MOCKS, api } from "@/lib/api";
+import { approveThenLink, isManualSent, manualProblem, modeView, reopenAllowed, sendTabTo } from "@/lib/assisted";
+import { useCapabilities } from "@/lib/capabilities";
+import { approvalStateWords, deliveryLabel } from "@/lib/delivery";
 import { dateTimeOf } from "@/lib/format";
-import { type ApprovalRequest, type DecideOut, type Party, isAccepted, isDryRun } from "@/lib/types";
+import { type ApprovalRequest, type DecideOut, type Party, type WhatsAppLinkOut, isAccepted, isDryRun } from "@/lib/types";
 import { usePoll } from "@/lib/use-poll";
 
-type Outcome = { kind: "ok" | "error" | "pending"; text: string };
+// reopen: the approval to offer "Open WhatsApp" for (never a URL: each opening asks the server for a fresh link).
+type Outcome = { kind: "ok" | "error" | "pending"; text: string; reopen?: { id: string; who: string } };
 
-// The stored approval (approved or rejected list), to report what really happened rather than what the HTTP answer
-// alone suggests. null = not found there (still pending, or not readable).
-async function storedApproval(id: string): Promise<ApprovalRequest | null> {
-  for (const status of ["approved", "rejected"]) {
-    const list = await api.get<ApprovalRequest[]>(`/approvals?status=${status}`);
-    const a = list.find((x) => x.id === id);
-    if (a) return a;
-  }
-  return null;
+// What a successful decision answer means, in words (never "sent" unless WhatsApp accepted it).
+function sentWords(res: DecideOut, who: string): string {
+  if (res.status !== "approved") return `Rejected. Nothing was sent to ${who}.`;
+  if (isManualSent(res.sent)) return `Approved — awaiting manual send. The app sent nothing to ${who}.`;
+  if (isDryRun(res.sent)) return `Approved. Dry run: nothing really went to ${who} on WhatsApp.`;
+  if (isAccepted(res.sent)) return `Approved. WhatsApp accepted the message to ${who} (delivery not confirmed).`;
+  if (res.sent == null) return `Approved. Nothing was sent: no recipient on file for ${who}.`;
+  return "Approved. Send result not recognised; see Recent decisions.";
+}
+
+function decideErrorWords(e: unknown, who: string, approved: boolean): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (e instanceof ApiError && e.status === 502) return `Approved, but not confirmed sent to ${who}: ${msg}`;
+  if (e instanceof ApiError && e.status === 409) return `Already decided (maybe on WhatsApp). Nothing more was sent to ${who}.`;
+  if (e instanceof ApiError && e.status === 422) return `Not approved for ${who}: ${msg}`;
+  if (e instanceof ApiError && e.status === 503) return `Not decided: the server cannot do it right now (${msg}).`;
+  return `Could not ${approved ? "approve" : "reject"}: ${msg}`;
 }
 
 export default function ApprovalsPage() {
+  const { caps } = useCapabilities();
+  const manual = caps?.outbound_mode === "manual";
+  // null: mode unknown or misconfigured, so approving is off (rejecting still works).
+  const cardMode: "manual" | "auto" | null = !caps || caps.outbound_mode === "invalid" ? null : manual ? "manual" : "auto";
+
   const list = usePoll(() => api.get<ApprovalRequest[]>("/approvals?status=pending"));
+  // Every approved approval (the ones awaiting manual send must stay visible however old they are).
+  const approved = usePoll(() => api.get<ApprovalRequest[]>("/approvals?status=approved"), 5000);
   // Decided approvals with their stored delivery records (newest first, a few), so a dry run, an accepted send, a
-  // failed or unknown send and a refusal are visible after the fact and after a refresh.
+  // failed or unknown send, a manual send and a refusal are visible after the fact and after a refresh.
   const decided = usePoll(async () => {
     const [a, r] = await Promise.all([
       api.get<ApprovalRequest[]>("/approvals?status=approved"),
@@ -38,6 +65,7 @@ export default function ApprovalsPage() {
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [hidden, setHidden] = useState<Set<string>>(new Set()); // decided here: never shown as a card again
   const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [reopening, setReopening] = useState(false);
 
   useEffect(() => {
     api
@@ -48,51 +76,20 @@ export default function ApprovalsPage() {
 
   const nameOf = (id?: string | null) => (id ? parties[id] ?? id : "the owner");
 
-  // Optimistic: the card disappears at once. It comes back only if the pending list still shows the approval (for
-  // example after a network error before the decision). Once decided (a 200, a 422 refusal or a 502), it never comes
-  // back: approving again is not possible and nothing is resent automatically.
-  async function decide(a: ApprovalRequest, approved: boolean, note: string) {
-    const who = nameOf(a.to_party_id);
-    setBusy((s) => new Set(s).add(a.id));
-    setHidden((s) => new Set(s).add(a.id));
-    setOutcome({ kind: "pending", text: approved ? `Sending to ${who}...` : "Rejecting..." });
-    let text: string;
-    let kind: Outcome["kind"] = "ok";
+  function refreshAll() {
+    list.refresh();
+    approved.refresh();
+    decided.refresh();
+  }
+
+  // Reconcile with what is stored. A decided approval stays hidden. The card comes back only when the pending list
+  // shows it is genuinely still pending; "not found" or "could not read" is never taken to mean pending.
+  async function reconcile(a: ApprovalRequest, text: string): Promise<string> {
     try {
-      const res = await api.post<DecideOut>(`/approvals/${encodeURIComponent(a.id)}/decide`, {
-        approved,
-        note: note.trim() || null,
-      });
-      text =
-        res.status !== "approved"
-          ? `Rejected. Nothing was sent to ${who}.`
-          : isDryRun(res.sent)
-            ? `Approved. Dry run: nothing really went to ${who} on WhatsApp.`
-            : isAccepted(res.sent)
-              ? `Approved. WhatsApp accepted the message to ${who} (delivery not confirmed).`
-              : res.sent == null
-                ? `Approved. Nothing was sent: no recipient on file for ${who}.`
-                : `Approved. Send result not recognised; see Recent decisions.`;
-    } catch (e) {
-      kind = "error";
-      const msg = e instanceof Error ? e.message : String(e);
-      text =
-        e instanceof ApiError && e.status === 502
-          ? `Approved, but not confirmed sent to ${who}: ${msg}`
-          : e instanceof ApiError && e.status === 409
-            ? `Already decided (maybe on WhatsApp). Nothing more was sent to ${who}.`
-            : e instanceof ApiError && e.status === 422
-              ? `Not sent to ${who}: ${msg}`
-              : `Could not ${approved ? "approve" : "reject"}: ${msg}`;
-    }
-    // Reconcile with what is stored. A decided approval stays hidden. The card comes back only when the pending
-    // list shows it is genuinely still pending; "not found" or "could not read" is never taken to mean pending.
-    try {
-      const stored = await storedApproval(a.id);
+      const stored = await rereadApproval(a.id);
       if (stored) {
         // Add the stored state unless the message already says it (a refusal's reason is the API's 422 detail).
-        if (!(stored.delivery_error && text.includes(stored.delivery_error)))
-          text += ` Stored: ${approvalStateWords(stored)}.`;
+        if (!(stored.delivery_error && text.includes(stored.delivery_error))) text += ` Stored: ${approvalStateWords(stored)}.`;
       } else {
         const pending = await api.get<ApprovalRequest[]>("/approvals?status=pending");
         if (pending.some((x) => x.id === a.id))
@@ -106,23 +103,117 @@ export default function ApprovalsPage() {
     } catch {
       text += " (Could not re-read the stored state; reload the page to check before doing anything else.)";
     }
-    setOutcome({ kind, text });
+    return text;
+  }
+
+  function start(a: ApprovalRequest, text: string) {
+    setBusy((s) => new Set(s).add(a.id));
+    setHidden((s) => new Set(s).add(a.id));
+    setOutcome({ kind: "pending", text });
+  }
+
+  function finish(a: ApprovalRequest, o: Outcome) {
+    setOutcome(o);
     setBusy((s) => {
       const n = new Set(s);
       n.delete(a.id);
       return n;
     });
-    list.refresh();
-    decided.refresh();
+    refreshAll();
+  }
+
+  // Optimistic: the card disappears at once. It comes back only if the pending list still shows the approval (for
+  // example after a network error before the decision). Once decided (a 200, a 422 refusal or a 502), it never comes
+  // back: approving again is not possible and nothing is resent automatically.
+  async function decide(a: ApprovalRequest, approved: boolean, note: string) {
+    if (approved && cardMode === "manual") return approveAndOpen(a, note);
+    const who = nameOf(a.to_party_id);
+    start(a, approved ? `Sending to ${who}...` : "Rejecting...");
+    let text: string;
+    let kind: Outcome["kind"] = "ok";
+    try {
+      const res = await api.post<DecideOut>(`/approvals/${encodeURIComponent(a.id)}/decide`, { approved, note: note.trim() || null });
+      text = sentWords(res, who);
+    } catch (e) {
+      kind = "error";
+      text = decideErrorWords(e, who, approved);
+    }
+    finish(a, { kind, text: await reconcile(a, text) });
+  }
+
+  // Assisted WhatsApp: decide once, then ask for the link once and open it at once (that fresh URL is used for this
+  // attempt only, never kept). A failed link or a blocked tab never repeats the approval: "Open WhatsApp" asks the
+  // server for a fresh link every time.
+  async function approveAndOpen(a: ApprovalRequest, note: string) {
+    const who = nameOf(a.to_party_id);
+    const tab = openTabForWhatsApp(); // now, while this is still the owner's click (never on mocks)
+    start(a, `Approving the message to ${who}...`);
+    const r = await approveThenLink({
+      decide: () => api.post<DecideOut>(`/approvals/${encodeURIComponent(a.id)}/decide`, { approved: true, note: note.trim() || null }),
+      link: () => api.post<WhatsAppLinkOut>(`/approvals/${encodeURIComponent(a.id)}/whatsapp-link`),
+      mock: USE_MOCKS,
+    });
+    let o: Outcome;
+    const reopen = { id: a.id, who };
+    if (r.kind === "link_ready") {
+      const navigated = sendTabTo(tab, r.url);
+      o = {
+        kind: "ok",
+        reopen,
+        text:
+          `Approved — awaiting manual send to ${who} (${r.link.recipient.phone_masked}). Nothing has been sent. ` +
+          (navigated ? "WhatsApp is opening in a new tab" : 'Your browser did not let the app open WhatsApp: press "Open WhatsApp"') +
+          `; press Send there yourself, then come back and press "I've sent it" below.`,
+      };
+    } else if (r.kind === "mock") {
+      o = { kind: "ok", reopen, text: `Approved — awaiting manual send to ${who}. Mock data: WhatsApp was not opened (mocks have no real link). Nothing was sent.` };
+    } else {
+      tab?.close(); // nothing safe to show in it
+      if (r.kind === "decide_failed") o = { kind: "error", text: decideErrorWords(r.error, who, true) };
+      else if (r.kind === "not_manual")
+        o = { kind: r.res.status === "approved" ? "ok" : "error", text: `${sentWords(r.res, who)} (The server did not answer in manual mode; no WhatsApp link was asked for.)` };
+      else if (r.kind === "bad_link")
+        o = { kind: "error", reopen, text: `Approved — awaiting manual send to ${who}. The server's link was not a WhatsApp link, so nothing was opened.` };
+      else {
+        const stored = await rereadApproval(a.id); // the record decides what the error meant
+        const e = r.error;
+        o = {
+          kind: "error",
+          reopen,
+          text: `Approved, but no WhatsApp link: ${manualProblem(e instanceof ApiError ? e.status : 0, e instanceof Error ? e.message : String(e), stored)}`,
+        };
+      }
+    }
+    o.text = await reconcile(a, o.text);
+    finish(a, o);
+  }
+
+  // The banner's "Open WhatsApp": a fresh link every time (openWhatsAppFresh opens the tab within this click).
+  async function reopen(id: string, who: string) {
+    setReopening(true);
+    const r = await openWhatsAppFresh(id);
+    setOutcome({ kind: r.kind === "problem" ? "error" : "ok", text: openWords(r, who), reopen: { id, who } });
+    setReopening(false);
+    refreshAll();
+  }
+
+  function onManualChanged(note?: ManualNote) {
+    if (note) setOutcome({ kind: note.kind, text: note.text });
+    refreshAll();
   }
 
   const pending = (list.data ?? []).filter((a) => !hidden.has(a.id));
+  const awaiting = (approved.data ?? []).some((a) => a.delivery_status === "awaiting_manual_send");
 
   return (
     <div className="flex flex-col gap-4 max-w-3xl">
       <div>
         <h1 className="text-3xl font-bold">Approvals</h1>
-        <p className="text-muted-foreground">Nothing goes to a supplier, transporter or buyer until you approve it.</p>
+        <p className="text-muted-foreground">
+          Nothing goes to a supplier, transporter or buyer until you approve it.
+          {manual && " In Assisted WhatsApp mode the app never sends: approving opens your own WhatsApp and you press Send."}
+          {caps && !manual && ` ${modeView(caps).label}.`}
+        </p>
       </div>
 
       {outcome && (
@@ -130,20 +221,34 @@ export default function ApprovalsPage() {
           role="status"
           className={
             outcome.kind === "ok"
-              ? "flex items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-3 text-lg text-emerald-900"
+              ? "flex flex-col gap-2 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-3 text-lg text-emerald-900"
               : outcome.kind === "pending"
-                ? "flex items-center gap-2 rounded-md border border-sky-300 bg-sky-50 px-4 py-3 text-lg text-sky-900"
-                : "flex items-center gap-2 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-lg text-red-900"
+                ? "flex flex-col gap-2 rounded-md border border-sky-300 bg-sky-50 px-4 py-3 text-lg text-sky-900"
+                : "flex flex-col gap-2 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-lg text-red-900"
           }
         >
-          {outcome.kind === "ok" ? (
-            <CheckCircle2 className="size-6 shrink-0" />
-          ) : outcome.kind === "pending" ? (
-            <Loader2 className="size-6 shrink-0 animate-spin" />
-          ) : (
-            <XCircle className="size-6 shrink-0" />
+          <span className="flex items-center gap-2">
+            {outcome.kind === "ok" ? (
+              <CheckCircle2 className="size-6 shrink-0" />
+            ) : outcome.kind === "pending" ? (
+              <Loader2 className="size-6 shrink-0 animate-spin" />
+            ) : (
+              <XCircle className="size-6 shrink-0" />
+            )}
+            {outcome.text}
+          </span>
+          {outcome.reopen && reopenAllowed(caps, approved.data?.find((x) => x.id === outcome.reopen!.id)) && (
+            <span>
+              <Button
+                size="sm"
+                disabled={reopening}
+                onClick={() => reopen(outcome.reopen!.id, outcome.reopen!.who)}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              >
+                {reopening ? <Loader2 className="animate-spin" /> : null} Open WhatsApp{USE_MOCKS ? " (mock: opens nothing)" : ""}
+              </Button>
+            </span>
           )}
-          {outcome.text}
         </div>
       )}
 
@@ -156,9 +261,14 @@ export default function ApprovalsPage() {
           approval={a}
           toName={nameOf(a.to_party_id)}
           busy={busy.has(a.id)}
+          mode={cardMode}
           onDecide={(ok, note) => decide(a, ok, note)}
         />
       ))}
+
+      {(manual || awaiting) && (
+        <ManualSendList items={approved.data} error={approved.error} enabled={manual} nameOf={nameOf} onChanged={onManualChanged} />
+      )}
 
       <section className="mt-2">
         <h2 className="mb-2 text-lg font-semibold">Recent decisions</h2>
@@ -167,7 +277,7 @@ export default function ApprovalsPage() {
         {decided.data && decided.data.length > 0 && (
           <ul className="divide-y rounded-lg border bg-card">
             {decided.data.map((a) => {
-              const d = a.delivery_status ? DELIVERY[a.delivery_status] : null;
+              const d = deliveryLabel(a.delivery_status, a.status);
               const tone =
                 a.status === "rejected"
                   ? "bg-slate-100 text-slate-800 border-slate-300"
@@ -175,7 +285,9 @@ export default function ApprovalsPage() {
                     ? "bg-emerald-100 text-emerald-800 border-emerald-300"
                     : d?.tone === "info"
                       ? "bg-sky-100 text-sky-900 border-sky-300"
-                      : "bg-red-100 text-red-800 border-red-300";
+                      : d?.tone === "warn"
+                        ? "bg-amber-100 text-amber-900 border-amber-300"
+                        : "bg-red-100 text-red-800 border-red-300";
               return (
                 <li key={a.id} className="flex flex-col gap-1 px-4 py-3">
                   <div className="flex flex-wrap items-center gap-2">
