@@ -1,7 +1,7 @@
 # Priyanshu: progress
 
-Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (2026-12-08), on `main` after PR #16 (branch
-`priyanshu/Y4-demo-script-progress`). Before: Day 4 (branch `priyanshu/Y4-simulate-polish-script`).
+Plan: `docs/plan/Priyanshu.md`. Last updated: 2026-12-12, on `main` at 89b749a. Before: Day 4 evening / Day 5 morning (2026-12-08,
+branch `priyanshu/Y4-demo-script-progress`).
 
 ## Done
 - DONE Day 1 merged into `main` (PR #3).
@@ -83,12 +83,18 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
 - DONE Y4.3 deck screenshots from the live run (PR #37), in `docs/deck/screens/`: agent_activity.png,
   approvals_decided.png, costing_1.png, costing_2.png, enquiries.png, rates.png, settings.png, simulate.png.
 - DONE `docs/demo/DEMO_SCRIPT.md` finalised for Nipun (this branch): Enquiries-list fallback, the Rs 110 text the
-  Simulate button sends, the drafted quote at Rs 120 (G14 not on `main`), screenshot point removed.
+  Simulate button sends, the drafted quote (then Rs 120, before G14), screenshot point removed.
 - DONE Nipun confirmed the owner's Rs 110 words for scene 3: "Pune Auto ko 110 rupaye piece ka quote bhej do." (the
   Simulate button's text).
+- DONE Demo script updated for G14 (branch `priyanshu/Y4-demo-script-g14`, now on `main`): Pallavi's G14 (PR #33)
+  drafts the quote at the suggested Rs 126.73, not the buyer's Rs 120. Scene 2 Approvals row and narrator line now say
+  Rs 126.73; open point says: if the card shows any other price, reject it on stage and say so.
+- DONE Y4.4 three clean runs and the backup video (with the team). All Day 1 to Day 4 work is complete.
+- DONE (by Nipun's Claude, 2026-12-08) Day 5 deck: `docs/deck/DECK_v1.md` Backup D lists all 8 new screenshots
+  with a slide each.
 
 ## In progress
-- Y4.4 three clean runs and the backup video (with the team).
+- Nothing open: Day 1 to Day 4 are complete.
 
 ## Blocked (needs a person, data or an account)
 - GET /market: without COMMODITY_PRICE_API_KEY the API answers 503 and the card hides. Real numbers need Tarang's
@@ -100,16 +106,14 @@ Plan: `docs/plan/Priyanshu.md`. Last updated: Day 4 evening / Day 5 morning (202
   the rule.
 - Nipun: "We pay freight" enquiries are blocked on the form until POST /enquiries can take our freight per piece
   (contract change).
-- Pallavi: G14 (draft the quote at the suggested price) is not on `main`; the demo script assumes Rs 120.
 
 ## Leftover cleanup
 - `web/src/lib/api.ts` still answers mock mode from `mock-extra.ts` and `mock-costing.ts` instead of the approved
   `web/mock` files (runs, owner_outbox, parties, price_point, settings). Switch to them after the demo.
 
 ## Next step (for me or my Claude)
-- Y4.4: three clean runs with the team and the backup video.
-- (Done by Nipun's Claude 2026-12-08: Backup D now lists all 8 with a slide each.) Day 5 deck: `docs/deck/DECK_v1.md` referenced only the 2 Day 2 screenshots (live_activity, live_approvals);
-  add the 8 new ones.
+- Day 5 tasks from `docs/plan/Priyanshu.md`.
+- After the demo: switch mock mode to the approved `web/mock` files (see Leftover cleanup).
 
 ## How to check it works
 - `cd web && npm install && cp .env.example .env.local && npm run dev`, open http://localhost:3000
