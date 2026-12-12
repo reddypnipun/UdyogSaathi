@@ -465,3 +465,519 @@ def test_a_runtime_role_url_must_use_the_generated_role():
         poc.validate_poc_url(make_url(GOOD), runtime_role=role)
     with pytest.raises(poc.InvalidSchemaName):
         poc.validate_poc_url(u.set(username="postgres"), runtime_role="postgres")
+
+
+# =====================================================================================================================
+# Batch 5.2b (additive): PgBouncer target gates, audit classifier, driver audit, hygiene rules, bounded threads and the
+# static configuration file. Still NO connection: everything below is parsing or pure logic.
+# =====================================================================================================================
+import configparser  # noqa: E402
+import types as _types  # noqa: E402
+
+DIRECT = make_url(GOOD)
+
+
+@pytest.mark.parametrize("env,expected", [({}, False), ({"TEST_PGBOUNCER_ENABLED": "1"}, True),
+                                          ({"TEST_PGBOUNCER_ENABLED": " 1 "}, True),
+                                          ({"TEST_PGBOUNCER_ENABLED": "true"}, False),
+                                          ({"TEST_PGBOUNCER_ENABLED": "0"}, False),
+                                          ({"TEST_PGBOUNCER_URL": "x"}, False)])
+def test_pgbouncer_experiments_need_exactly_the_explicit_opt_in(env, expected):
+    assert poc.pgbouncer_enabled(env) is expected
+
+
+@pytest.mark.parametrize("alias", poc.POOLED_ALIASES)
+def test_pooled_urls_are_derived_from_the_validated_direct_url_changing_only_port_and_database(alias):
+    u = poc.pooled_url(DIRECT, alias)
+    assert (u.drivername, u.host, u.port, u.database, u.username) == \
+        ("postgresql+psycopg", "127.0.0.1", 56432, alias, "udyog_poc")
+    assert u.password == DIRECT.password  # same credential; never a second secret entry
+    assert "placeholder-not-a-secret" not in repr(u)  # SQLAlchemy masks it in repr
+    c = poc.console_url(DIRECT)
+    assert (c.port, c.database, c.username) == (56432, "pgbouncer", "udyog_poc")
+
+
+@pytest.mark.parametrize("direct", [DIRECT.set(port=5432), DIRECT.set(host="db.example.supabase.co"),
+                                    DIRECT.set(database="postgres"), DIRECT.set(username="postgres"),
+                                    DIRECT.set(query={"host": "10.0.0.5"}), DIRECT.set(port=56432)])
+def test_a_pooled_url_is_never_derived_from_an_unvalidated_direct_url(direct):
+    with pytest.raises(poc.UnsafeTarget) as e:
+        poc.pooled_url(direct, "udyog_poc")
+    assert "placeholder-not-a-secret" not in str(e.value) and "supabase" not in str(e.value)
+    with pytest.raises(poc.UnsafeTarget):
+        poc.console_url(direct)
+
+
+@pytest.mark.parametrize("alias", ["udyog_poc_x", "pgbouncer", "postgres", "", "UDYOG_POC", "udyog_poc;drop"])
+def test_only_the_fixed_aliases_are_accepted(alias):
+    with pytest.raises(poc.UnsafeTarget):
+        poc.pooled_url(DIRECT, alias)
+
+
+POOLED = poc.pooled_url(DIRECT, "udyog_poc")
+
+
+@pytest.mark.parametrize("u,console", [
+    (POOLED.set(port=55432), False), (POOLED.set(port=6432), False), (POOLED.set(port=6543), False),
+    (POOLED.set(host="10.0.0.5"), False), (POOLED.set(host="db.example.supabase.co"), False),
+    (POOLED.set(database="pgbouncer"), False), (POOLED.set(database="udyog_poc_x"), False),
+    (POOLED.set(username="postgres"), False), (POOLED.set(query={"port": "5432"}), False),
+    (POOLED.set(drivername="sqlite"), False),
+    (POOLED, True), (POOLED.set(database="pgbouncer", port=55432), True),
+    (POOLED.set(database="pgbouncer", username="pgbouncer"), True),
+])
+def test_pooled_and_console_validators_refuse_everything_else_without_echoing(u, console):
+    with pytest.raises(poc.UnsafeTarget) as e:
+        poc.validate_pooled_url(u, console=console)
+    assert "placeholder-not-a-secret" not in str(e.value) and "10.0.0.5" not in str(e.value)
+
+
+def test_make_pooled_engine_uses_the_production_settings_and_refuses_direct_targets(monkeypatch):
+    captured = []
+    monkeypatch.setattr(poc, "create_engine", lambda url, **kw: captured.append((url, kw)) or "engine")
+    assert poc.make_pooled_engine(POOLED, pool_size=5) == "engine"
+    url, kw = captured[-1]
+    assert url.port == 56432 and kw["pool_pre_ping"] is True and kw["hide_parameters"] is True
+    assert kw["connect_args"]["prepare_threshold"] is None and kw["pool_size"] == 5 and "poolclass" not in kw
+    poc.make_pooled_engine(POOLED, nullpool=True)
+    assert captured[-1][1]["poolclass"] is poc.NullPool
+    with pytest.raises(ValueError):
+        poc.make_pooled_engine(POOLED, nullpool=True, pool_size=1)
+    for bad in (DIRECT, poc.console_url(DIRECT)):
+        with pytest.raises(poc.UnsafeTarget):
+            poc.make_pooled_engine(bad)
+    assert len(captured) == 2  # nothing was created for a refused target
+
+
+def test_raw_connections_refuse_prepared_statements_outside_the_hazard_alias_before_connecting(monkeypatch):
+    monkeypatch.setattr(poc.psycopg, "connect", lambda **kw: pytest.fail("must not connect"))
+    for alias in poc.POSITIVE_ALIASES:
+        with pytest.raises(poc.UnsafePooledConnection):
+            poc.raw_pooled_connection(poc.pooled_url(DIRECT, alias), prepare_threshold=0)
+    with pytest.raises(poc.UnsafeTarget):
+        poc.raw_pooled_connection(DIRECT)
+
+
+def test_connection_failures_never_carry_the_driver_message(monkeypatch):
+    def refuse(**kw):
+        raise psycopg_error("FATAL: password authentication failed; placeholder-not-a-secret")
+    monkeypatch.setattr(poc.psycopg, "connect", refuse)
+    for call in (lambda: poc.raw_pooled_connection(POOLED), lambda: poc.console_rows(poc.console_url(DIRECT),
+                                                                                      "SHOW POOLS")):
+        with pytest.raises((poc.PooledConnectError, poc.ConsoleError)) as e:
+            call()
+        assert "placeholder-not-a-secret" not in str(e.value) and "password" not in str(e.value)
+        assert e.value.__suppress_context__
+
+
+def psycopg_error(msg):
+    return poc.psycopg.OperationalError(msg)
+
+
+@pytest.mark.parametrize("command", ["RELOAD", "SHUTDOWN", "PAUSE", "KILL udyog_poc", "SHOW FDS", "show pools",
+                                     "SHOW POOLS; RELOAD", "SET default_pool_size = 9"])
+def test_the_console_helper_sends_only_the_fixed_read_only_commands(command, monkeypatch):
+    monkeypatch.setattr(poc.psycopg, "connect", lambda **kw: pytest.fail("must not connect"))
+    with pytest.raises(ValueError):
+        poc.console_rows(poc.console_url(DIRECT), command)
+
+
+def test_the_driver_audit_accepts_only_prepare_threshold_none_and_autocommit_off():
+    audit = poc.DriverSettingsAudit()
+    ok = _types.SimpleNamespace(prepare_threshold=None, autocommit=False)
+    audit._on_connect(ok, None)
+    for bad in (_types.SimpleNamespace(prepare_threshold=0, autocommit=False),
+                _types.SimpleNamespace(prepare_threshold=5, autocommit=False),
+                _types.SimpleNamespace(prepare_threshold=None, autocommit=True),
+                _types.SimpleNamespace(autocommit=False)):
+        with pytest.raises(poc.UnsafePooledConnection):
+            audit._on_connect(bad, None)
+    assert audit.checked == 5 and len(audit.violations) == 4
+
+
+ALLOWED_SQL = [
+    "SELECT 1", "select * from parties where id = %(id)s FOR UPDATE", "BEGIN", "COMMIT", "ROLLBACK",
+    "SET LOCAL statement_timeout = 5000", "set local role \"poc_rt_0123456789abcdef\"",
+    "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET CONSTRAINTS ALL DEFERRED",
+    "SELECT set_config('application_name', %(t)s, true)", "SELECT set_config('search_path', '', TRUE)",
+    "SELECT set_config('a', concat('x', ')', ','), true)", "SELECT pg_advisory_xact_lock(1)",
+    "SELECT pg_try_advisory_xact_lock_shared(1, 2)", "SAVEPOINT sa_1", "RELEASE SAVEPOINT sa_1",
+    "ROLLBACK TO SAVEPOINT sa_1", "SELECT 'SET search_path = x; DISCARD ALL'", "SHOW search_path",
+    "DECLARE c CURSOR FOR SELECT 1", "CREATE SCHEMA \"ws_0123456789abcdef\"",
+    "/* SET search_path = x */ SELECT 1", "-- PREPARE x\nSELECT 1", "SELECT $$ LISTEN x $$",
+    "INSERT INTO owner_outbox (text) VALUES ('reset all; set role x')", "",
+]
+PROHIBITED_SQL = {
+    "SET search_path = x": "session-level SET", "set search_path to default": "session-level SET",
+    "SET SESSION search_path = x": "session-level SET", "SET ROLE poc": "session-level SET",
+    "SET SESSION AUTHORIZATION poc": "session-level SET", "SET statement_timeout = 0": "session-level SET",
+    "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY": "session-level SET",
+    "RESET ALL": "RESET or DISCARD", "RESET search_path": "RESET or DISCARD", "DISCARD ALL": "RESET or DISCARD",
+    "PREPARE p AS SELECT 1": "server-side prepared statement", "EXECUTE p": "server-side prepared statement",
+    "DEALLOCATE ALL": "server-side prepared statement", "LISTEN ch": "LISTEN, UNLISTEN or LOAD",
+    "UNLISTEN *": "LISTEN, UNLISTEN or LOAD", "LOAD 'auto_explain'": "LISTEN, UNLISTEN or LOAD",
+    "DECLARE c CURSOR WITH HOLD FOR SELECT 1": "WITH HOLD cursor",
+    "CREATE TEMP TABLE t (x int)": "temporary object", "CREATE TEMPORARY TABLE t (x int)": "temporary object",
+    "CREATE GLOBAL TEMPORARY TABLE t (x int)": "temporary object", "CREATE LOCAL TEMP VIEW v AS SELECT 1":
+    "temporary object", "SELECT 1 INTO TEMP t": "temporary object",
+    "SELECT pg_advisory_lock(1)": "session advisory lock", "SELECT pg_try_advisory_lock(1)": "session advisory lock",
+    "SELECT pg_advisory_lock_shared(1)": "session advisory lock", "SELECT pg_advisory_unlock_all()":
+    "session advisory lock",
+    "SELECT set_config('search_path', '', false)": "set_config not provably transaction-scoped",
+    "SELECT set_config('a', 'b', 0)": "set_config not provably transaction-scoped",
+    "SELECT set_config('a', 'b', %(local)s)": "set_config not provably transaction-scoped",
+    "SELECT set_config('a', 'b', 'true')": "set_config not provably transaction-scoped",
+    "SELECT set_config('a', 'b')": "set_config not provably transaction-scoped",
+    "SELECT SET_CONFIG('a', 'b', FALSE)": "set_config not provably transaction-scoped",
+    "SELECT 1; SET search_path = x": "session-level SET", "/* c */ SET search_path = x": "session-level SET",
+    "-- c\nDISCARD ALL": "RESET or DISCARD", "  \n set   search_path = x": "session-level SET",
+}
+
+
+@pytest.mark.parametrize("sql", ALLOWED_SQL)
+def test_the_audit_allows_transaction_scoped_and_ordinary_statements(sql):
+    assert poc.classify_statement(sql) is None
+
+
+@pytest.mark.parametrize("sql,reason", list(PROHIBITED_SQL.items()))
+def test_the_audit_flags_session_state_and_pooler_unsafe_statements(sql, reason):
+    assert poc.classify_statement(sql) == reason
+
+
+def test_the_recorder_keeps_reasons_and_first_keywords_never_statement_text():
+    rec = poc.StatementRecorder()
+    rec.observe("SELECT 1")
+    rec.observe("SET search_path = 'placeholder-not-a-secret'")
+    rec.observe("SELECT set_config('x', 'placeholder-not-a-secret', false)")
+    assert rec.count == 3
+    assert rec.violations == [("session-level SET", "SET"), ("set_config not provably transaction-scoped", "SELECT")]
+    assert "placeholder-not-a-secret" not in repr(rec.violations)
+
+
+def _row(pid, **kw):
+    return {"pid": pid, "search_path": '"$user", public', "cu": "udyog_poc", "su": "udyog_poc", "prepared": 0,
+            "listening": 0, "has_temp_schema": False, "advisory": 0, "holdable": 0, "session_settings": [], **kw}
+
+
+def test_hygiene_rules_pass_clean_backends_and_name_every_problem_without_values():
+    clean = [_row(1), _row(2)]
+    assert poc.hygiene_problems(clean, expected_search_path='"$user", public', expected_backends=2) == []
+    dirty = [_row(1, search_path="placeholder_schema"), _row(2, cu="poc_rt_x"), _row(3, prepared=1),
+             _row(4, listening=1), _row(5, has_temp_schema=True), _row(6, advisory=2), _row(7, holdable=1),
+             _row(8, session_settings=["poc.hazard"])]
+    problems = poc.hygiene_problems(dirty, expected_search_path='"$user", public', expected_backends=8)
+    assert len(problems) == 8 and all(p.startswith(f"pid {i}:") for i, p in enumerate(problems, 1))
+    assert "placeholder_schema" not in " ".join(problems)
+    assert poc.hygiene_problems(clean, expected_search_path='"$user", public', expected_backends=3) == \
+        ["expected 3 distinct backends, saw 2"]
+    assert "application_name" in poc.PGBOUNCER_MANAGED_PARAMETERS and "search_path" not in \
+        poc.PGBOUNCER_MANAGED_PARAMETERS
+
+
+def test_bounded_race_returns_results_and_reports_errors_by_type_only():
+    assert poc.bounded_race(4, lambda i: i * i, timeout=10) == [0, 1, 4, 9]
+
+    def boom(i):
+        if i == 1:
+            raise RuntimeError("placeholder-not-a-secret")
+        return i
+    with pytest.raises(AssertionError) as e:
+        poc.bounded_race(3, boom, timeout=10)
+    assert "RuntimeError" in str(e.value) and "placeholder-not-a-secret" not in str(e.value)
+
+
+def test_bounded_race_fails_when_a_worker_does_not_terminate_in_time():
+    release = threading.Event()
+    try:
+        with pytest.raises(AssertionError) as e:
+            poc.bounded_race(2, lambda i: release.wait(5) if i else None, timeout=0.5)
+        assert "did not finish" in str(e.value)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("pid", [0, -1, True, "123", None, 1.5])
+def test_termination_is_refused_for_anything_but_a_backend_pid_before_touching_the_database(pid):
+    with pytest.raises(poc.RefusedTermination):
+        poc.terminate_verified_backend(None, poc.console_url(DIRECT), pid, alias="udyog_poc",
+                                       states=frozenset({"idle"}))
+
+
+def test_termination_is_refused_for_a_non_pooled_alias_before_touching_the_database():
+    with pytest.raises(poc.RefusedTermination):
+        poc.terminate_verified_backend(None, poc.console_url(DIRECT), 1234, alias="udyog_poc_x",
+                                       states=frozenset({"idle"}))
+
+
+def test_pool_rows_select_exactly_one_database_and_user():
+    rows = [{"database": "udyog_poc", "user": "udyog_poc", "remote_pid": 1},
+            {"database": "udyog_poc_single", "user": "udyog_poc", "remote_pid": 2},
+            {"database": "pgbouncer", "user": "pgbouncer", "remote_pid": None},
+            {"database": "udyog_poc", "user": "someone_else", "remote_pid": 3}]
+    assert poc.pool_rows(rows, "udyog_poc") == rows[:1]
+    assert poc.server_pids(lambda _cmd: rows, "udyog_poc_single") == [2]
+
+
+def test_safe_error_reports_type_and_sqlstate_only():
+    class Orig(Exception):
+        sqlstate = "57P01"
+
+    class Wrapped(Exception):
+        orig = Orig("placeholder-not-a-secret")
+    s = poc.safe_error(Wrapped("SELECT secret"))
+    assert s == "Wrapped/Orig[57P01]"
+
+
+# ---------------------------------------------------------------- static check of the PgBouncer configuration file
+def _ini():
+    cp = configparser.ConfigParser(interpolation=None)
+    cp.read_string(poc.INI_PATH.read_text(encoding="utf-8"))
+    return cp
+
+
+def test_the_pgbouncer_config_is_transaction_mode_with_no_prepared_statements_reserve_or_admin_users():
+    g = _ini()["pgbouncer"]
+    expected = {"pool_mode": "transaction", "max_prepared_statements": "0", "reserve_pool_size": "0",
+                "admin_users": "", "stats_users": "udyog_poc", "server_reset_query": "",
+                "server_reset_query_always": "0", "default_pool_size": "4", "min_pool_size": "0",
+                "auth_type": "scram-sha-256", "auth_file": "/etc/pgbouncer/userlist.txt", "listen_port": "6432",
+                "unix_socket_dir": "", "query_wait_timeout": "30"}
+    assert {k: g.get(k) for k in expected} == expected
+    assert "auth_query" not in g and "auth_user" not in g
+
+
+def test_every_alias_points_at_the_poc_container_with_its_pool_size_and_no_reserve():
+    dbs = _ini()["databases"]
+    assert set(dbs) == set(poc.POOLED_ALIASES)
+    for alias in poc.POOLED_ALIASES:
+        params = dict(kv.split("=", 1) for kv in dbs[alias].split())
+        assert params == {"host": poc.UPSTREAM_HOST, "port": str(poc.UPSTREAM_PORT), "dbname": "udyog_poc",
+                          "pool_size": str(poc.ALIAS_POOL_SIZE[alias]), "reserve_pool_size": "0",
+                          "pool_mode": "transaction"}, alias
+
+
+def test_the_console_helper_has_no_admin_command_probe():
+    assert not hasattr(poc, "console_admin_command_refused")
+    assert all(c.startswith("SHOW ") for c in poc.CONSOLE_COMMANDS)
+
+
+# ---------------------------------------------------------------- corrective pass: hygiene sweep observation method
+class _SweepResult:
+    def __init__(self, row):
+        self.row = row
+
+    def mappings(self):
+        return self
+
+    def one(self):
+        return self.row
+
+
+class _SweepEngine:
+    """Records every statement per fake connection and how many connections overlap."""
+
+    def __init__(self):
+        self.log, self.open, self.max_open, self.next_pid = [], 0, 0, 100
+
+    def connect(self):
+        eng = self
+        eng.next_pid += 1
+        pid = eng.next_pid
+
+        class Conn:
+            def __enter__(self):
+                eng.open += 1
+                eng.max_open = max(eng.max_open, eng.open)
+                return self
+
+            def __exit__(self, *exc):
+                eng.open -= 1
+
+            def begin(self):
+                return contextlib.nullcontext()
+
+            def execute(self, stmt, params=None):
+                eng.log.append((pid, str(stmt), params))
+                return _SweepResult(_row(pid))
+        return Conn()
+
+
+import contextlib  # noqa: E402
+
+
+def test_the_sweep_observes_before_changing_anything_one_statement_per_overlapping_transaction():
+    eng = _SweepEngine()
+    rows = poc.backend_hygiene_sweep(eng, 4)
+    assert [r["pid"] for r in rows] == [101, 102, 103, 104] and eng.max_open == 4  # all four held at once
+    assert len(eng.log) == 4  # exactly one statement per transaction: the observation itself
+    for _pid, sql, params in eng.log:
+        assert sql == str(poc.HYGIENE_SQL)
+        assert params == {"managed": list(poc.PGBOUNCER_MANAGED_PARAMETERS)}
+    assert "SET " not in str(poc.HYGIENE_SQL).upper().replace("RESET", "") and \
+        "SET_CONFIG" not in str(poc.HYGIENE_SQL).upper()
+    assert "source = 'session'" in str(poc.HYGIENE_SQL)
+    assert "statement_timeout" not in poc.PGBOUNCER_MANAGED_PARAMETERS  # a leaked one is still reported
+
+
+def test_a_leaked_session_statement_timeout_is_reported_by_name():
+    problems = poc.hygiene_problems([_row(7, session_settings=["statement_timeout"])],
+                                    expected_search_path='"$user", public', expected_backends=1)
+    assert problems == ["pid 7: session-level settings present: statement_timeout"]
+
+
+# ---------------------------------------------------------------- corrective pass: setup failures are sanitized
+import sqlalchemy.exc as _sa_exc  # noqa: E402
+
+LEAKY_DRIVER_MESSAGE = ('connection to server at "127.0.0.1", port 56432 failed: FATAL: password authentication '
+                        'failed for user "udyog_poc" placeholder-not-a-secret')
+
+
+def _leaky_sqlalchemy_error():
+    return _sa_exc.OperationalError("SELECT 'placeholder-not-a-secret'", {"p": "placeholder-not-a-secret"},
+                                    poc.psycopg.OperationalError(LEAKY_DRIVER_MESSAGE))
+
+
+def _assert_sanitized(err):
+    msg = str(err)
+    for leak in ("placeholder-not-a-secret", "127.0.0.1", "56432", "SELECT", "password", "FATAL"):
+        assert leak not in msg, leak
+    assert err.__suppress_context__ and err.__cause__ is None
+
+
+def test_sanitized_setup_strips_sqlalchemy_connection_errors_and_keeps_harness_errors():
+    with pytest.raises(poc.PooledSetupError) as e:
+        with poc.sanitized_setup("probe"):
+            raise _leaky_sqlalchemy_error()
+    _assert_sanitized(e.value)
+    assert str(e.value) == "probe failed (OperationalError/OperationalError)"
+    with pytest.raises(poc.UnsafeTarget):  # value-free harness messages pass through unchanged
+        with poc.sanitized_setup("probe"):
+            raise poc.UnsafeTarget("pooled alias udyog_poc does not reach the verified direct database")
+
+
+SETUP_ENV = {"TEST_POSTGRES_URL": GOOD, "TEST_PGBOUNCER_ENABLED": "1"}
+
+
+class _FakeAdmin:
+    def dispose(self):
+        pass
+
+
+class _FakeTracker:
+    instances: list = []
+
+    def __init__(self, engine):
+        self.dropped = False
+        _FakeTracker.instances.append(self)
+
+    def create_control(self):
+        return poc.control_plane(poc.new_control_schema())
+
+    def drop_all(self):
+        self.dropped = True
+        return []
+
+
+@pytest.fixture
+def fake_setup(monkeypatch):
+    _FakeTracker.instances.clear()
+    admin = _FakeAdmin()
+    monkeypatch.setattr(poc, "make_shared_engine", lambda *a, **kw: admin)
+    monkeypatch.setattr(poc, "PooledTracker", _FakeTracker)
+    monkeypatch.setattr(poc, "write_identity_token", lambda engine, cp: "identity_x")
+    monkeypatch.setattr(poc.psycopg, "connect", lambda **kw: pytest.fail("must not connect"))
+    return admin
+
+
+def test_a_failing_alias_identity_probe_is_sanitized_and_direct_cleanup_still_runs(fake_setup, monkeypatch):
+    monkeypatch.setattr(poc, "direct_preflight", lambda engine: '"$user", public')
+
+    def read_identity(engine, cp, token):
+        if engine is fake_setup:
+            return ("udyog_poc", "udyog_poc", "start", True)
+        raise _leaky_sqlalchemy_error()  # the pooled probe's connect fails
+    monkeypatch.setattr(poc, "read_identity", read_identity)
+    with pytest.raises(poc.PooledSetupError) as e:
+        with poc.pooled_environment({}, env=SETUP_ENV):
+            pytest.fail("must not yield")
+    _assert_sanitized(e.value)
+    assert "identity probe of pooled alias udyog_poc" in str(e.value)
+    assert _FakeTracker.instances[0].dropped  # the verified direct database is still cleaned up
+
+
+def test_a_failing_direct_preflight_is_sanitized_and_nothing_is_dropped(fake_setup, monkeypatch):
+    def preflight(engine):
+        raise _leaky_sqlalchemy_error()
+    monkeypatch.setattr(poc, "direct_preflight", preflight)
+    with pytest.raises(poc.PooledSetupError) as e:
+        with poc.pooled_environment({}, env=SETUP_ENV):
+            pytest.fail("must not yield")
+    _assert_sanitized(e.value)
+    assert "direct preflight" in str(e.value)
+    assert not _FakeTracker.instances[0].dropped  # an unverified target is never cleaned up
+
+
+def test_an_alias_reaching_a_different_database_is_refused_with_a_value_free_message(fake_setup, monkeypatch):
+    monkeypatch.setattr(poc, "direct_preflight", lambda engine: '"$user", public')
+    monkeypatch.setattr(poc, "read_identity", lambda engine, cp, token: ("udyog_poc", "udyog_poc", "start", True)
+                        if engine is fake_setup else ("other_db", "udyog_poc", "start", False))
+    with pytest.raises(poc.UnsafeTarget) as e:
+        with poc.pooled_environment({}, env=SETUP_ENV):
+            pytest.fail("must not yield")
+    assert "database" in str(e.value) and "identity token" in str(e.value) and "other_db" not in str(e.value)
+    assert _FakeTracker.instances[0].dropped
+
+
+# ---------------------------------------------------------------- corrective pass: no cleanup under a live worker
+class _RecordingEngine:
+    def __init__(self):
+        self.statements = []
+
+    @contextlib.contextmanager
+    def begin(self):
+        eng = self
+
+        class Conn:
+            def execute(self, stmt, params=None):
+                eng.statements.append(str(stmt))
+        yield Conn()
+
+
+def test_a_timed_out_worker_stays_registered_and_cleanup_waits_or_refuses_instead_of_racing_it():
+    release = threading.Event()
+    eng = _RecordingEngine()
+    tracker = poc.PooledTracker(eng, quiesce_timeout=0.2)
+    name = poc.new_workspace_schema()
+    tracker.schemas.add(name)
+    try:
+        with pytest.raises(AssertionError):
+            poc.bounded_race(1, lambda i: release.wait(10), timeout=0.3)
+        assert any(t.name == "poc-race-0" for t in poc.live_workers())
+        with pytest.raises(poc.RefusedCleanup):
+            tracker.drop_schema(name)
+        failed = tracker.drop_all()
+        assert len(failed) == 1 and failed[0].startswith("cleanup deferred") and name in failed[0]
+        assert eng.statements == []  # nothing was dropped under the live worker
+    finally:
+        release.set()
+    assert poc.quiesce_workers(5) == 0
+    tracker.drop_schema(name)
+    assert eng.statements == ["SET LOCAL lock_timeout = '15s'", f'DROP SCHEMA IF EXISTS "{name}" CASCADE']
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")  # the error is deliberate
+def test_registered_workers_deregister_on_return_and_on_error():
+    t1 = poc.start_worker(lambda: None, name="poc-ok")
+    t2 = poc.start_worker(lambda: 1 / 0, name="poc-err")
+    t1.join(5)
+    t2.join(5)
+    assert t1 not in poc.live_workers() and t2 not in poc.live_workers()
+    assert poc.quiesce_workers(1) == 0
+
+
+def test_the_pgbouncer_config_holds_no_secret_and_records_the_verified_digest():
+    raw = poc.INI_PATH.read_text(encoding="utf-8")
+    low = raw.lower()
+    assert "scram-sha-256$" not in low and "password" not in low and "md5" not in low
+    assert poc.PGBOUNCER_IMAGE_DIGEST in raw and "v1.26.1-p0" in raw
+    assert "--entrypoint /usr/bin/pgbouncer" in raw
