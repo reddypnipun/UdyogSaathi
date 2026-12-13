@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -439,26 +441,108 @@ class SchemaMismatchError(RuntimeError):
     """The database has tables from an older (or different) SqlStore layout. Nothing was changed."""
 
 
-def check_schema(engine) -> None:
+# ---------------------------------------------------------------- workspace identity (Batch 5.3a)
+# One PostgreSQL schema per workspace, selected per connection with schema_translate_map (never search_path).
+# These types live here, not in api.workspace_storage, so the dependency is one-way: workspace_storage -> store_sql.
+WORKSPACE_SCHEMA_PATTERN = re.compile(r"ws_[0-9a-f]{16}")
+SQLALCHEMY_NONE_ALIAS = "_none"  # SQLAlchemy 2.x writes this key into the map it renders with (compiler.py)
+ENGINE_ROLE_OPTION = "udyog_engine_role"  # engine-level execution option set by the api.workspace_storage factories
+RUNTIME_ENGINE, ADMIN_ENGINE = "runtime", "admin"
+
+
+class InvalidWorkspaceSchema(ValueError):
+    """Not a syntactically valid workspace schema name. The value is never echoed."""
+
+
+class UnsafeTranslateMap(RuntimeError):
+    """A connection's schema_translate_map is missing or is not exactly one workspace mapping. Values never echoed."""
+
+
+class WrongEngineRole(RuntimeError):
+    """An engine was used for a responsibility it was not created for (runtime vs administrative)."""
+
+
+@dataclass(frozen=True)
+class WorkspaceSchema:
+    """An immutable, syntactically validated workspace schema name (ws_ + 16 lowercase hex digits).
+
+    Syntax is NOT authority: a valid-looking name proves nothing about who may use it. Names come only from
+    WorkspaceSchema.generate() (server-side, secrets module) when a workspace is provisioned, and afterwards only from a
+    trusted server-side record of that provisioning, never from a client."""
+
+    name: str
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not WORKSPACE_SCHEMA_PATTERN.fullmatch(self.name):
+            raise InvalidWorkspaceSchema("refused workspace schema name: it does not match the server-generated form")
+
+    @classmethod
+    def generate(cls) -> "WorkspaceSchema":
+        return cls("ws_" + secrets.token_hex(8))
+
+    def translate_map(self) -> dict:
+        """A NEW {None: name} on every call. SQLAlchemy writes its "_none" alias into the dict it renders with, so a
+        map is never shared between connections, stores or threads."""
+        return {None: self.name}
+
+
+def mapped_workspace(mapping: object) -> WorkspaceSchema:
+    """The workspace a schema_translate_map selects. Accepts ONLY {None: ws} or {None: ws, "_none": ws}; anything else
+    (no map, other keys that could redirect another schema, a non-workspace target, a conflicting alias) raises."""
+    if not isinstance(mapping, dict) or None not in mapping:
+        raise UnsafeTranslateMap("no workspace translate map")
+    if set(mapping) - {None, SQLALCHEMY_NONE_ALIAS}:
+        raise UnsafeTranslateMap("the translate map has unexpected schema mappings")
+    try:
+        schema = WorkspaceSchema(mapping[None])
+    except InvalidWorkspaceSchema:
+        raise UnsafeTranslateMap("the translate map does not target a workspace schema") from None
+    if SQLALCHEMY_NONE_ALIAS in mapping and mapping[SQLALCHEMY_NONE_ALIAS] != schema.name:
+        raise UnsafeTranslateMap("the translate map's internal alias conflicts with its workspace")
+    return schema
+
+
+def engine_role(engine) -> Optional[str]:
+    try:
+        return engine.get_execution_options().get(ENGINE_ROLE_OPTION)
+    except AttributeError:
+        return None
+
+
+def require_engine_role(engine, role: str) -> None:
+    """Refuse an engine not created by the api.workspace_storage factory for `role` (checked, not just named)."""
+    if engine_role(engine) != role:
+        raise WrongEngineRole(f"this operation needs the {role} engine")
+
+
+def check_schema(engine, schema: Optional[str] = None) -> None:
     """Refuse a database whose existing store tables do not match this version: a missing column, or a rates /
     freight_rates table without its one-decision CHECK. Tables that do not exist yet are fine (create_all adds
-    them). Never alters, drops or recreates anything; there is no migration framework (prototype)."""
+    them). Never alters, drops or recreates anything; there is no migration framework (prototype).
+
+    schema=None (every existing caller): the connection's default schema, exactly as before. schema=<workspace name>:
+    every Inspector call names that schema explicitly (the Inspector ignores schema_translate_map)."""
+    if schema is not None:
+        schema = WorkspaceSchema(schema).name
     insp = inspect(engine)
-    existing = set(insp.get_table_names())
+    existing = set(insp.get_table_names(schema=schema))
     problems = []
     for name, table in metadata.tables.items():
         if name not in existing:
             continue
-        have = {c["name"] for c in insp.get_columns(name)}
+        have = {c["name"] for c in insp.get_columns(name, schema=schema)}
         missing = sorted(c.name for c in table.columns if c.name not in have)
         if missing:
             problems.append(f"table {name} lacks columns {', '.join(missing)}")
         want_checks = {c.name for c in table.constraints if isinstance(c, CheckConstraint)}
         if want_checks:
-            have_checks = {c.get("name") for c in insp.get_check_constraints(name)}
+            have_checks = {c.get("name") for c in insp.get_check_constraints(name, schema=schema)}
             for ck in sorted(want_checks - have_checks):
                 problems.append(f"table {name} lacks CHECK {ck}")
     if problems:
+        if schema is not None:
+            raise SchemaMismatchError(f"workspace schema {schema} does not match this SqlStore ("
+                                      + "; ".join(problems) + "). Nothing was changed.")
         raise SchemaMismatchError(
             "database schema does not match this SqlStore (" + "; ".join(problems) + "). Nothing was changed. "
             "Point DATABASE_URL at a new database, or move the old one aside deliberately; it is never reset here.")
@@ -468,6 +552,11 @@ def check_schema(engine) -> None:
 class SqlStore:
     """AgentStore on SQLite or PostgreSQL. owner_phone comes from configuration and is never written to the
     database (settings() fills it in), so the owner's number cannot be changed through stored data."""
+
+    # Batch 5.3a: legacy stores own their engine and have no workspace; for_workspace() stores borrow a shared engine.
+    workspace: Optional[WorkspaceSchema] = None
+    schema: Optional[str] = None  # the workspace schema name (str), or None for a legacy single-database store
+    _owns_engine = True
 
     def __init__(self, url: str, owner_phone: str = ""):
         self.url = url
@@ -479,29 +568,80 @@ class SqlStore:
             check_schema(self.engine)  # an older layout is reported, never changed
             metadata.create_all(self.engine)  # adds only tables that do not exist yet
             with self._write() as c:
-                c.execute(self._insert(id_counter).values(name=COUNTER, value=0)
-                          .on_conflict_do_nothing(index_elements=["name"]))
+                self._init_counter_in(c)
         except BaseException:
             self.engine.dispose()  # a store that failed to open holds no connection or file
             raise
 
+    @classmethod
+    def for_workspace(cls, engine, workspace: WorkspaceSchema, owner_phone: str = "") -> "SqlStore":
+        """A store for ONE workspace schema on a SHARED runtime engine (PostgreSQL). Borrows the engine: no connection,
+        no DDL, no initialisation, no seeding here (that is api.workspace_storage.provision_workspace_schema, on the
+        admin engine), and close() never disposes it. Every connection gets a fresh {None: schema} translate map."""
+        if not isinstance(workspace, WorkspaceSchema):
+            raise TypeError("for_workspace needs a WorkspaceSchema")
+        if getattr(getattr(engine, "dialect", None), "name", None) != "postgresql":
+            raise ValueError("workspace stores are PostgreSQL only")
+        require_engine_role(engine, RUNTIME_ENGINE)
+        store = cls.__new__(cls)
+        store.url = None  # never holds a URL
+        store.engine = engine
+        store._owner_phone = owner_phone
+        store._insert = pg.insert
+        store._owns_engine = False
+        store.workspace, store.schema = workspace, workspace.name
+        return store
+
+    @classmethod
+    def _detached(cls, workspace: WorkspaceSchema) -> "SqlStore":
+        """For the connection-taking helpers only (_init_counter_in, _initialise_in, _seed_in) during provisioning:
+        no engine at all, so it cannot open, commit or close anything by itself."""
+        store = cls.__new__(cls)
+        store.url, store.engine, store._owner_phone, store._insert = None, None, "", pg.insert
+        store._owns_engine = False
+        store.workspace, store.schema = workspace, workspace.name
+        return store
+
     def close(self) -> None:
-        self.engine.dispose()
+        if self._owns_engine:  # a workspace store never disposes the shared engine it borrowed
+            self.engine.dispose()
 
     # -------------------------------------------------- transactions
+    def _map_connection(self, c: Connection) -> None:
+        """Workspace stores only: a NEW translate map for this connection, then a semantic check (never dict
+        equality: SQLAlchemy adds its "_none" alias once a statement has been rendered)."""
+        if self.workspace is not None:
+            c.execution_options(schema_translate_map=self.workspace.translate_map())
+            if mapped_workspace(c.get_execution_options().get("schema_translate_map")) != self.workspace:
+                raise UnsafeTranslateMap("the connection is not mapped to this store's workspace")
+
     @contextmanager
     def _write(self) -> Iterator[Connection]:
         """One short write transaction, committed on normal exit, rolled back on any exception."""
         with self.engine.connect() as c:
             c.execution_options(store_write=True)
+            self._map_connection(c)
             with c.begin():
                 yield c
 
     @contextmanager
     def _read(self) -> Iterator[Connection]:
         with self.engine.connect() as c:
+            self._map_connection(c)
             with c.begin():
                 yield c
+
+    # -------------------------------------------------- caller-owned initialisation (Batch 5.3a)
+    # These run on a connection and transaction the CALLER owns: they never commit, roll back, close or replace it.
+    def _init_counter_in(self, c: Connection) -> None:
+        c.execute(self._insert(id_counter).values(name=COUNTER, value=0)
+                  .on_conflict_do_nothing(index_elements=["name"]))
+
+    def _initialise_in(self, c: Connection) -> None:
+        """create_all + the counter row, on the caller's (workspace-mapped) connection. create_all adds only missing
+        tables; an incompatible existing layout must already have been refused with check_schema."""
+        metadata.create_all(c)
+        self._init_counter_in(c)
 
     def _upsert(self, c: Connection, table: Table, values: dict[str, Any], key: str) -> None:
         stmt = self._insert(table).values(**values)
@@ -819,34 +959,47 @@ class SqlStore:
         stores seeding at once queue (SQLite: BEGIN IMMEDIATE; PostgreSQL: SELECT ... FOR UPDATE).
         price_history (T3.5) has its own marker, so a database seeded before it existed (Supabase included) gets the
         seed's history once on its next start, without anything else being re-seeded. Not loaded: deliveries."""
+        loaded = self._load_seed(path)  # parsed and validated before the transaction opens, as before
+        with self._write() as c:
+            self._apply_seed(c, loaded)
+
+    def _seed_in(self, c: Connection, path: str | Path = SEED) -> None:
+        """seed() on the caller's connection and transaction: never commits, rolls back, closes or replaces it."""
+        self._apply_seed(c, self._load_seed(path))
+
+    @staticmethod
+    def _load_seed(path: str | Path) -> dict:
         path = Path(path)
         data = json.loads(path.read_text(encoding="utf-8"))
         clean = lambda row: {k: v for k, v in row.items() if not k.startswith("_")}  # noqa: E731
-        seed_parties = [Party(**clean(p)) for p in data["parties"]]
-        seed_recipes = [Recipe(**r) for r in data["recipes"]]
-        seed_settings = Settings(**data["settings"])
-        seed_rates = [Rate(**clean(r)) for r in data["rates"]]
-        seed_freight = [FreightRate(**clean(f)) for f in data["freight_rates"]]
-        seed_history = seed_price_history(data.get("price_history", []), f"seed:{path.name}")
-        marker, history_marker = f"seed:{path.name}", f"seed_price_history:{path.name}"
-        with self._write() as c:
-            c.execute(select(id_counter.c.value).where(id_counter.c.name == COUNTER).with_for_update()).scalar_one()
-            done = lambda key: c.execute(select(meta.c.key).where(meta.c.key == key)).first() is not None  # noqa
-            if not done(marker):
-                for p in seed_parties:
-                    self._insert_ignore(c, parties, _values(p), "id")
-                for r in seed_recipes:
-                    self._insert_ignore(c, recipes, _values(r), "product")
-                self._insert_ignore(c, settings_t, {"id": 1, **_values(
-                    seed_settings, exclude=("owner_phone", *META_SETTINGS))}, "id")
-                self._seed_rates(c, seed_rates)
-                self._seed_freight(c, seed_freight)
-                c.execute(meta.insert().values(key=marker, value=datetime.now().isoformat()))
-            if not done(history_marker):
-                for h in seed_history:  # a row already there (same material, month, source) is kept as it is
-                    c.execute(self._insert(price_history).values(**h).on_conflict_do_nothing(
-                        index_elements=["material", "month", "source"]))
-                c.execute(meta.insert().values(key=history_marker, value=datetime.now().isoformat()))
+        return {
+            "parties": [Party(**clean(p)) for p in data["parties"]],
+            "recipes": [Recipe(**r) for r in data["recipes"]],
+            "settings": Settings(**data["settings"]),
+            "rates": [Rate(**clean(r)) for r in data["rates"]],
+            "freight": [FreightRate(**clean(f)) for f in data["freight_rates"]],
+            "history": seed_price_history(data.get("price_history", []), f"seed:{path.name}"),
+            "marker": f"seed:{path.name}", "history_marker": f"seed_price_history:{path.name}",
+        }
+
+    def _apply_seed(self, c: Connection, s: dict) -> None:
+        c.execute(select(id_counter.c.value).where(id_counter.c.name == COUNTER).with_for_update()).scalar_one()
+        done = lambda key: c.execute(select(meta.c.key).where(meta.c.key == key)).first() is not None  # noqa: E731
+        if not done(s["marker"]):
+            for p in s["parties"]:
+                self._insert_ignore(c, parties, _values(p), "id")
+            for r in s["recipes"]:
+                self._insert_ignore(c, recipes, _values(r), "product")
+            self._insert_ignore(c, settings_t, {"id": 1, **_values(
+                s["settings"], exclude=("owner_phone", *META_SETTINGS))}, "id")
+            self._seed_rates(c, s["rates"])
+            self._seed_freight(c, s["freight"])
+            c.execute(meta.insert().values(key=s["marker"], value=datetime.now().isoformat()))
+        if not done(s["history_marker"]):
+            for h in s["history"]:  # a row already there (same material, month, source) is kept as it is
+                c.execute(self._insert(price_history).values(**h).on_conflict_do_nothing(
+                    index_elements=["material", "month", "source"]))
+            c.execute(meta.insert().values(key=s["history_marker"], value=datetime.now().isoformat()))
 
     def _seed_rates(self, c: Connection, items: list[Rate]) -> None:
         for r in items:
