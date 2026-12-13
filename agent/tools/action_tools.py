@@ -9,7 +9,9 @@ event date, a quote with no real buyer or no usable buyer number, a price with f
 with no valid recipient or a qty_hint that is not just a quantity. Unknown stays unknown: no "Sir", no invented
 quantity.
 
-Phase B: the business name is configuration (UNIT_NAME), never a made-up default. Outbound text uses only trusted
+Phase B: the business name is configuration, never a made-up default: UNIT_NAME in local execution, the workspace's
+bound business identity in workspace execution (agent/business_identity.py; never the environment there). Outbound
+text uses only trusted
 names: the product as the recipe book names it (find_recipe: case, plural and "MS" forms of a recipe name, no
 near-matches) and the material as the owner-confirmed rate book names it (case and spacing only). Free text from the
 model or an extraction never reaches a supplier or buyer. G7 uses the full confidential inventory of the costing
@@ -18,23 +20,21 @@ at their own place in the template, may contain numbers that equal an internal v
 """
 from __future__ import annotations
 
-import os
 import re
-import unicodedata
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from agent import guardrails
+from agent import business_identity, guardrails
 from agent.registry import ToolContext, ToolSpec
 from agent.templates import render, render_fields
 from shared.models import ApprovalRequest, EnquiryResult, PartyType, ToolResult
 
 PAISA = Decimal("0.01")
 MAX_RATE_REQUESTS = 5
-UNIT_NAME_MAX = 80
+UNIT_NAME_MAX = business_identity.UNIT_NAME_MAX
 NAME_MAX = 120  # longest product or material text looked up at all
 QUOTE_PUBLIC_FIELDS = ("qty", "price", "valid_until")  # buyer-visible facts in quote_to_buyer
 _ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -74,18 +74,12 @@ def usable_phone(party) -> bool:
     return isinstance(party.phone, str) and bool(_USABLE_PHONE.fullmatch(party.phone))
 
 
-def unit_name() -> tuple[Optional[str], Optional[str]]:
-    """(the business name from UNIT_NAME, None) or (None, why it cannot be used). Read on every use, so a fixed
-    configuration takes effect without a restart. Never a default: a quote or request without it is refused."""
-    v = (os.getenv("UNIT_NAME") or "").strip()
-    if not v:
-        return None, ("UNIT_NAME (the business name written in messages to buyers and suppliers) is not configured; "
-                      "ask the owner to set it in the server configuration")
-    if len(v) > UNIT_NAME_MAX or any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
-                                     for c in v):
-        return None, (f"UNIT_NAME is not a usable business name (one line, at most {UNIT_NAME_MAX} characters, no "
-                      "control characters); ask the owner to fix the server configuration")
-    return v, None
+def unit_name(store=None) -> tuple[Optional[str], Optional[str]]:
+    """(the business name, None) or (None, why it cannot be used). Never a default: a quote or request without it is
+    refused. Local execution: UNIT_NAME, read on every use (a fixed configuration takes effect without a restart).
+    Workspace execution: the bound business identity only, never the environment (agent/business_identity.py).
+    `store`: the store being written to or verified against; a workspace store needs an identity bound for it."""
+    return business_identity.current_unit_name(store)
 
 
 def _as_decimal(value) -> Optional[Decimal]:
@@ -194,7 +188,7 @@ def _verified_quote_spans(store, approval, args: dict, result: EnquiryResult) ->
     if e is None or approval.to_party_id != e.buyer_id:
         return None
     buyer, problem = _quote_buyer(store, e)
-    unit, problem2 = unit_name()
+    unit, problem2 = unit_name(store)
     price_text, until = args.get("price_per_piece"), parse_valid_until(args.get("valid_until"))
     if problem or problem2 or until is None or not isinstance(price_text, str):
         return None
@@ -263,7 +257,7 @@ def check_rates_approval(store, approval) -> Optional[guardrails.Block]:
         return guardrails.Block("G7", f"this rate request's stored details cannot be verified; {redraft}")
     canonical, problem = _canonical_material(store, material)
     qty, qty_problem = _quantity(qty_hint) if qty_hint is not None else (None, None)
-    unit, unit_problem = unit_name()
+    unit, unit_problem = unit_name(store)
     if problem or canonical != material or qty_problem or qty != qty_hint:
         return guardrails.Block("G7", f"the material or quantity is no longer valid; {redraft}")
     if unit_problem:
@@ -300,7 +294,7 @@ def draft_quote(args: DraftQuoteIn, ctx: ToolContext) -> ToolResult:
     block = guardrails.check_quote(r, price)  # G5/G8 first: a missing UNIT_NAME never hides them
     if block:
         return ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
-    unit, problem = unit_name()
+    unit, problem = unit_name(s)
     if problem:
         return ToolResult(ok=False, error=problem)
     buyer, problem = _quote_buyer(s, e)
@@ -342,7 +336,7 @@ def _quantity(hint: str) -> tuple[Optional[str], Optional[str]]:
 
 def request_rates(args: RequestRatesIn, ctx: ToolContext) -> ToolResult:
     s = ctx.store
-    unit, problem = unit_name()
+    unit, problem = unit_name(s)
     if problem:
         return ToolResult(ok=False, error=problem)
     qty, problem = _quantity(args.qty_hint)
