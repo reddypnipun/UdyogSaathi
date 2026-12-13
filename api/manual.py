@@ -34,7 +34,11 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Response
 
+from api.workspace_context import refuse_in_hosted
 from shared.models import ApprovalStatus, DeliveryStatus, PartyType
+
+# Hosted mode (Batch 5.3b): one process-wide contact register and approval bindings cannot be shared by workspaces,
+# so contact lookup, binding, link generation and both routes refuse first (refuse_in_hosted; no-op locally).
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -139,21 +143,25 @@ def _contact(store, party_id: str | None) -> str:
 
 
 def contact_for(store, party_id: str | None) -> str:
+    refuse_in_hosted("manual WhatsApp contacts")
     with _lock:
         return _contact(store, party_id)
 
 
 def bind(approval_id: str, party_id: str, number: str) -> None:
+    refuse_in_hosted("manual WhatsApp contacts")
     with _lock:
         _bindings[approval_id] = (party_id, number)
 
 
 def click_to_chat_url(number: str, text: str) -> str:
     """https://wa.me/<digits>?text=<the exact text, UTF-8 percent-encoded; nothing left unencoded>."""
+    refuse_in_hosted("WhatsApp links")
     return f"{CLICK_TO_CHAT}{number}?text={quote(text, safe='')}"
 
 
 def _require_manual() -> None:
+    refuse_in_hosted("manual WhatsApp sending")  # first: before the store, the register or any lock
     from api.whatsapp import outbound_mode
     if outbound_mode() != "manual":
         raise HTTPException(404)

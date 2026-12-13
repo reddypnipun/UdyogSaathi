@@ -44,6 +44,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api import whatsapp
+from api.workspace_context import refuse_in_hosted
 from shared.models import Channel, PartyType
 
 log = logging.getLogger(__name__)
@@ -95,7 +96,9 @@ def assisted_enabled() -> bool:
 def _require_assisted() -> None:
     """404 unless assisted mode is enabled with dry run. A disabled route answers 404 to well-formed JSON, even if
     its fields are invalid; a body that is not valid JSON may still be refused by FastAPI first (422). Either way
-    nothing is stored or claimed."""
+    nothing is stored or claimed. Hosted mode (Batch 5.3b): refused first (process-wide idempotency tables, agent
+    runs and provider calls are not workspace-scoped yet)."""
+    refuse_in_hosted("assisted import")
     if not assisted_enabled():
         raise HTTPException(404)
 
@@ -262,6 +265,7 @@ def owner_instructions_enabled() -> bool:
 
 
 def _require_owner_instructions() -> None:
+    refuse_in_hosted("owner instructions")
     if not owner_instructions_enabled():
         raise HTTPException(404)
 
@@ -325,6 +329,7 @@ def audio_import_enabled() -> bool:
 
 
 def _require_audio_import() -> None:
+    refuse_in_hosted("voice-note import")
     if not audio_import_enabled():
         raise HTTPException(404)
 

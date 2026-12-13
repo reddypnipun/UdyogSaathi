@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 
 load_dotenv()
 
-from api import approvals, assisted, manual, whatsapp  # noqa: E402
+from api import approvals, assisted, manual, whatsapp, workspace_context  # noqa: E402
 from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
@@ -30,7 +30,12 @@ from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Open (and seed) the store before the first request; a failure raises, so the server never starts serving or
-    answers /health. Close it on shutdown (SqlStore releases its connections)."""
+    answers /health. Close it on shutdown (SqlStore releases its connections).
+    STORAGE_MODE (api.workspace_context): unset/local = exactly the above. Malformed = refuse to start. hosted =
+    refuse to start (Batch 5.4 brings authentication; it will use workspace_context.hosted_lifespan here). Nothing is
+    opened before the mode is known, so a refused start leaves nothing behind."""
+    if workspace_context.execution_mode() is workspace_context.ExecutionMode.HOSTED:
+        workspace_context.refuse_hosted_startup()
     get_store()
     try:
         yield
@@ -91,7 +96,11 @@ class ModeCORS:
         await self.local(scope, receive, send)
 
 
+# Inner: the workspace boundary (local: pass-through; hosted: 503 unless active, route allowlist, per-request store).
+# Outer (added last): the existing CORS / local request boundary, unchanged, so refusals keep their CORS headers.
+app.add_middleware(workspace_context.WorkspaceContextMiddleware)
 app.add_middleware(ModeCORS)
+workspace_context.register_error_handlers(app)
 app.include_router(whatsapp.router)
 app.include_router(approvals.router)
 app.include_router(assisted.router)  # POST /assisted/import (ASSISTED_ENABLED=1 and dry run only)

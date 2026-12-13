@@ -7,6 +7,12 @@ DATABASE_URL set (sqlite:///... or postgresql://...) -> SqlStore on that databas
 idempotent and never overwrites a row). A configured database that fails to open, has an older schema or fails to
 seed raises StoreInitError: there is NO fallback to memory, so data never silently goes to a store that forgets it.
 One store per process, created once under a lock (the app's startup does it before serving), closed at shutdown.
+
+Execution modes (Batch 5.3b, api.workspace_context): everything above is LOCAL mode, the default and unchanged.
+In HOSTED mode get_store() returns the current request's workspace store (set by WorkspaceContextMiddleware) or
+raises WorkspaceContextMissing; it never opens, returns or falls back to the local singleton or DATABASE_URL. Agent
+runs, the LLM and owner notifications still use process-global configuration (UNIT_NAME, OWNER_PHONE, WhatsApp), so
+they are refused in hosted mode until their workspace-scoped versions exist.
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ from pathlib import Path
 from agent.loop import run_agent
 from agent.registry import build_registry
 from agent.store import InMemoryStore, seed_price_history
+from api import workspace_context
 from shared.models import FreightRate, Party, Rate, Recipe, Settings
 
 SEED = Path(__file__).parent.parent / "engine" / "seed" / "steel_brackets.json"
@@ -72,8 +79,17 @@ def _open_store():
 
 
 def get_store():
-    """The process's one store. Thread-safe first use: exactly one store is created and seeded. A failure leaves
-    no store behind, so the next call tries again and fails (or succeeds) explicitly."""
+    """Local mode: the process's one store. Thread-safe first use: exactly one store is created and seeded. A failure
+    leaves no store behind, so the next call tries again and fails (or succeeds) explicitly.
+    Hosted mode: the current request's workspace store, or WorkspaceContextMissing / WorkspaceContextClosed."""
+    if workspace_context.execution_mode() is workspace_context.ExecutionMode.HOSTED:
+        return workspace_context.require_scope().store
+    if workspace_context.current_scope() is not None:
+        raise workspace_context.WorkspaceContextConflict("a workspace context exists in local mode")
+    return _local_store()
+
+
+def _local_store():
     global _store
     s = _store
     if s is not None:
@@ -173,14 +189,18 @@ def _fake_llm():
 
 
 def get_llm():
-    """USE_FAKE_LLM=1: the scripted FakeLLM (tests, offline). Otherwise Gemini, or AgentUnavailable."""
+    """USE_FAKE_LLM=1: the scripted FakeLLM (tests, offline). Otherwise Gemini, or AgentUnavailable.
+    Refused in hosted mode (no provider client is created or called)."""
+    workspace_context.refuse_in_hosted("the agent's AI model")
     return _fake_llm() if os.getenv("USE_FAKE_LLM") == "1" else _real_llm()
 
 
 def require_agent() -> None:
     """Raise AgentUnavailable unless the agent can run. Routes call it BEFORE writing anything the agent is meant to
     handle (a simulated message, a new enquiry), so a misconfigured server stores nothing it then cannot process.
-    Not for owner decisions: approvals and rate decisions never depend on the agent."""
+    Not for owner decisions: approvals and rate decisions never depend on the agent.
+    Hosted mode: HostedOperationRefused, also before anything is written."""
+    workspace_context.refuse_in_hosted("agent execution")
     if os.getenv("USE_FAKE_LLM") != "1":
         _real_llm()
 
@@ -225,7 +245,10 @@ class RunRecordingStore:
 def process_event(event):
     """Run the agent synchronously, then tell the owner on WhatsApp what the run produced (dry run by default).
     Delivery happens after the run and can never undo, repeat or break it. Move to a background task if a run
-    takes > 10 s."""
+    takes > 10 s.
+    Hosted mode: refused before the store, the LLM or the agent is touched (the agent's business identity and the
+    owner notifications are still process-global)."""
+    workspace_context.refuse_in_hosted("agent execution")
     rec = RunRecordingStore(get_store())
     run = run_agent(event, rec, get_llm(), get_registry())
     try:

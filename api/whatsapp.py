@@ -63,9 +63,13 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, Request, Response
 from fastapi.responses import JSONResponse
 
+from api.workspace_context import refuse_in_hosted
 from shared.models import AgentEvent, ApprovalStatus, Basis, Channel, EventKind, FreightRate, RawInput
 
 log = logging.getLogger(__name__)
+# Hosted mode (Batch 5.3b): the webhook, sends, media, button/rate handling and owner notifications use one business
+# number, one process-wide dedupe set, one simulated outbox and OWNER_PHONE matching, so each entry point below calls
+# refuse_in_hosted() first. Local behaviour is unchanged (the guard is a no-op there).
 router = APIRouter()
 GRAPH = os.getenv("WHATSAPP_GRAPH_URL", "https://graph.facebook.com/v21.0")  # confirm version on Day 1
 
@@ -91,6 +95,7 @@ def _is_owner(phone: str | None, store) -> bool:
 # ---------------------------------------------------------------- verification handshake
 @router.get("/webhook/whatsapp")
 def verify(request: Request):
+    refuse_in_hosted("the WhatsApp webhook")
     q = request.query_params
     expected = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
     token = q.get("hub.verify_token", "")
@@ -230,6 +235,7 @@ def _run_safely(handler: str, args: tuple) -> None:
 @router.post("/webhook/whatsapp")
 async def inbound(request: Request, background: BackgroundTasks):
     """Verify, dedupe, answer 200 fast (Meta retries slow webhooks); the agent runs in background tasks."""
+    refuse_in_hosted("the WhatsApp webhook")  # before the body is read, a message id is claimed or a task scheduled
     raw = await request.body()
     if not _signature_ok(raw, request.headers.get("x-hub-signature-256")):
         log.warning("webhook rejected: missing or invalid signature")
@@ -258,6 +264,7 @@ async def inbound(request: Request, background: BackgroundTasks):
 
 
 def handle_inbound(from_phone: str, text: str | None, media_id: str | None, channel: str):
+    refuse_in_hosted("inbound WhatsApp messages")
     from api.deps import get_store
     s = get_store()
     party = s.get_party_by_phone(from_phone)
@@ -288,6 +295,7 @@ def decide_rate(rate_id: str, confirm: bool) -> str:
     """The owner's decision on a staged rate (dashboard route or WhatsApp button; callers check it is the owner).
     One atomic store step (AgentStore.decide_rate). Only a NEW rejection, once stored, starts one agent run that asks
     the owner what was wrong; repeats, conflicts and unknown ids change nothing and start nothing."""
+    refuse_in_hosted("rate decisions")
     from api.deps import get_store, process_event
     s = get_store()
     outcome = s.decide_rate(rate_id, confirm)
@@ -320,6 +328,7 @@ def handle_button(from_phone: str, button_id: str) -> dict:
     The one handler for WhatsApp button replies and POST /simulate/button. Returns what happened:
     {"ok", "status_code", "button", ...}: a rate decision adds "outcome"; an approval adds decide()'s result, or
     its 502 "detail" (the owner is then told once by text). A 409 / 422 from decide() is raised unchanged."""
+    refuse_in_hosted("WhatsApp buttons")  # owner identity here is a phone match: hosted owners come from 5.4 auth
     from api.approvals import decide
     from api.deps import get_store
     s = get_store()
@@ -449,6 +458,7 @@ def _headers(token: str) -> dict:
 def download_media(media_id: str, *, client: httpx.Client | None = None) -> tuple[bytes, str]:
     """Voice-note audio and its mime type (e.g. "audio/ogg; codecs=opus"). Raises MediaError (see module docstring).
     `client` is for tests (httpx.MockTransport); redirects are refused and timeouts set on every request anyway."""
+    refuse_in_hosted("WhatsApp media download")
     if isinstance(media_id, str) and media_id.startswith(LOCAL_PREFIX):
         return _load_local(media_id[len(LOCAL_PREFIX):])  # never falls back to Meta
     if not isinstance(media_id, str) or not _MEDIA_ID_RE.fullmatch(media_id):
@@ -723,7 +733,10 @@ def _payload(to: str, kind: str, body: str, buttons) -> dict:
 
 
 def _send(to, kind: str, body, buttons=(), *, client: httpx.Client | None = None) -> dict:
-    """Validate, then dry run or one live POST. Never raises for a send outcome: returns the logged entry."""
+    """Validate, then dry run or one live POST. Never raises for a send outcome: returns the logged entry.
+    Hosted mode: raises HostedOperationRefused before anything is recorded or sent (one business number and one
+    process-wide simulated outbox cannot be shared by workspaces)."""
+    refuse_in_hosted("WhatsApp sending")
     ids = _button_ids(buttons) if kind == "buttons" else ()
     mode = outbound_mode()
     if mode != "cloud":  # manual or misconfigured: never a dry run that looks like a send, never a Meta call
@@ -848,6 +861,7 @@ def deliver_run_notifications(store, owner_texts, staged_rates, approvals) -> li
     """Send one run's news to OWNER_PHONE: its owner messages (in order), a read-back with a Confirm button for each
     rate it staged that still awaits confirmation, and each approval it created that is still pending, with its exact
     preview. Each item is independent: a failure is logged and the rest still go. Business state is never changed."""
+    refuse_in_hosted("owner WhatsApp notifications")
     try:
         owner = store.settings().owner_phone
     except Exception:  # noqa: BLE001 - a broken store must not break delivery bookkeeping
