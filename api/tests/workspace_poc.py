@@ -1103,11 +1103,302 @@ def live_workers() -> list:
 
 
 def quiesce_workers(timeout: float) -> int:
-    """Wait (bounded) for every registered worker to end. Returns how many are still alive."""
+    """Wait (bounded, ONE deadline for everything) for every registered worker thread to end AND every registered
+    busy probe to report idle. Returns how many are still active: live registered threads plus the operations the
+    probes still count (a probe that errs or answers nonsense counts as busy). 0 is the only "quiet"."""
     deadline = time.monotonic() + timeout
     for t in live_workers():
         t.join(max(0.0, deadline - time.monotonic()))
-    return len(live_workers())
+    busy = sum(_probe_count(p, max(0.0, deadline - time.monotonic())) for _n, p in _probe_items())
+    return len(live_workers()) + busy
+
+
+# ---------------------------------------------------------------- busy probes (Batch 5.3c.4)
+# Database work that does not run on a registered thread: production hosted resolution (HostedRuntime.drain) and
+# AnyIO / executor request work counted by an OperationTracker. Each registers a PROBE: probe(timeout) waits at most
+# `timeout` seconds and returns how many tracked operations are still active. quiesce_workers() includes them, so
+# PooledTracker drops, rt_env/legacy cleanup and guard_engine_disposal all refuse while one is busy. A probe stays
+# registered until its owner confirms it idle and unregisters it (a deferred cleanup keeps it registered).
+# A probe counts ONLY outstanding resource-accessing operations. Cleanup states that involve no running work are kept
+# separately and stay visible: unresolved_releases() (a hosted runtime whose close was deferred or whose owner failed
+# to close) and unresolved_disposals() (a guarded engine whose disposal was refused or raised). Neither makes a probe
+# busy, so neither can block its own engines' eventual disposal once the work has really ended.
+_PROBES: dict = {}  # token -> (name, probe)
+_PROBES_LOCK = threading.Lock()
+_PROBE_TOKENS = iter(range(1, sys.maxsize))
+
+
+def register_busy_probe(name: str, probe: Callable[[float], int]) -> int:
+    if not callable(probe):
+        raise TypeError("a busy probe must be callable")
+    with _PROBES_LOCK:
+        token = next(_PROBE_TOKENS)
+        _PROBES[token] = (str(name), probe)
+    return token
+
+
+def unregister_busy_probe(token: int) -> None:
+    with _PROBES_LOCK:
+        _PROBES.pop(token, None)
+
+
+def _probe_items() -> list:
+    with _PROBES_LOCK:
+        return list(_PROBES.values())
+
+
+def _probe_count(probe: Callable[[float], int], timeout: float) -> int:
+    """Never "idle" by accident: an exception, a bool, a non-int or a negative answer counts as one busy operation."""
+    try:
+        n = probe(timeout)
+    except Exception:  # noqa: BLE001 - an unknown state is not quiescence
+        return 1
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        return 1
+    return n
+
+
+def busy_probes() -> list[str]:
+    """Names of registered probes that are busy (or failing) right now. Does not wait."""
+    return sorted(name for name, p in _probe_items() if _probe_count(p, 0.0))
+
+
+def registered_probe_names() -> list[str]:
+    return sorted(name for name, _p in _probe_items())
+
+
+RELEASED, OUTSTANDING, DEFERRED, OWNER_FAILED = "released", "outstanding", "deferred", "owner_failed"
+_UNRESOLVED_RELEASES: dict = {}  # probe token -> (runtime name, status): every release that did not complete
+
+
+@dataclass(frozen=True)
+class ReleaseOutcome:
+    """The result of release_hosted_runtime. Truthy ONLY for RELEASED, so `if not release(...)` keeps its meaning.
+      outstanding   resource-accessing resolutions still in flight (its busy probe stays busy: cleanup refuses);
+      deferred      closed to new work, none in flight, the owner not closed yet (another close() was still disposing
+                    it at the deadline): retry later;
+      owner_failed  the owner's close() raised (e.g. a refused engine disposal): never reported closed, never retried
+                    by HostedRuntime; the engines it could not dispose stay listed in unresolved_disposals();
+      released      the owner is confirmed closed and nothing is in flight: the probe is unregistered."""
+    status: str
+    in_flight: int = 0
+    error: str = ""
+
+    def __bool__(self) -> bool:
+        return self.status == RELEASED
+
+
+def release_hosted_runtime(token: int, runtime, timeout: float) -> ReleaseOutcome:
+    """Close a HostedRuntime registered as a busy probe (token). Only a confirmed close with nothing in flight
+    unregisters the probe; anything else is recorded in unresolved_releases() (a later successful call clears it).
+    The probe itself only ever counts IN-FLIGHT resolutions: a deferred or failed release is visible here and in the
+    audits, but never makes quiesce_workers() report the runtime busy, so it cannot block its own engines' eventual
+    disposal once they are really idle."""
+    error = ""
+    try:
+        closed = runtime.close(timeout) is True
+    except Exception as e:  # noqa: BLE001 - an owner that failed to close is not a successful release
+        closed, error = False, safe_error(e)
+    left = _probe_count(runtime.drain, 0.0)
+    state = getattr(runtime, "owner_state", None)
+    if left:
+        status = OUTSTANDING
+    elif error or state == "failed":
+        status = OWNER_FAILED
+    elif closed:
+        status = RELEASED
+    else:
+        status = DEFERRED
+    with _PROBES_LOCK:
+        name = _PROBES.get(token, (f"probe-{token}", None))[0]
+        if status == RELEASED:
+            _PROBES.pop(token, None)
+            _UNRESOLVED_RELEASES.pop(token, None)
+        else:
+            _UNRESOLVED_RELEASES[token] = (name, status)
+    return ReleaseOutcome(status, left, error)
+
+
+def unresolved_releases() -> dict[str, str]:
+    """runtime name -> status, for every hosted runtime whose release did not (yet) complete."""
+    with _PROBES_LOCK:
+        return {name: status for name, status in _UNRESOLVED_RELEASES.values()}
+
+
+class _TrackedOperation:
+    """One operation of an OperationTracker: pending (scheduled) -> running (its function entered) -> ended. Ends
+    exactly once: when its function returns or raises, or, if it never started, when it is abandoned (then it can
+    never start later)."""
+    __slots__ = ("_tracker", "_lock", "_state")
+
+    def __init__(self, tracker: "OperationTracker"):
+        self._tracker, self._lock, self._state = tracker, threading.Lock(), "pending"
+
+    def wrap(self, fn: Callable) -> Callable:
+        def run(*args, **kwargs):
+            with self._lock:
+                if self._state != "pending":
+                    raise RuntimeError("a tracked operation abandoned before it started never runs")
+                self._state = "running"
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._end()
+        return run
+
+    def _end(self) -> None:
+        with self._lock:
+            if self._state == "ended":
+                return
+            self._state = "ended"
+        self._tracker._done()
+
+    def abandon(self) -> None:
+        """The scheduler gave up on it: if it has not started it is ended now (and never starts); if it is running,
+        the thread running it ends it."""
+        with self._lock:
+            if self._state != "pending":
+                return
+            self._state = "ended"
+        self._tracker._done()
+
+
+class TrackerSealed(RuntimeError):
+    """A tracked operation was attempted after its tracker was sealed for cleanup: it never starts."""
+
+
+class OperationTracker:
+    """Counts operations that may touch database resources on threads this harness does not own (AnyIO workers that
+    run sync routes, dependencies and background tasks; executor jobs). An operation counts from the moment it is
+    scheduled until its function returns in its thread, or until it is known never to start. wait_idle(timeout) is a
+    busy probe. Counting stops nothing: it only tells cleanup whether it may proceed."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self._cond = threading.Condition()
+        self._active = 0
+        self._sealed = False
+
+    def active(self) -> int:
+        with self._cond:
+            return self._active
+
+    @property
+    def sealed(self) -> bool:
+        with self._cond:
+            return self._sealed
+
+    def seal(self) -> None:
+        """From now on begin() refuses (TrackerSealed): once a cleanup has waited for idle, no new tracked operation
+        can start behind it. Operations already counted keep running and keep being counted."""
+        with self._cond:
+            self._sealed = True
+
+    def unseal(self) -> None:
+        with self._cond:
+            self._sealed = False
+
+    def begin(self) -> _TrackedOperation:
+        with self._cond:
+            if self._sealed:
+                raise TrackerSealed(f"{self.name}: cleanup has begun; no new tracked operation may start")
+            self._active += 1
+        return _TrackedOperation(self)
+
+    def _done(self) -> None:
+        with self._cond:
+            self._active -= 1
+            if self._active == 0:
+                self._cond.notify_all()
+
+    def wait_idle(self, timeout: float) -> int:
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while self._active:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            return self._active
+
+    def threadpool(self, real: Callable) -> Callable:
+        """A drop-in for starlette's run_in_threadpool that counts each call until its function has really finished
+        in the worker thread, even when the awaiting task is cancelled natively and AnyIO abandons the worker."""
+        async def tracked(func, *args, **kwargs):
+            op = self.begin()
+            try:
+                return await real(op.wrap(func), *args, **kwargs)
+            except BaseException:
+                op.abandon()  # never started (cancelled while queued): ended now; already running: its thread ends it
+                raise
+        return tracked
+
+    def submit(self, executor, fn: Callable):
+        """executor.submit(fn), counted until fn has finished (or the future was cancelled before it started)."""
+        op = self.begin()
+        try:
+            fut = executor.submit(op.wrap(fn))
+        except BaseException:
+            op.abandon()
+            raise
+        fut.add_done_callback(lambda _f: op.abandon())
+        return fut
+
+
+# ---------------------------------------------------------------- engine disposal guard (Batch 5.3c.4)
+DISPOSAL_QUIESCE_S = 30.0  # read at call time, so a test can shorten it
+DISPOSAL_DEFERRED: list = []  # (engine name, live thread names, busy probe names): diagnostics, never cleared
+_UNDISPOSED: dict = {}  # id(engine) -> (name, engine): refused or failed, and not yet disposed successfully
+
+
+class DisposalRefused(RuntimeError):
+    """TEST-ONLY. A guarded engine was NOT disposed because tracked work was still active. Raised (never returned as
+    None, which a real dispose() also returns), so an owner such as SharedEngines.close() fails instead of reporting
+    the engines closed. A negative-control test expects it with pytest.raises(DisposalRefused); anywhere else it is
+    an unexpected teardown failure. Until the engine is later disposed successfully it stays listed in
+    unresolved_disposals(), and tracked drops (PooledTracker) refuse."""
+
+
+def guard_engine_disposal(engines: Mapping[str, Engine]) -> None:
+    """Wrap dispose() on each engine (idempotent): while any registered worker thread is alive or any busy probe is
+    busy after ONE bounded quiesce, the engine is NOT disposed: DisposalRefused is raised and the engine is recorded
+    (DISPOSAL_DEFERRED, unresolved_disposals()). Otherwise the original dispose() runs, and a success clears an earlier
+    refusal (the retry once the work has really ended). Nothing is terminated or disconnected."""
+    for name, engine in engines.items():
+        if getattr(engine, "_poc_disposal_guarded", False):
+            continue
+        original = engine.dispose
+
+        def guarded(*args, _orig=original, _name=name, _engine=engine, **kwargs):
+            if quiesce_workers(DISPOSAL_QUIESCE_S):
+                entry = (_name, sorted(t.name for t in live_workers()), busy_probes())
+                with _PROBES_LOCK:
+                    DISPOSAL_DEFERRED.append(entry)
+                    _UNDISPOSED[id(_engine)] = (_name, _engine)
+                raise DisposalRefused(f"engine {_name!r} NOT disposed: still active: threads {entry[1]}, probes "
+                                      f"{entry[2]}")
+            try:
+                result = _orig(*args, **kwargs)
+            except BaseException:
+                with _PROBES_LOCK:
+                    _UNDISPOSED[id(_engine)] = (_name, _engine)
+                raise
+            with _PROBES_LOCK:
+                _UNDISPOSED.pop(id(_engine), None)
+            return result
+        engine.dispose = guarded
+        engine._poc_disposal_guarded = True
+
+
+def unresolved_disposals() -> list[str]:
+    """Names of guarded engines whose disposal was refused (or raised) and has not since succeeded."""
+    with _PROBES_LOCK:
+        return sorted(name for name, _e in _UNDISPOSED.values())
+
+
+def disposal_unresolved(engine) -> bool:
+    with _PROBES_LOCK:
+        return id(engine) in _UNDISPOSED
 
 
 def bounded_race(n: int, fn: Callable[[int], object], *, timeout: float = 60.0) -> list:
@@ -1205,8 +1496,13 @@ class PooledTracker(Tracker):
     def _require_quiet(self) -> None:
         alive = quiesce_workers(self.quiesce_timeout)
         if alive:
-            raise RefusedCleanup(f"refused: {alive} worker thread(s) from a timed-out experiment are still running; "
-                                 "nothing is dropped while they may be using it")
+            raise RefusedCleanup(f"refused: {alive} worker thread(s) or tracked operation(s) (busy probes: "
+                                 f"{busy_probes()}) from a timed-out experiment are still running; nothing is dropped "
+                                 "while they may be using it")
+        undisposed = unresolved_disposals()  # 5.3c.4: a refused/failed disposal is never followed by silent drops
+        if undisposed:
+            raise RefusedCleanup(f"refused: engine disposal unresolved for {undisposed} (refused while tracked work "
+                                 "was active and not disposed since); nothing is dropped until it is")
 
     def drop_schema(self, name: str) -> None:
         self._require_quiet()
@@ -1228,7 +1524,8 @@ class PooledTracker(Tracker):
             self._require_quiet()
         except RefusedCleanup:
             left = len(self.schemas) + len(self.controls) + len(self.roles)
-            return [f"cleanup deferred: {len(live_workers())} worker thread(s) still running; {left} tracked "
+            return [f"cleanup deferred: {len(live_workers())} worker thread(s) still running, busy probes "
+                    f"{busy_probes()}, unresolved disposals {unresolved_disposals()}; {left} tracked "
                     f"object(s) left in place (workspace schemas: {sorted(self.schemas)}; control schemas: "
                     f"{sorted(self.controls)}; roles: {sorted(self.roles)})"]
         return super().drop_all()

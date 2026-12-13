@@ -17,6 +17,7 @@ import httpx
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Header
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 from sqlalchemy.engine import make_url
 from starlette.concurrency import run_in_threadpool
 
@@ -981,3 +982,342 @@ def test_the_pgbouncer_config_holds_no_secret_and_records_the_verified_digest():
     assert "scram-sha-256$" not in low and "password" not in low and "md5" not in low
     assert poc.PGBOUNCER_IMAGE_DIGEST in raw and "v1.26.1-p0" in raw
     assert "--entrypoint /usr/bin/pgbouncer" in raw
+
+
+# ---------------------------------------------------------------- 5.3c.4: busy probes and cleanup safeguards
+GATE_S = 30.0
+
+
+@pytest.fixture
+def probes():
+    """register(name, probe) for this test only; every probe it registered is unregistered at teardown, and no
+    probe may be left over from before."""
+    assert poc.registered_probe_names() == [] and poc.unresolved_releases() == {}
+    assert poc.unresolved_disposals() == []
+    tokens = []
+
+    def register(name, probe):
+        tokens.append(poc.register_busy_probe(name, probe))
+        return tokens[-1]
+    try:
+        yield register
+    finally:
+        for t in tokens:
+            poc.unregister_busy_probe(t)
+            poc._UNRESOLVED_RELEASES.pop(t, None)  # a failure path this test produced on purpose
+    assert poc.registered_probe_names() == []
+    assert poc.unresolved_disposals() == []  # every test resolves the disposals it refused
+
+
+class _Busy:
+    """A probe with `n` operations until released; records each timeout it was given."""
+
+    def __init__(self, n=1):
+        self.n, self.timeouts, self.release = n, [], threading.Event()
+
+    def __call__(self, timeout):
+        self.timeouts.append(timeout)
+        return 0 if self.release.wait(timeout) else self.n
+
+
+def test_quiesce_uses_one_deadline_for_threads_and_every_probe(probes):
+    a, b = _Busy(2), _Busy(1)
+    probes("first", a)
+    probes("second", b)
+    started = time.monotonic()
+    assert poc.quiesce_workers(0.3) == 3  # 2 + 1 tracked operations still active, no live thread
+    elapsed = time.monotonic() - started
+    assert a.timeouts[0] <= 0.3 and b.timeouts[0] < 0.1  # the second probe got what was LEFT of the one deadline
+    assert elapsed < 0.3 + 0.25
+    assert poc.busy_probes() == ["first", "second"] and poc.live_workers() == []  # threads only, as before
+    a.release.set()
+    b.release.set()
+    assert poc.quiesce_workers(1) == 0 and poc.busy_probes() == []
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("probe failed"), None, True, False, -1, "0", 1.0])
+def test_a_failing_or_nonsensical_probe_is_busy_never_quiet(probes, answer):
+    def probe(_timeout):
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+    probes("odd", probe)
+    assert poc.quiesce_workers(0.05) == 1 and poc.busy_probes() == ["odd"]
+
+
+def test_quiesce_without_probes_keeps_its_thread_only_behaviour(probes):
+    release = threading.Event()
+    t = poc.start_worker(lambda: release.wait(GATE_S), name="poc53c4-thread")
+    try:
+        assert poc.quiesce_workers(0.05) == 1 and t in poc.live_workers() and poc.busy_probes() == []
+    finally:
+        release.set()
+    assert poc.quiesce_workers(GATE_S) == 0
+
+
+def test_tracked_drops_refuse_and_defer_while_a_probe_is_busy(probes):
+    busy = _Busy()
+    probes("hosted-resolution", busy)
+    eng = _RecordingEngine()
+    tracker = poc.PooledTracker(eng, quiesce_timeout=0.05)
+    name = poc.new_workspace_schema()
+    tracker.schemas.add(name)
+    with pytest.raises(poc.RefusedCleanup, match="hosted-resolution"):
+        tracker.drop_schema(name)
+    failed = tracker.drop_all()
+    assert len(failed) == 1 and failed[0].startswith("cleanup deferred") and "hosted-resolution" in failed[0]
+    assert eng.statements == [] and name in tracker.schemas
+    busy.release.set()
+    tracker.drop_schema(name)
+    assert eng.statements == ["SET LOCAL lock_timeout = '15s'", f'DROP SCHEMA IF EXISTS "{name}" CASCADE']
+
+
+class _DisposableEngine:
+    def __init__(self):
+        self.disposed = 0
+
+    def dispose(self):
+        self.disposed += 1
+
+
+def test_engine_disposal_is_refused_while_a_probe_is_busy_then_allowed(probes, monkeypatch):
+    monkeypatch.setattr(poc, "DISPOSAL_QUIESCE_S", 0.05)
+    busy = _Busy()
+    probes("request-workers", busy)
+    e = _DisposableEngine()
+    poc.guard_engine_disposal({"runtime": e})
+    poc.guard_engine_disposal({"runtime": e})  # idempotent
+    before = len(poc.DISPOSAL_DEFERRED)
+    with pytest.raises(poc.DisposalRefused, match="NOT disposed"):  # never a silent None, as a real dispose returns
+        e.dispose()
+    assert e.disposed == 0 and poc.DISPOSAL_DEFERRED[before:] == [("runtime", [], ["request-workers"])]
+    assert poc.unresolved_disposals() == ["runtime"] and poc.disposal_unresolved(e)
+    busy.release.set()
+    assert e.dispose() is None  # the retry: the original dispose() runs and the refusal is resolved
+    assert e.disposed == 1 and poc.unresolved_disposals() == []
+
+
+def test_the_operation_tracker_counts_a_natively_abandoned_anyio_worker_until_it_really_ends(probes):
+    """Real AnyIO run_in_threadpool: after a NATIVE cancellation the awaiting task is gone but the function keeps
+    running in its worker; the tracker keeps counting it (busy probe) until the function has returned."""
+    ops = poc.OperationTracker("request-workers")
+    probes(ops.name, ops.wait_idle)
+    inside, release, finished = threading.Event(), threading.Event(), threading.Event()
+    tracked = ops.threadpool(run_in_threadpool)
+
+    def work():
+        inside.set()
+        release.wait(GATE_S)
+        finished.set()
+
+    async def go():
+        task = asyncio.create_task(tracked(work))
+        assert await asyncio.to_thread(inside.wait, GATE_S)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    try:
+        asyncio.run(go())
+        assert not finished.is_set() and ops.active() == 1 and poc.quiesce_workers(0.05) == 1
+    finally:
+        release.set()
+    assert ops.wait_idle(GATE_S) == 0 and finished.is_set() and poc.quiesce_workers(1) == 0
+
+
+def test_the_operation_tracker_ends_an_operation_cancelled_before_it_started(probes):
+    ops = poc.OperationTracker("request-workers")
+    probes(ops.name, ops.wait_idle)
+    ran = []
+    tracked = ops.threadpool(run_in_threadpool)
+
+    async def go():
+        import anyio
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+        hold, inside = threading.Event(), threading.Event()
+        blocker = asyncio.create_task(run_in_threadpool(lambda: (inside.set(), hold.wait(GATE_S))))
+        try:
+            assert await asyncio.to_thread(inside.wait, GATE_S)
+            task = asyncio.create_task(tracked(lambda: ran.append(1)))
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert ops.active() == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert ops.active() == 0  # never started: ended at once, not left counted forever
+        finally:
+            hold.set()
+        await asyncio.wait_for(blocker, GATE_S)
+        await run_in_threadpool(lambda: None)
+    asyncio.run(go())
+    assert ran == [] and ops.active() == 0
+
+
+def test_the_operation_tracker_counts_executor_jobs_until_they_finish_or_are_cancelled(probes):
+    ops = poc.OperationTracker("executor")
+    probes(ops.name, ops.wait_idle)
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        try:
+            first = ops.submit(ex, lambda: release.wait(GATE_S))
+            queued = ops.submit(ex, lambda: pytest.fail("a cancelled job must not run"))
+            assert ops.active() == 2 and queued.cancel()
+            assert ops.active() == 1 and ops.wait_idle(0.05) == 1
+        finally:
+            release.set()
+        assert first.result(GATE_S) is True
+    assert ops.wait_idle(GATE_S) == 0
+
+
+class _Runtime:
+    """HostedRuntime's release surface: close(timeout) -> bool, drain(timeout) -> int, owner_state."""
+
+    def __init__(self, close_result, in_flight=0, fail=None, state="open"):
+        self.close_result, self.in_flight, self.fail, self.closes = close_result, in_flight, fail, 0
+        self.owner_state = state
+
+    def close(self, timeout):
+        self.closes += 1
+        if self.fail:
+            self.owner_state = "failed"
+            raise self.fail
+        return self.close_result
+
+    def drain(self, timeout):
+        return self.in_flight
+
+
+@pytest.mark.parametrize("rt, status", [
+    (_Runtime(True, state="closed"), poc.RELEASED),
+    (_Runtime(False, in_flight=1), poc.OUTSTANDING),   # drain timed out: resource-accessing work still running
+    (_Runtime(False, state="closing"), poc.DEFERRED),  # none in flight; another close() still disposing the owner
+    (_Runtime(None), poc.DEFERRED),                    # anything but True is not a successful close
+    (_Runtime(True, fail=RuntimeError("dispose")), poc.OWNER_FAILED),  # an owner close failure is never a release
+    (_Runtime(False, state="failed"), poc.OWNER_FAILED),  # a LATER call after that failure: still not a release
+])
+def test_a_hosted_runtime_release_distinguishes_outstanding_deferred_failed_and_released(probes, rt, status):
+    token = probes("hosted-runtime", rt.drain)
+    out = poc.release_hosted_runtime(token, rt, 0.05)
+    assert out.status == status and bool(out) is (status == poc.RELEASED) and rt.closes == 1
+    assert poc.registered_probe_names() == ([] if status == poc.RELEASED else ["hosted-runtime"])
+    assert poc.unresolved_releases() == ({} if status == poc.RELEASED else {"hosted-runtime": status})
+    # only outstanding work makes the probe busy: a deferred or failed release never blocks quiescence by itself
+    assert poc.busy_probes() == (["hosted-runtime"] if status == poc.OUTSTANDING else [])
+
+
+def test_a_real_hosted_runtime_probe_is_kept_while_a_resolution_runs_and_released_after(probes, monkeypatch):
+    import api.workspace_context as wc
+    from api.tests.test_workspace_context import DictDirectory, MemoryStores, record, SCHEMA_A
+    monkeypatch.setenv(wc.MODE_ENV, "hosted")
+    entered, release = threading.Event(), threading.Event()
+
+    class Blocking:
+        def resolve(self, request):
+            entered.set()
+            release.wait(GATE_S)
+            return wc.WorkspaceRef("wsA")
+    rt = wc.HostedRuntime(membership=Blocking(), directory=DictDirectory({"wsA": record("wsA", SCHEMA_A, "")}),
+                          stores=MemoryStores({"wsA": FakeStore("a")}))
+    token = probes("hosted-runtime", rt.drain)
+    outcome = []
+
+    def resolve():
+        try:
+            outcome.append(rt.open_scope(wc.HostedRequest("GET", "/x", ())))
+        except wc.HostedModeUnavailable as e:  # closing began during the resolution: no scope is handed out
+            outcome.append(e)
+    t = threading.Thread(target=resolve, daemon=True)
+    t.start()
+    try:
+        assert entered.wait(GATE_S)
+        out = poc.release_hosted_runtime(token, rt, 0.05)
+        assert not out and out.status == poc.OUTSTANDING and out.in_flight == 1
+        assert poc.busy_probes() == ["hosted-runtime"] and poc.quiesce_workers(0.05) == 1
+        assert poc.unresolved_releases() == {"hosted-runtime": poc.OUTSTANDING}
+    finally:
+        release.set()
+    t.join(GATE_S)
+    assert len(outcome) == 1 and isinstance(outcome[0], wc.HostedModeUnavailable)
+    # the retry after the resolution has ended normally: confirmed close, probe unregistered, record cleared
+    out = poc.release_hosted_runtime(token, rt, GATE_S)
+    assert out and out.status == poc.RELEASED and rt.owner_state == "closed"
+    assert poc.registered_probe_names() == [] and poc.unresolved_releases() == {}
+
+
+def test_a_refused_disposal_fails_the_real_owner_through_the_hosted_lifespan_and_is_retried_once_idle(probes,
+                                                                                                     monkeypatch):
+    """The production ownership surface: hosted_lifespan -> HostedRuntime.close() -> SharedEngines.close() on two real
+    (never connecting) SQLAlchemy engines, both guarded, while a tracked route operation is still active."""
+    import api.workspace_context as wc
+    import api.workspace_storage as wsg
+    from api.tests.test_workspace_context import PG_PLACEHOLDER, _never_connect, make_runtime
+    monkeypatch.setenv(wc.MODE_ENV, "hosted")
+    monkeypatch.setattr(wc, "HOSTED_ACTIVATION_ENABLED", True)
+    monkeypatch.setattr(poc, "DISPOSAL_QUIESCE_S", 0.05)
+    rt_e = _never_connect(wsg.make_runtime_engine(PG_PLACEHOLDER))
+    ad_e = _never_connect(wsg.make_admin_engine(PG_PLACEHOLDER))
+    disposed = []
+    for n, e in (("runtime", rt_e), ("admin", ad_e)):
+        event.listen(e, "engine_disposed", lambda _e, n=n: disposed.append(n))
+    poc.guard_engine_disposal({"poc-runtime": rt_e, "poc-admin": ad_e})
+    h = make_runtime()
+    runtime = wc.HostedRuntime(membership=h.membership, directory=h.directory, stores=h.stores,
+                               owner=wsg.SharedEngines(rt_e, ad_e))
+    token = probes("hosted-runtime", runtime.drain)
+    route = _Busy()
+    probes("request-workers", route)
+
+    async def serve():
+        async with wc.hosted_lifespan(FastAPI(), lambda: runtime):
+            pass
+    try:
+        with pytest.raises(wsg.StorageConfigError, match="DisposalRefused"):  # unexpected here: surfaces, typed
+            asyncio.run(serve())
+        # refused disposal is NOT a closed owner
+        assert disposed == [] and runtime.owner_closed is False and runtime.owner_state == "failed"
+        assert runtime.close(0) is False and poc.unresolved_disposals() == ["poc-admin", "poc-runtime"]
+        out = poc.release_hosted_runtime(token, runtime, 0.05)  # the failure happened in the lifespan, not here
+        assert not out and out.status == poc.OWNER_FAILED and out.in_flight == 0
+        assert poc.unresolved_releases() == {"hosted-runtime": poc.OWNER_FAILED}
+        route.release.set()  # the route operation ends normally
+        tracker = poc.PooledTracker(_RecordingEngine(), quiesce_timeout=0.05)
+        name = poc.new_workspace_schema()
+        tracker.schemas.add(name)
+        with pytest.raises(poc.RefusedCleanup, match="disposal unresolved"):  # quiet now, still no silent drop
+            tracker.drop_schema(name)
+        assert tracker.engine.statements == []
+        # no self-deadlock: the failed runtime's own probe is still registered but counts no work
+        assert poc.quiesce_workers(0.05) == 0 and poc.busy_probes() == []
+        assert "hosted-runtime" in poc.registered_probe_names()
+        rt_e.dispose()  # the retry once idle: real disposal, refusal records cleared
+        ad_e.dispose()
+        assert disposed == ["runtime", "admin"] and poc.unresolved_disposals() == []
+        tracker.drop_schema(name)
+        assert tracker.engine.statements[-1] == f'DROP SCHEMA IF EXISTS "{name}" CASCADE'
+        assert not poc.release_hosted_runtime(token, runtime, 0.05) and runtime.owner_closed is False  # stays failed
+    finally:
+        route.release.set()
+        for e in (rt_e, ad_e):
+            if poc.disposal_unresolved(e):
+                e.dispose()
+
+
+def test_a_sealed_tracker_refuses_new_operations_and_keeps_counting_running_ones(probes):
+    ops = poc.OperationTracker("request-workers")
+    probes(ops.name, ops.wait_idle)
+    release = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        try:
+            running = ops.submit(ex, lambda: release.wait(GATE_S))
+            ops.seal()
+            with pytest.raises(poc.TrackerSealed):
+                ops.submit(ex, lambda: pytest.fail("must never start"))
+            with pytest.raises(poc.TrackerSealed):
+                asyncio.run(ops.threadpool(run_in_threadpool)(lambda: pytest.fail("must never start")))
+            assert ops.active() == 1 and poc.quiesce_workers(0.05) == 1  # the running one is still counted
+        finally:
+            release.set()
+        assert running.result(GATE_S) is True
+    assert ops.wait_idle(GATE_S) == 0
+    ops.unseal()
+    assert asyncio.run(ops.threadpool(run_in_threadpool)(lambda: 7)) == 7 and ops.active() == 0

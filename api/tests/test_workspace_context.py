@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
 
+import anyio
 import httpx
 import pytest
 from fastapi import BackgroundTasks, FastAPI
@@ -579,6 +580,488 @@ def test_c5_cancellation_resets_the_context_and_closes_the_scope(monkeypatch):
     asyncio.run(run())
     assert inner_seen and inner_seen[0].workspace_id == "wsA"
     assert outcome == {"after_cancel": None, "outer": None} and inner_seen[0].active is False
+
+
+# ================================================================ C12: cancellation and shutdown (Batch 5.3c.4)
+# The installed AnyIO 4 / Starlette run_in_threadpool are exercised for real; nothing here models their behaviour.
+# Every gate and handshake is bounded by GATE_S and released in a finally (fixture teardown included).
+GATE_S = 30.0
+
+
+def _until(pred, timeout: float = GATE_S) -> bool:
+    """Bounded wait for a condition another thread makes true (short Event waits between checks, never a fixed
+    sleep standing in for synchronisation)."""
+    deadline, tick = time.monotonic() + timeout, threading.Event()
+    while not pred():
+        if time.monotonic() >= deadline:
+            return False
+        tick.wait(0.002)
+    return True
+
+
+class GatedMembership(TokenMembership):
+    """While `blocking`, resolve() signals `entered` and waits (bounded) for `release`; then raises `fail` if given,
+    else resolves like TokenMembership. `entries` counts every call that reached the resolver."""
+
+    def __init__(self, *, fail=None):
+        super().__init__({"token-a": "wsA", "token-b": "wsB"})
+        self.entered, self.release, self.fail, self.blocking, self.entries = (threading.Event(), threading.Event(),
+                                                                              fail, True, 0)
+
+    def resolve(self, request):
+        self.entries += 1
+        if self.blocking:
+            self.entered.set()
+            if not self.release.wait(GATE_S):
+                raise TimeoutError("the test gate was never released")
+        if self.fail is not None:
+            raise self.fail
+        return super().resolve(request)
+
+
+class RecordingOwner:
+    """A SharedEngines stand-in: counts close() calls, records how many resolutions were in flight then, and can
+    block (bounded) or fail."""
+
+    def __init__(self, *, block=False, fail=None):
+        self.calls, self.in_flight_seen, self.block, self.fail, self.runtime = 0, [], block, fail, None
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def close(self):
+        self.calls += 1
+        if self.runtime is not None:
+            self.in_flight_seen.append(self.runtime.in_flight())  # the runtime lock is NOT held here
+        if self.block:
+            self.entered.set()
+            if not self.release.wait(GATE_S):
+                raise TimeoutError("the test gate was never released")
+        if self.fail is not None:
+            raise self.fail
+
+
+@pytest.fixture
+def gated(monkeypatch):
+    """make(**kw) -> a HostedRuntime on in-memory stores with a GatedMembership, an optional RecordingOwner and a spy
+    on the PRODUCTION open_scope (produced scopes, `done` once it returned or raised). Teardown releases every gate and
+    requires every resolution to have ended."""
+    monkeypatch.setenv(wc.MODE_ENV, "hosted")
+    monkeypatch.setattr(wc, "HOSTED_ACTIVATION_ENABLED", True)
+    made = []
+
+    def make(owner=None, **kw):
+        h = make_runtime()
+        m = GatedMembership(**kw)
+        rt = wc.HostedRuntime(membership=m, directory=h.directory, stores=h.stores, owner=owner)
+        if owner is not None:
+            owner.runtime = rt
+        produced, done = [], threading.Event()
+        real = rt.open_scope
+
+        def spy(request):
+            try:
+                s = real(request)
+                produced.append(s)
+                return s
+            finally:
+                done.set()
+        rt.open_scope = spy  # the production middleware and handoff call runtime.open_scope: they reach the spy
+        g = SimpleNamespace(rt=rt, m=m, h=h, owner=owner, produced=produced, done=done)
+        made.append(g)
+        return g
+    try:
+        yield make
+    finally:
+        for g in made:
+            g.m.release.set()
+            if g.owner is not None:
+                g.owner.release.set()
+        for g in made:
+            assert g.rt.drain(GATE_S) == 0, "a resolution was still running at teardown"
+
+
+def _mw(g, inner):
+    holder = SimpleNamespace(state=SimpleNamespace())
+    wc.activate_hosted(holder, g.rt)
+    return holder, wc.WorkspaceContextMiddleware(inner, routes=PROBE_ROUTES)
+
+
+def _http(holder, token: bytes = b"token-a") -> dict:
+    return {"type": "http", "method": "GET", "path": "/probe/sync", "app": holder,
+            "headers": [(b"authorization", b"Bearer " + token)]}
+
+
+class Sent:
+    def __init__(self):
+        self.messages = []
+
+    async def __call__(self, message):
+        self.messages.append(message)
+
+    @property
+    def status(self):
+        return next((m["status"] for m in self.messages if m["type"] == "http.response.start"), None)
+
+
+async def _signalled(ev: threading.Event, timeout: float = GATE_S) -> None:
+    assert await asyncio.to_thread(ev.wait, timeout), "handshake timed out"
+
+
+def _in_thread(fn) -> tuple:
+    """Run fn in a daemon thread; returns (thread, outcome dict: "result" or "error")."""
+    out: dict = {}
+
+    def run():
+        try:
+            out["result"] = fn()
+        except BaseException as e:  # noqa: BLE001 - recorded for the assertion
+            out["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, out
+
+
+REQ = wc.HostedRequest("GET", "/probe/sync", ((b"authorization", b"Bearer token-a"),))
+
+
+def test_c12_native_cancellation_during_resolution_closes_the_produced_scope_and_is_drained(gated):
+    """R1. A NATIVE task.cancel() while the worker is inside the membership resolver: the request unwinds at once
+    (CancelledError propagates, no context, the app never runs) but the worker is NOT stopped: the resolution stays
+    counted in flight. When it finishes, the worker owns the scope it produced and closes it; it was never installed."""
+    g = gated()
+    ran, out = [], {}
+
+    async def inner(scope, receive, send):
+        ran.append(wc.current_scope())
+    holder, mw = _mw(g, inner)
+
+    async def go():
+        task = asyncio.create_task(mw(_http(holder), None, None))
+        await _signalled(g.m.entered)
+        out["in_flight_blocked"] = g.rt.in_flight()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        out["after"] = wc.current_scope()
+        out["in_flight_after_cancel"] = g.rt.in_flight()
+    try:
+        asyncio.run(go())
+        assert out == {"in_flight_blocked": 1, "after": None, "in_flight_after_cancel": 1}
+        assert not g.done.is_set() and g.produced == []  # the cancelled await did not end the worker's resolution
+    finally:
+        g.m.release.set()
+    assert g.done.wait(GATE_S) and g.rt.drain(GATE_S) == 0
+    (s,) = g.produced
+    assert _until(lambda: not s.active)  # closed by its one owner: the worker (the request had gone)
+    assert s.workspace_id == "wsA" and ran == [] and wc.current_scope() is None
+
+
+def test_c12_anyio_cancellation_waits_for_the_worker_then_installs_closes_and_resets(gated):
+    """R2. Cancellation delivered through an AnyIO cancel scope is shielded by run_in_threadpool: the request does not
+    finish while the worker is blocked; once it returns, the scope is installed, the cancellation lands at the app's
+    first checkpoint, and the middleware's finally resets the context and closes the scope."""
+    g = gated()
+    ran, out = [], {}
+
+    async def inner(scope, receive, send):
+        ran.append(wc.current_scope())
+        await asyncio.sleep(GATE_S)  # the app's first checkpoint: where the pending cancellation lands
+    holder, mw = _mw(g, inner)
+
+    async def go():
+        box = {}
+
+        async def request():
+            with anyio.CancelScope() as cs:
+                box["cs"] = cs
+                await mw(_http(holder), None, None)
+            out["cancelled_caught"] = cs.cancelled_caught
+        task = asyncio.create_task(request())
+        try:
+            await _signalled(g.m.entered)
+            box["cs"].cancel()
+            for _ in range(100):  # 100 loop iterations: every chance AnyIO has to deliver the cancellation
+                await asyncio.sleep(0)
+            out["done_while_blocked"] = task.done()
+            out["in_flight_while_blocked"] = g.rt.in_flight()
+        finally:
+            g.m.release.set()
+        await asyncio.wait_for(task, GATE_S)
+        out["after"] = wc.current_scope()
+    asyncio.run(go())
+    assert out == {"done_while_blocked": False, "in_flight_while_blocked": 1, "cancelled_caught": True,
+                   "after": None}
+    (s,) = g.produced
+    assert ran == [s] and s.active is False and g.rt.in_flight() == 0
+
+
+def test_c12_a_scope_published_but_not_yet_taken_is_closed_by_the_cancelled_request(gated, monkeypatch):
+    """The result-publication race: the worker has produced and published the scope, and the request is cancelled
+    before it takes it. Seam: a wrapper around the PRODUCTION run_in_threadpool adds one checkpoint after the worker's
+    result (where a native cancel can land). The request's abandon() closes the scope; the app never runs."""
+    g = gated()
+    g.m.blocking = False
+    real = wc.run_in_threadpool
+
+    async def inner(scope, receive, send):
+        pytest.fail("the app must not run")
+    holder, mw = _mw(g, inner)
+
+    async def go():
+        arrived, hold = asyncio.Event(), asyncio.Event()
+
+        async def gated_run(fn, *args):
+            result = await real(fn, *args)
+            arrived.set()
+            await hold.wait()
+            return result
+        monkeypatch.setattr(wc, "run_in_threadpool", gated_run)
+        task = asyncio.create_task(mw(_http(holder), None, None))
+        await asyncio.wait_for(arrived.wait(), GATE_S)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(go())
+    (s,) = g.produced
+    assert s.active is False and g.rt.in_flight() == 0 and wc.current_scope() is None
+
+
+def test_c12_cancellation_before_the_worker_starts_resolves_nothing(gated):
+    """Cancelled while queued for a worker (the AnyIO thread limiter is full): the resolution never starts, nothing
+    is counted, no resolver is called, now or later."""
+    g = gated()
+    g.m.blocking = False
+
+    async def inner(scope, receive, send):
+        pytest.fail("the app must not run")
+    holder, mw = _mw(g, inner)
+
+    async def go():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 1  # this event loop only
+        hold, inside = threading.Event(), threading.Event()
+        blocker = asyncio.create_task(run_in_threadpool(lambda: (inside.set(), hold.wait(GATE_S))))
+        try:
+            await _signalled(inside)
+            task = asyncio.create_task(mw(_http(holder), None, None))
+            for _ in range(20):  # let it reach the limiter
+                await asyncio.sleep(0)
+            assert not task.done() and g.rt.in_flight() == 0
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            hold.set()
+        await asyncio.wait_for(blocker, GATE_S)
+        await run_in_threadpool(lambda: None)  # the freed worker has run whatever was queued
+    asyncio.run(go())
+    assert g.m.entries == 0 and g.produced == [] and g.rt.in_flight() == 0
+
+
+class _CountingScope(wc.WorkspaceScope):
+    __slots__ = ("closes",)
+
+    def __init__(self):
+        super().__init__("wsA", SCHEMA_A, object(), wc.WorkspaceConfig())
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+        super().close()
+
+
+def test_c12_the_scope_handoff_has_exactly_one_owner_in_every_order():
+    calls = []
+    fake = SimpleNamespace(open_scope=lambda request: calls.append(1) or _CountingScope())
+    h = wc._ScopeHandoff()
+    h.abandon()
+    assert h.resolve(fake, REQ) is None and calls == []  # abandoned before it started: nothing is touched
+    h = wc._ScopeHandoff()
+    s = h.resolve(fake, REQ)
+    assert h.take() is s and h.take() is None and s.closes == 0  # taken: the request owns it (its finally closes it)
+    h = wc._ScopeHandoff()
+    s = h.resolve(fake, REQ)
+    h.abandon()
+    h.abandon()
+    assert s.closes == 1 and h.take() is None  # published then abandoned: closed once, never handed out
+    for _ in range(300):  # the worker publishing races the request giving up: exactly one close, never a hand-out
+        h, made, barrier = wc._ScopeHandoff(), [], threading.Barrier(2)
+        src = SimpleNamespace(open_scope=lambda request: made.append(_CountingScope()) or made[-1])
+        t, out = _in_thread(lambda: (barrier.wait(GATE_S), h.resolve(src, REQ))[1])
+        barrier.wait(GATE_S)
+        h.abandon()
+        t.join(GATE_S)
+        assert not t.is_alive() and "error" not in out
+        assert h.take() is None
+        assert all(s.closes == 1 for s in made) and len(made) <= 1
+
+
+def test_c12_close_waits_for_an_in_flight_resolution_and_hands_out_no_scope_after_closing_began(gated):
+    """R4. close() during a resolution: no new resolution starts, the owner is NOT closed while the resolution runs,
+    the resolution hands out no scope (closing began), and the owner closes exactly once, after it ended, without the
+    runtime lock held."""
+    owner = RecordingOwner()
+    g = gated(owner=owner)
+    t, res = _in_thread(lambda: g.rt.open_scope(REQ))
+    closer = None
+    try:
+        assert g.m.entered.wait(GATE_S)
+        closer, closed = _in_thread(lambda: g.rt.close(GATE_S))
+        assert _until(lambda: g.rt.closed)
+        with pytest.raises(wc.HostedModeUnavailable):
+            g.rt.open_scope(REQ)  # refused before any resolver is called
+        assert owner.calls == 0 and g.rt.in_flight() == 1 and g.m.entries == 1
+    finally:
+        g.m.release.set()
+    t.join(GATE_S)
+    closer.join(GATE_S)
+    assert isinstance(res.get("error"), wc.HostedModeUnavailable) and g.produced == []
+    assert closed == {"result": True} and owner.calls == 1 and owner.in_flight_seen == [0] and g.rt.owner_closed
+
+
+def test_c12_a_drain_timeout_keeps_the_owner_open_refuses_new_work_and_a_later_close_finishes(gated):
+    """R5. A bounded drain that times out terminates nothing and reports nothing closed: the owner stays open, the
+    runtime refuses new work (and is no longer active for requests); a later close() finishes the cleanup once."""
+    owner = RecordingOwner()
+    g = gated(owner=owner)
+    holder = SimpleNamespace(state=SimpleNamespace())
+    wc.activate_hosted(holder, g.rt)
+    t, res = _in_thread(lambda: g.rt.open_scope(REQ))
+    try:
+        assert g.m.entered.wait(GATE_S)
+        assert g.rt.close(0.05) is False
+        assert owner.calls == 0 and g.rt.closed and not g.rt.owner_closed and g.rt.drain(0) == 1
+        assert wc.active_runtime(holder) is None
+        with pytest.raises(wc.HostedModeUnavailable):
+            g.rt.open_scope(REQ)
+        assert g.m.entries == 1
+    finally:
+        g.m.release.set()
+    t.join(GATE_S)
+    assert isinstance(res.get("error"), wc.HostedModeUnavailable)
+    assert g.rt.close(GATE_S) is True and owner.calls == 1 and g.rt.owner_closed
+    assert g.rt.close(0) is True and owner.calls == 1
+
+
+def test_c12_a_resolver_error_after_cancellation_is_drained_and_later_requests_get_their_own_workspace(gated):
+    """R3 + R6. The worker finishes AFTER its request was cancelled, by raising: nothing is produced, the count
+    returns to zero; later requests for A then B on the same runtime see only their own scope, and no context
+    survives on the event loop."""
+    g = gated(fail=OSError("directory unreachable"))
+    seen = []
+
+    async def inner(scope, receive, send):
+        s = wc.require_scope()
+        seen.append((s.workspace_id, s.store, s.active))
+    holder, mw = _mw(g, inner)
+
+    async def go():
+        task = asyncio.create_task(mw(_http(holder), None, None))
+        try:
+            await _signalled(g.m.entered)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            g.m.release.set()
+        assert await asyncio.to_thread(g.rt.drain, GATE_S) == 0
+        g.m.blocking, g.m.fail = False, None
+        for token in (b"token-a", b"token-b", b"token-a"):
+            sent = Sent()
+            await mw(_http(holder, token), None, sent)
+            assert wc.current_scope() is None
+    asyncio.run(go())
+    assert g.done.is_set() and len(g.produced) == 3 and all(not s.active for s in g.produced)
+    assert seen == [("wsA", g.h.a, True), ("wsB", g.h.b, True), ("wsA", g.h.a, True)]
+
+
+def test_c12_concurrent_close_calls_close_the_owner_once_and_never_report_it_closed_early(gated):
+    owner = RecordingOwner(block=True)
+    g = gated(owner=owner)
+    first, out1 = _in_thread(lambda: g.rt.close(GATE_S))
+    others = []
+    try:
+        assert owner.entered.wait(GATE_S)
+        assert g.rt.close(0.05) is False and owner.calls == 1  # another close is disposing: not closed, not repeated
+        assert g.rt.owner_state == "closing"
+        probe, got = _in_thread(g.rt.in_flight)  # the runtime lock is free while the owner is being closed
+        probe.join(GATE_S)
+        assert got == {"result": 0}
+        barrier = threading.Barrier(6)
+        others = [_in_thread(lambda: (barrier.wait(GATE_S), g.rt.close(GATE_S))[1]) for _ in range(6)]
+    finally:
+        owner.release.set()
+    first.join(GATE_S)
+    for t, _o in others:
+        t.join(GATE_S)
+    assert out1 == {"result": True} and [o for _t, o in others] == [{"result": True}] * 6
+    assert owner.calls == 1 and g.rt.owner_closed
+
+
+def test_c12_an_owner_close_failure_is_never_reported_as_closed(gated):
+    owner = RecordingOwner(fail=RuntimeError("dispose failed"))
+    g = gated(owner=owner)
+    with pytest.raises(RuntimeError, match="dispose failed"):
+        g.rt.close(1)
+    assert not g.rt.owner_closed and g.rt.close(1) is False and owner.calls == 1
+    assert g.rt.owner_state == "failed"  # distinguishable from a deferred close (state "open" / "closing")
+
+
+def test_c12_after_a_successful_close_a_queued_resolution_never_reaches_a_resolver(gated):
+    """A request already admitted and queued for a worker when the runtime closes: when it finally starts it is
+    refused before any resolver (403), and the closed owner is never touched again."""
+    owner = RecordingOwner()
+    g = gated(owner=owner)
+    g.m.blocking = False
+
+    async def inner(scope, receive, send):
+        pytest.fail("the app must not run")
+    holder, mw = _mw(g, inner)
+    sent = Sent()
+
+    async def go():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+        hold, inside = threading.Event(), threading.Event()
+        blocker = asyncio.create_task(run_in_threadpool(lambda: (inside.set(), hold.wait(GATE_S))))
+        try:
+            await _signalled(inside)
+            task = asyncio.create_task(mw(_http(holder), None, sent))
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert not task.done()
+            assert g.rt.close(0) is True and owner.calls == 1  # nothing in flight: closed at once
+        finally:
+            hold.set()
+        await asyncio.wait_for(blocker, GATE_S)
+        await asyncio.wait_for(task, GATE_S)
+    asyncio.run(go())
+    assert sent.status == 403 and g.m.entries == 0 and g.produced == [] and owner.calls == 1
+    with pytest.raises(wc.HostedModeUnavailable):
+        g.rt.open_scope(REQ)
+    assert g.m.entries == 0
+
+
+def test_c12_the_hosted_lifespan_leaves_the_engines_open_when_the_drain_times_out(gated, monkeypatch, caplog):
+    monkeypatch.setattr(wc, "DRAIN_TIMEOUT_S", 0.05)
+    owner = RecordingOwner()
+    g = gated(owner=owner)
+    app = FastAPI()
+
+    async def go():
+        async with wc.hosted_lifespan(app, lambda: g.rt):
+            t, _res = _in_thread(lambda: g.rt.open_scope(REQ))
+            await _signalled(g.m.entered)
+        return t
+    try:
+        t = asyncio.run(go())
+        assert owner.calls == 0 and wc.active_runtime(app) is None and "were not closed" in caplog.text
+    finally:
+        g.m.release.set()
+    t.join(GATE_S)
+    assert g.rt.close(GATE_S) is True and owner.calls == 1
+
+
+def test_c12_a_normal_request_leaves_nothing_in_flight(hosted):
+    assert hosted.client.get("/owner/outbox", headers=A).json() == ["hello from A"]
+    assert hosted.runtime.in_flight() == 0 and wc.current_scope() is None
 
 
 def test_c6_sync_async_and_threadpool_routes_see_the_request_workspace(probe):

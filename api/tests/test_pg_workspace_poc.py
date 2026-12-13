@@ -32,6 +32,7 @@ from sqlalchemy.exc import DBAPIError, ProgrammingError
 
 import api.deps
 import api.store_sql as sq
+from agent import business_identity as bi
 from agent.llm import FakeLLM
 from api import whatsapp
 from api.tests import test_store_contract as contract
@@ -743,23 +744,34 @@ def test_p11_concurrent_agent_runs_stay_in_their_own_workspace(pg, make_ws, monk
     monkeypatch.setattr(api.deps, "get_store", poc.require_store)
     monkeypatch.setattr(api.deps, "get_llm", llm_for_current_workspace)
 
+    # Each workspace run gets its own trusted business identity (Batch 5.3c.2 contract: a workspace store never falls
+    # back to UNIT_NAME), bound in the worker thread next to its workspace context. Fictional names.
+    unit_a, unit_b = "Kestrel Fabrication Works", "Marigold Steel Udyog"
+    unbound_after = {}
+
     def workspace_a():
-        with poc.use_workspace(reg, wa):
+        with poc.use_workspace(reg, wa), bi.bind_business_identity(bi.BusinessIdentity(a.schema, unit_a)):
             s = poc.require_store()
             r1 = whatsapp.run_inbound(s, party_id="s_sharma", owner=False, text="ALPHA message: rate kal bhejunga",
                                       media_id=None, channel=Channel.text)
             r2 = api.deps.process_event(AgentEvent(id=s.new_id("ev"), kind=EventKind.owner_message,
                                                    text="Get Sharma's rate", created_at=datetime.now()))
-            return r1["status"], r2.status
+            result = r1["status"], r2.status
+        unbound_after[wa] = bi.current_identity() is None
+        return result
 
     def workspace_b():
-        with poc.use_workspace(reg, wb):
+        with poc.use_workspace(reg, wb), bi.bind_business_identity(bi.BusinessIdentity(b.schema, unit_b)):
             r = whatsapp.run_inbound(poc.require_store(), party_id="s_sharma", owner=False, text=quote_text,
                                      media_id=None, channel=Channel.text)
-            return (r["status"],)
+            result = (r["status"],)
+        unbound_after[wb] = bi.current_identity() is None
+        return result
 
     out = race(2, lambda i: (workspace_a, workspace_b)[i]())
     assert out == [("done", "waiting_approval"), ("done",)], out
+    # both bindings were released in their own worker threads; none ever reached this thread
+    assert unbound_after == {wa: True, wb: True} and bi.current_identity() is None
 
     # rates staged only in B
     staged_b = [r for r in b.rates_for("MS angle", include_unconfirmed=True) if not r.confirmed_by_owner]
@@ -768,6 +780,10 @@ def test_p11_concurrent_agent_runs_stay_in_their_own_workspace(pg, make_ws, monk
     # approvals only in A
     (pa,) = a.list_approvals("pending")
     assert pa.action == "request_rates" and pa.to_party_id == "s_sharma"
+    # the request names A's own business, never B's (and never the process-wide UNIT_NAME)
+    assert unit_a in pa.preview_text and unit_b not in pa.preview_text
+    env_unit = (os.environ.get("UNIT_NAME") or "").strip()  # api/tests/conftest.py sets it
+    assert env_unit and env_unit not in pa.preview_text
     assert b.list_approvals() == []
     # runs, steps and owner notes stay where they ran
     assert len(a.list_runs()) == 2 and len(b.list_runs()) == 1

@@ -27,14 +27,19 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
+import fastapi.dependencies.utils
+import fastapi.routing
 import httpx
 import pytest
+import starlette.background
+import starlette.concurrency
 from fastapi import BackgroundTasks, FastAPI
 from fastapi.concurrency import run_in_threadpool
 from fastapi.testclient import TestClient
@@ -54,6 +59,82 @@ from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus,
 
 pytestmark = pytest.mark.skipif(not (__import__("os").environ.get(poc.ENV_VAR) or "").strip(),
                                 reason="opt-in: needs TEST_POSTGRES_URL (and TEST_PGBOUNCER_ENABLED=1 for pooled)")
+
+# ================================================================ worker accounting for cleanup (Batch 5.3c.4)
+# Two kinds of work can touch a runtime engine after the request that started it has gone (a NATIVE cancellation,
+# e.g. asyncio.wait_for timing out, unwinds the request but not its worker thread):
+#   * workspace RESOLUTION (production): counted by HostedRuntime itself; each runtime built here is registered as a
+#     busy probe (its drain) and released only after a confirmed close (workspace_poc.release_hosted_runtime);
+#   * ROUTE work (sync routes, dependencies, serialisation, background tasks, this module's run_in_threadpool calls
+#     and the dedicated executor): counted by _REQUEST_OPS, a busy probe for the whole module. The production routes
+#     are not changed; FastAPI/Starlette's own run_in_threadpool references are wrapped for this module only.
+# workspace_poc.quiesce_workers includes both probes, so tracked drops (PooledTracker) refuse while either is busy,
+# and the environments' runtime engines are wrapped by guard_engine_disposal so they are not disposed under them
+# either (a refusal RAISES poc.DisposalRefused: never mistaken for a disposal). A probe that is still busy at the end
+# stays registered: the cleanup that follows is deferred, not forced. Deferred or failed runtime releases and
+# unresolved disposals are recorded separately (poc.unresolved_releases / unresolved_disposals) and audited at the end.
+# Requests can start only during a test (_request_window seals _REQUEST_OPS between tests and during module cleanup).
+RELEASE_S = 60.0  # bounded wait for in-flight work before a fixture gives up and defers cleanup
+_REQUEST_OPS = poc.OperationTracker("i53c4-request-workers")
+_THREADPOOL_USERS = (fastapi.routing, fastapi.dependencies.utils, starlette.background, sys.modules[__name__])
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _tracked_request_workers():
+    """Module-scoped and autouse, so it is set up before (and torn down after) the module's environment fixtures:
+    the probe is registered, the wrappers installed and the tracker SEALED during their cleanup (no request can start
+    then). The wrappers are removed only once nothing tracked is running: while an operation is still running they
+    stay installed (they only count) and the probe stays registered, so nothing late escapes accounting."""
+    token = poc.register_busy_probe(_REQUEST_OPS.name, _REQUEST_OPS.wait_idle)
+    mp = pytest.MonkeyPatch()
+    tracked = _REQUEST_OPS.threadpool(starlette.concurrency.run_in_threadpool)
+    for mod in _THREADPOOL_USERS:
+        mp.setattr(mod, "run_in_threadpool", tracked)
+    _REQUEST_OPS.seal()
+    yield _REQUEST_OPS
+    _REQUEST_OPS.seal()
+    left = _REQUEST_OPS.wait_idle(RELEASE_S)
+    if left == 0:
+        mp.undo()
+        poc.unregister_busy_probe(token)
+    assert left == 0, (f"cleanup deferred: {left} request worker operation(s) still running (tracked wrappers and "
+                       "probe kept)")
+    assert poc.unresolved_releases() == {} and poc.unresolved_disposals() == [], "unresolved cleanup left behind"
+
+
+@pytest.fixture(autouse=True)
+def _request_window(request):
+    """Every direct or pooled environment a test uses gets the disposal guard (whether or not the test reaches _pair),
+    and requests may start only DURING a test. Function-scoped autouse fixtures are torn down after the test's own
+    fixtures (hosted, probe), so the tracker is sealed once they have released their runtimes; the environment's
+    destructive cleanup (module teardown) therefore always runs sealed."""
+    for name in ("pg", "direct_env", "pooled_env"):
+        if name in request.fixturenames:
+            got = request.getfixturevalue(name)
+            _guard_env(getattr(got, "env", got))
+    _REQUEST_OPS.unseal()
+    try:
+        yield
+    finally:
+        _REQUEST_OPS.seal()
+
+
+def _guard_env(env) -> None:
+    """The environment's runtime engines are never disposed while a registered thread or busy probe is active: the
+    disposal raises poc.DisposalRefused, which also stops the environment fixture's own cleanup sequence."""
+    poc.guard_engine_disposal({f"{env.kind}:{name}": e for name, e in env.runtimes.items()})
+
+
+def _register(runtime: wc.HostedRuntime, name: str) -> int:
+    return poc.register_busy_probe(name, runtime.drain)  # counts in-flight resolutions only
+
+
+def _release(token: int, runtime: wc.HostedRuntime) -> None:
+    outcome = poc.release_hosted_runtime(token, runtime, RELEASE_S)
+    if not outcome:
+        pytest.fail(f"hosted runtime not released ({outcome.status}: {outcome.in_flight} in flight "
+                    f"{outcome.error}); recorded in unresolved_releases(), the probe stays registered and the "
+                    "environment will not drop or dispose under work that is still running")
 
 TODAY = date(2026, 12, 5)  # scoped to these tests: seed rates s_sharma/s_far/s_jindal valid, s_gupta stale
 OWNER = {"A": "910000001111", "B": "910000002222"}
@@ -189,6 +270,7 @@ def _provision(pg_, *, seed=True) -> WorkspaceSchema:
 def _pair(pg_) -> SimpleNamespace:
     """Two complete workspaces (A, B) and one deliberately EMPTY schema, per environment (direct and pooled have
     different restricted roles, so different grants). Pooled runtimes share the pooled environment's workspaces."""
+    _guard_env(pg_.env)
     key = id(pg_.env)
     got = _PAIRS.get(key)
     if got is not None and got.env is pg_.env:
@@ -328,6 +410,7 @@ def hosted(pg, monkeypatch):
     membership = TokenMembership(TOKENS)
     resolver = wc.SqlStoreResolver(pg.runtime)
     runtime = wc.HostedRuntime(membership=membership, directory=directory, stores=resolver)
+    token = _register(runtime, "i53c4-app-runtime")
     wc.activate_hosted(main.app, runtime)
     try:
         with Audit(pg.runtime) as audit:
@@ -335,7 +418,8 @@ def hosted(pg, monkeypatch):
                                   audit=audit, client=TestClient(main.app, raise_server_exceptions=False))
     finally:
         wc.deactivate_hosted(main.app)
-        runtime.close()
+        _release(token, runtime)
+    assert _REQUEST_OPS.wait_idle(RELEASE_S) == 0, "a route worker was still running (cleanup deferred)"
     assert deps._store is None and wc.current_scope() is None
     assert audit.out == 0, "a request left a runtime connection checked out"
 
@@ -655,7 +739,7 @@ def _probe_app(audit: Audit, later: list, worker: ThreadPoolExecutor | None = No
         (wc.bind_to_current_context, a copy of this request's context). The worker thread's own context is never
         modified, so nothing can carry over to the next operation it runs."""
         assert worker is not None, "this probe app was built without a dedicated worker"
-        fut = worker.submit(wc.bind_to_current_context(snapshot_in_request))
+        fut = _REQUEST_OPS.submit(worker, wc.bind_to_current_context(snapshot_in_request))  # counted until it ends
         return await asyncio.wait_for(asyncio.wrap_future(fut), 60)
 
     @app.get("/probe/background")
@@ -695,7 +779,9 @@ def probe(pg, monkeypatch):
     resolver = wc.SqlStoreResolver(pg.runtime)
     runtime = wc.HostedRuntime(membership=TokenMembership(TOKENS), directory=DictDirectory(_records(pair)),
                                stores=resolver)
+    token = _register(runtime, "i53c4-probe-runtime")
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="i53c1-worker")  # exactly ONE thread, ever
+    idle = False
     try:
         with Audit(pg.runtime) as audit:
             app = _probe_app(audit, later, worker)
@@ -708,18 +794,16 @@ def probe(pg, monkeypatch):
                                           client=client, worker=worker)
             finally:
                 wc.deactivate_hosted(app)
-                runtime.close()
+                _release(token, runtime)
     finally:
-        # NOT guaranteed to be bounded: shutdown(wait=True) waits for any outstanding submitted operation.
-        # Connection establishment (connect_timeout), SQLAlchemy pool checkout (pool_timeout) and PgBouncer queueing
-        # (query_wait_timeout) have configured limits, but nothing bounds a database statement once it is executing
-        # (no statement_timeout, no client-side read timeout) or a request as a whole. Cancelling an asynchronous
-        # waiter (asyncio.wait_for, task cancellation) does not stop synchronous database work already running in a
-        # thread. AnyIO's default cancellation shielding can delay cancellation until the worker finishes, but direct
-        # asyncio task cancellation can behave differently. Cancellation alone does not prove worker completion.
-        # Worker tracking (workspace_poc._WORKERS) covers only threads started through workspace_poc; AnyIO worker
-        # threads and this executor are not tracked.
-        worker.shutdown(wait=True)
+        # Bounded (5.3c.4): nothing bounds a database statement once it is executing (no statement_timeout, no
+        # client-side read timeout: Batch 5.8), and cancelling an awaiting task (asyncio.wait_for, task.cancel())
+        # does not stop synchronous work already running in a thread. So the executor is joined only once every
+        # tracked operation (route workers, executor jobs) has ended within RELEASE_S; otherwise it is left to finish
+        # on its own, the module probe stays busy and the environment defers its drops and engine disposal.
+        idle = _REQUEST_OPS.wait_idle(RELEASE_S) == 0
+        worker.shutdown(wait=idle)
+    assert idle, "cleanup deferred: a request worker or executor job was still running"
     assert audit.out == 0 and wc.current_scope() is None
 
 
@@ -847,9 +931,10 @@ def test_i_g_cancellation_after_a_real_read_resets_the_context_and_returns_the_c
     _hosted_env(monkeypatch)
     runtime = wc.HostedRuntime(membership=TokenMembership(TOKENS), directory=DictDirectory(_records(pair)),
                                stores=wc.SqlStoreResolver(pg.runtime))
+    token = _register(runtime, "i53c4-cancel-runtime")
     seen, outcome = [], {}
 
-    async def inner(scope, receive, send):
+    async def inner(scope, receive, send):  # run_in_threadpool here is the module's tracked one (_REQUEST_OPS)
         seen.append((wc.current_scope(), await run_in_threadpool(lambda: deps.get_store().owner_messages())))
         await asyncio.Event().wait()  # never set: only cancellation ends it
 
@@ -873,7 +958,8 @@ def test_i_g_cancellation_after_a_real_read_resets_the_context_and_returns_the_c
         try:
             asyncio.run(run())
         finally:
-            runtime.close()
+            _release(token, runtime)
+    assert _REQUEST_OPS.wait_idle(RELEASE_S) == 0
     (scope_obj, outbox), = seen
     assert outbox == SPEC["A"]["outbox"] and scope_obj.active is False and outcome["after"] is None
     assert audit.out == 0
@@ -893,27 +979,195 @@ def test_i_g_shared_engine_lifecycle_through_the_hosted_lifespan(direct_env, mon
     disposed = []
     for name, e in (("runtime", runtime_e), ("admin", admin_e)):
         event.listen(e, "engine_disposed", lambda _e, n=name: disposed.append(n))
+    # 5.3c.4: hosted_lifespan's close() drains RESOLUTIONS, not route workers. Guarding both engines means SharedEngines
+    # .close() (inside the lifespan, before this test's finally) cannot dispose them while a tracked route operation is
+    # still active: it waits (bounded) and otherwise fails (DisposalRefused -> StorageConfigError, owner "failed").
+    guarded = {"i53c4-lifespan-runtime": runtime_e, "i53c4-lifespan-admin": admin_e}
+    poc.guard_engine_disposal(guarded)
     engines = wsg.SharedEngines(runtime_e, admin_e)
     later: list = []
+    built: list = []
+
+    def build():
+        rt_ = wc.HostedRuntime.build(lambda: engines, membership=TokenMembership(TOKENS),
+                                     directory=DictDirectory(_records(pair)))
+        built.append((rt_, _register(rt_, "i53c4-lifespan-runtime")))
+        return rt_
     with Audit(runtime_e) as audit:
         app = _probe_app(audit, later)
 
         async def go():
-            async with wc.hosted_lifespan(app, lambda: wc.HostedRuntime.build(
-                    lambda: engines, membership=TokenMembership(TOKENS),
-                    directory=DictDirectory(_records(pair)))) as rt:
+            async with wc.hosted_lifespan(app, build) as rt:
                 assert all(v is not admin_e for v in vars(rt._stores).values())
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as cl:
                     return [await cl.get("/probe/sync", headers=HDR[w]) for w in "ABAB"]
+        outcomes = []
         try:
             got = asyncio.run(go())
         finally:
-            engines.close()  # idempotent: a no-op when the lifespan already closed them
+            # the lifespan's close() drained resolutions and (guarded) disposed the engines. Here: confirm quiescence;
+            # release every runtime (a failed owner is recorded, never reported closed); then, only if nothing tracked
+            # is active, close engines the lifespan never closed, and RETRY engines whose disposal was refused.
+            quiet = _REQUEST_OPS.wait_idle(RELEASE_S) == 0
+            outcomes = [poc.release_hosted_runtime(token, rt_, RELEASE_S) for rt_, token in built]
+            quiet = quiet and all(o.in_flight == 0 for o in outcomes) and poc.quiesce_workers(RELEASE_S) == 0
+            if quiet:
+                if not engines.closed:
+                    engines.close()
+                for e in guarded.values():
+                    if poc.disposal_unresolved(e):
+                        e.dispose()  # the work has ended: the guard allows it and clears the record
+    assert quiet, "cleanup deferred: hosted work still in flight; the shared engines were left open"
+    assert [o.status for o in outcomes] == [poc.RELEASED], outcomes  # never owner_failed/deferred/outstanding
     for w, r in zip("ABAB", got):
         _check(r.json(), w)
+    assert built and all(rt_.owner_closed for rt_, _t in built)
     assert disposed == ["runtime", "admin"] and audit.out == 0 and wc.active_runtime(app) is None
+    assert not any(poc.disposal_unresolved(e) for e in guarded.values())
     assert direct_env.runtimes["main"].pool.checkedout() == 0  # the environment's engine was only borrowed elsewhere
+
+
+# ================================================================ G2: native cancellation during REAL resolution (5.3c.4)
+GATE_S = 60.0  # every gate and handshake below is bounded by this, and released in a finally
+
+
+class _CatalogueGate:
+    """Holds the PRODUCTION resolution inside the database: SqlStoreResolver(verify=gate.verify) runs the production
+    verify_workspace_complete, and the first statement it executes on `engine` (after it has executed: the connection
+    is checked out and the transaction is open on the server) signals `in_db` and waits, bounded, for `release`.
+    Only the resolution thread that entered verify() is held; nothing else on the engine is affected."""
+
+    def __init__(self, engine):
+        self.engine, self.in_db, self.release = engine, threading.Event(), threading.Event()
+        self.armed, self.timed_out, self._local = True, False, threading.local()
+        event.listen(engine, "after_cursor_execute", self._after)
+
+    def verify(self, engine, workspace):
+        self._local.inside = True
+        try:
+            return wc.verify_workspace_complete(engine, workspace)  # production catalogue inspection
+        finally:
+            self._local.inside = False
+
+    def _after(self, *_args):
+        if self.armed and getattr(self._local, "inside", False):
+            self.armed = False
+            self.in_db.set()
+            if not self.release.wait(GATE_S):
+                self.timed_out = True  # the operation then simply continues: the test fails, nothing hangs
+
+    def detach(self):
+        if event.contains(self.engine, "after_cursor_execute", self._after):
+            event.remove(self.engine, "after_cursor_execute", self._after)
+
+
+def _idle_in_transaction(pg_) -> int:
+    with pg_.engine.connect() as c:  # the bootstrap DIRECT engine, read-only
+        return c.execute(_IDLE_IN_TX, {"d": poc.ALLOWED_DATABASE}).scalar()
+
+
+@pytest.mark.parametrize("pg", ["direct", "single"], indirect=True)
+def test_i_g2_native_cancellation_during_real_resolution_is_drained_before_any_cleanup(pg, monkeypatch):
+    """Production middleware + HostedRuntime + SqlStoreResolver + verify_workspace_complete on a DEDICATED runtime
+    engine (direct: the restricted role; single: the one-backend PgBouncer alias). The resolution is held INSIDE the
+    database (statement executed, transaction open), then the request is cancelled natively. Required: the request
+    unwinds, the resolution stays counted, nothing is dropped or disposed under it; once released the late catalogue
+    read completes, its connection returns, no session is left idle in a transaction, the produced scope is closed
+    by its one owner, later requests see only their own workspace, and cleanup succeeds after confirmed quiescence."""
+    pair = _pair(pg)
+    _hosted_env(monkeypatch)
+    env = pg.env
+    if pg.kind == "direct":  # CONNECTION LIMIT 4: the module's runtime holds at most 3, this engine 1
+        engine = env.new_runtime_engine(pool_size=1, max_overflow=0, pool_timeout=20)
+    else:
+        engine = env.new_runtime_engine("udyog_poc_single", pool_size=1, max_overflow=0, pool_timeout=20)
+    poc.guard_engine_disposal({"i53c4-dedicated": engine})
+    disposed: list = []
+    event.listen(engine, "engine_disposed", lambda _e: disposed.append("dedicated"))
+    gate = _CatalogueGate(engine)
+    runtime = wc.HostedRuntime(membership=TokenMembership(TOKENS), directory=DictDirectory(_records(pair)),
+                               stores=wc.SqlStoreResolver(engine, verify=gate.verify))
+    produced: list = []
+    real_open = runtime.open_scope
+    runtime.open_scope = lambda request: produced.append(real_open(request)) or produced[-1]  # production, observed
+    token = _register(runtime, "i53c4-g2-runtime")
+    scratch = pg.tracker.new_schema()  # tracked; created empty on the bootstrap engine; dropped by THIS test
+    with pg.engine.begin() as c:
+        c.execute(text(f"CREATE SCHEMA {poc.quote_ident(scratch)}"))
+    ran, seen, out = [], [], {}
+
+    async def cancelled_app(scope, receive, send):
+        ran.append(1)
+
+    async def reading_app(scope, receive, send):
+        s = wc.require_scope()
+        seen.append((s.workspace_id, await run_in_threadpool(lambda: deps.get_store().owner_messages())))
+
+    holder = SimpleNamespace(state=SimpleNamespace())
+    wc.activate_hosted(holder, runtime)
+
+    def http(tok):
+        return {"type": "http", "method": "GET", "path": "/probe/sync", "app": holder,
+                "headers": [(b"authorization", b"Bearer " + tok)]}
+
+    async def cancel_inside_the_database():
+        mw = wc.WorkspaceContextMiddleware(cancelled_app, routes=PROBE_ROUTES)
+        task = asyncio.create_task(mw(http(b"token-a"), None, None))
+        assert await asyncio.to_thread(gate.in_db.wait, GATE_S), "the resolution never reached the database"
+        out["checked_out"] = engine.pool.checkedout()
+        out["idle_in_tx_while_held"] = _idle_in_transaction(pg)
+        out["in_flight_held"] = runtime.in_flight()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        out["context_after_cancel"] = wc.current_scope()
+        out["in_flight_after_cancel"] = runtime.in_flight()
+
+    async def later_requests():
+        mw = wc.WorkspaceContextMiddleware(reading_app, routes=PROBE_ROUTES)
+        for tok in (b"token-a", b"token-b", b"token-a"):
+            await mw(http(tok), None, None)
+            assert wc.current_scope() is None
+
+    pool_before = engine.pool
+    try:
+        with Audit(engine) as audit:
+            asyncio.run(cancel_inside_the_database())
+            # the request is gone; the resolution is still inside the database: NOT terminated, still counted
+            assert out["checked_out"] == 1 and out["idle_in_tx_while_held"] >= 1  # really inside the database
+            assert out["in_flight_held"] == 1 and out["context_after_cancel"] is None
+            assert out["in_flight_after_cancel"] == 1 and runtime.in_flight() == 1 and produced == []
+            assert poc.quiesce_workers(0.2) >= 1 and "i53c4-g2-runtime" in poc.busy_probes()
+            monkeypatch.setattr(pg.tracker, "quiesce_timeout", 0.2)
+            with pytest.raises(poc.RefusedCleanup):  # no destructive schema cleanup under it
+                pg.tracker.drop_schema(scratch)
+            monkeypatch.setattr(poc, "DISPOSAL_QUIESCE_S", 0.2)
+            with pytest.raises(poc.DisposalRefused):  # intentional negative control: refused, never "disposed"
+                engine.dispose()  # no engine disposal under it either
+            assert engine.pool is pool_before and disposed == [] and poc.disposal_unresolved(engine)
+            gate.release.set()
+            assert runtime.drain(GATE_S) == 0  # the late catalogue read completed and the resolution ended
+            # the worker then hands the scope it produced to its one owner (itself: the request has gone) and closes it
+            assert poc.wait_until(lambda: len(produced) == 1 and not produced[0].active, GATE_S, interval=0.01)
+            assert produced[0].workspace_id == "wsA" and not gate.timed_out and ran == []
+            assert engine.pool.checkedout() == 0 and audit.out == 0 and _idle_in_transaction(pg) == 0
+            asyncio.run(later_requests())  # the same runtime, after the abandoned resolution: no leakage
+            assert seen == [("wsA", SPEC["A"]["outbox"]), ("wsB", SPEC["B"]["outbox"]), ("wsA", SPEC["A"]["outbox"])]
+            assert all(not s.active for s in produced) and audit.out == 0
+    finally:
+        gate.release.set()
+        gate.detach()
+        wc.deactivate_hosted(holder)
+        released = poc.release_hosted_runtime(token, runtime, RELEASE_S)  # keeps the probe registered if not
+        quiet = (released and _REQUEST_OPS.wait_idle(RELEASE_S) == 0
+                 and poc.quiesce_workers(RELEASE_S) == 0)  # confirmed quiescence, or nothing is disposed or dropped
+        if quiet:
+            engine.dispose()  # the retry: the work has ended, the guard allows it and clears the refusal record
+    assert quiet, f"cleanup deferred: {released.status} (the resolution or a request worker was still running)"
+    assert not poc.disposal_unresolved(engine)  # until then, tracked drops would have refused
+    pg.tracker.drop_schema(scratch)  # destructive cleanup now succeeds
+    assert disposed == ["dedicated"] and _idle_in_transaction(pg) == 0
 
 
 # ================================================================ H: driver, statements, backends; LAST
@@ -938,7 +1192,9 @@ def test_i_zz_direct_runtime_audit_after_the_module(direct_env):
     assert rt.pool.checkedout() == 0
     with direct_env.probe.connect() as c:
         assert c.execute(_IDLE_IN_TX, {"d": poc.ALLOWED_DATABASE}).scalar() == 0
-    assert not poc.live_workers()
+    assert not poc.live_workers() and poc.busy_probes() == []
+    assert poc.registered_probe_names() == [_REQUEST_OPS.name]  # every hosted runtime of the module was released
+    assert poc.unresolved_releases() == {} and poc.unresolved_disposals() == []  # nothing deferred or failed
 
 
 def test_i_zz_pooled_audit_and_backend_hygiene_after_the_module(pooled_env):
@@ -955,4 +1211,6 @@ def test_i_zz_pooled_audit_and_backend_hygiene_after_the_module(pooled_env):
                                     expected_backends=poc.ALIAS_POOL_SIZE[alias]) == [], alias
     with pooled_env.probe.connect() as c:
         assert c.execute(_IDLE_IN_TX, {"d": poc.ALLOWED_DATABASE}).scalar() == 0
-    assert not poc.live_workers()
+    assert not poc.live_workers() and poc.busy_probes() == []
+    assert poc.registered_probe_names() == [_REQUEST_OPS.name]
+    assert poc.unresolved_releases() == {} and poc.unresolved_disposals() == []
