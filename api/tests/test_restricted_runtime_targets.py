@@ -534,11 +534,25 @@ def test_rt_the_tool_refuses_a_terminal_and_prints_nothing_there(tmp_path):
     assert out.getvalue() == "" and "terminal" in err.getvalue() and DUMMY not in err.getvalue()
 
 
-@pytest.mark.parametrize("args_kind", ["admin role", "unknown role", "no args", "extra arg"])
+def test_rt_the_allowlist_is_exactly_the_three_non_administrator_roles():
+    assert tool.ALLOWED_ROLES == ("udyog_rt_runtime", "udyog_rt_stats", "udyog_legacy_app")
+    assert not [r for r in tool.ALLOWED_ROLES if "admin" in r]
+
+
+def test_rt_the_tool_writes_the_legacy_application_roles_script(tmp_path):
+    out, err = Pipe(), io.StringIO()
+    assert tool.main([_write(tmp_path, DUMMY.encode() + b"\n"), "udyog_legacy_app"], out, err) == 0
+    alter = [ln for ln in out.getvalue().splitlines() if ln.startswith("ALTER ROLE")]
+    assert err.getvalue() == "" and DUMMY not in out.getvalue() and len(alter) == 1
+    m = re.fullmatch(r"ALTER ROLE udyog_legacy_app PASSWORD '(.+)';", alter[0])
+    assert m and tool.VERIFIER_RE.fullmatch(m.group(1))
+
+
+@pytest.mark.parametrize("args_kind", ["admin role", "legacy admin role", "unknown role", "no args", "extra arg"])
 def test_rt_the_tool_refuses_roles_outside_the_allowlist_and_bad_usage(tmp_path, args_kind):
     f = _write(tmp_path, DUMMY.encode())
-    args = {"admin role": [f, "udyog_rt_admin"], "unknown role": [f, "postgres"], "no args": [],
-            "extra arg": [f, "udyog_rt_runtime", "x"]}[args_kind]
+    args = {"admin role": [f, "udyog_rt_admin"], "legacy admin role": [f, "udyog_legacy_admin"],
+            "unknown role": [f, "postgres"], "no args": [], "extra arg": [f, "udyog_rt_runtime", "x"]}[args_kind]
     out, err = Pipe(), io.StringIO()
     assert tool.main(args, out, err) == 2
     assert out.getvalue() == "" and DUMMY not in err.getvalue()
@@ -580,6 +594,10 @@ def test_rt_the_tool_runs_isolated_as_the_runbook_invokes_it(tmp_path):
     bad = subprocess.run([sys.executable, "-I", str(Path(tool.__file__)), f, "udyog_rt_admin"], capture_output=True,
                          text=True, timeout=60)
     assert bad.returncode == 2 and bad.stdout == "" and "Traceback" not in bad.stderr
+    legacy = subprocess.run([sys.executable, "-I", str(Path(tool.__file__)), f, "udyog_legacy_app"],
+                            capture_output=True, text=True, timeout=60)
+    assert legacy.returncode == 0 and legacy.stderr == "" and DUMMY not in legacy.stdout
+    assert legacy.stdout.count("ALTER ROLE udyog_legacy_app PASSWORD 'SCRAM-SHA-256$4096:") == 1
 
 
 # ================================================================ role-switch watch and login classification

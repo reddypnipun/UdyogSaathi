@@ -31,7 +31,8 @@ import secrets
 import sys
 from pathlib import Path
 
-ALLOWED_ROLES = ("udyog_rt_runtime", "udyog_rt_stats")  # never the bootstrap administrator
+# Never a bootstrap administrator. udyog_legacy_app: the Batch 5.3c.3b legacy-compatibility application role.
+ALLOWED_ROLES = ("udyog_rt_runtime", "udyog_rt_stats", "udyog_legacy_app")
 ITERATIONS = 4096
 SALT_BYTES = 16
 PASSWORD_RE = re.compile(r"[0-9a-f]{64}")
