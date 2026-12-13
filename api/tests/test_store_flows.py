@@ -22,6 +22,7 @@ import api.main
 from agent import guardrails
 from agent.llm import FakeLLM
 from api import approvals, whatsapp
+from api.tests import business_clock as bc
 from shared.models import (AgentEvent, ApprovalRequest, ApprovalStatus, Basis, Channel, EventKind, GstMode,
                            QuoteDraft, RawInput, Rate, StepType, Unit)
 import os as _os  # noqa: E402
@@ -490,18 +491,25 @@ def test_enquiry_is_costed_by_the_engine_and_the_quote_goes_out_after_approval(a
     from agent.tools.math_tools import find_recipe
     from engine import cost_enquiry
     s = app.store
+    # One business timeline (the seed rates are fresh on this day): the enquiry is created through POST /enquiries at
+    # bc.NOW (api.main's clock; its own enquiry_created event carries the same moment), costed and drafted on that
+    # day, and the owner's decision re-costs and checks expiry on that day too (approvals._today, api.main._today).
+    day = bc.BUSINESS_DAY
+    bc.pin_decision_day(monkeypatch, day)
+    enquiry_clock = bc.pin_module_clock(monkeypatch, "api.main")
     script(monkeypatch, [])  # the run POST /enquiries starts: the model just ends it
     eid = client.post("/enquiries", json={"buyer_id": "b_auto", "product": "steel bracket", "qty": 500,
                                           "place": "Pune", "freight_payer": "buyer",
                                           "buyer_price": "120"}).json()["enquiry_id"]
-    day = date(2026, 12, 4)  # the seed rates are fresh on this day
+    bc.assert_clock_used(enquiry_clock, "POST /enquiries")
+    assert app.peer().get_enquiry(eid).created_at == bc.NOW
     suggested = lambda: str(next(p.price for p in s.get_result(eid).price_points  # noqa: E731
                                  if p.name == "suggested"))
     script(monkeypatch, [{"tool": "cost_enquiry", "input": {"enquiry_id": eid}},
                          {"tool": "notify_owner", "input": {"text": "Enquiry costed. Drafting the quote."}},
                          {"tool": "draft_quote", "input": {"enquiry_id": eid, "price_per_piece": suggested}}])
     run = api.deps.process_event(AgentEvent(id=s.new_id("ev"), kind=EventKind.enquiry_created, enquiry_id=eid,
-                                            created_at=datetime.combine(day, datetime.min.time())))
+                                            created_at=bc.NOW))
     assert run.status == "waiting_approval"
 
     peer = app.peer()

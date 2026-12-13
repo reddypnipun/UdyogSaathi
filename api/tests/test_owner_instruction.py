@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import threading
 import uuid
-from datetime import datetime
 from decimal import Decimal as D
 
 import httpx
@@ -19,6 +18,7 @@ import api.deps
 import api.main
 from agent.llm import FakeLLM
 from api import assisted, manual, whatsapp
+from api.tests import business_clock as bc
 from shared.models import (AgentEvent, Channel, Enquiry, EventKind, Party, PartyType, StepType)
 
 OWNER = "910000000099"  # fake demo number
@@ -95,13 +95,26 @@ def instruct(text, request_id=None, **extra):
     return client.post("/owner/instruction", json={"text": text, "request_id": request_id or rid(), **extra})
 
 
+@pytest.fixture
+def business_day(monkeypatch):
+    """The quote cases cost the seed rate book, whose validity dates are fixed: the enquiry, its costing event and the
+    owner's instruction all happen on bc.BUSINESS_DAY (Sharma, Raipur Ispat and Jindal fresh, Gupta stale on purpose).
+    The instruction goes through whatsapp.run_inbound, so api.whatsapp's clock is pinned: its RawInput and AgentEvent
+    carry the same moment, bc.NOW."""
+    inbound = bc.pin_module_clock(monkeypatch, "api.whatsapp")
+    yield
+    bc.assert_clock_used(inbound, "the owner instruction")
+
+
 def costed_enquiry(s, monkeypatch):
+    """An enquiry costed on the business day (callers use the business_day fixture)."""
     eid = s.add_enquiry(Enquiry(id=s.new_id("enq"), buyer_id="b_auto", product="steel bracket", qty=500,
-                                place="Pune", freight_payer="buyer", buyer_price=D("120"), created_at=datetime.now()))
+                                place="Pune", freight_payer="buyer", buyer_price=D("120"), created_at=bc.NOW))
     script(monkeypatch, [{"tool": "cost_enquiry", "input": {"enquiry_id": eid}}, {"text": "costed"}])
     api.deps.process_event(AgentEvent(id=s.new_id("ev"), kind=EventKind.enquiry_created, enquiry_id=eid,
-                                      created_at=datetime.now()))
+                                      created_at=bc.NOW))
     assert s.get_result(eid) is not None, "the seed must cost this enquiry today"
+    assert s.get_result(eid).stale_rate_ids == [], "on the business day the best seed rate is fresh"
     return eid
 
 
@@ -230,7 +243,7 @@ def test_a_rate_request_instruction_only_creates_approvals(store, monkeypatch):
     assert [e for e in whatsapp.transport_log() if e["status"] not in ("skipped", "failed")] == []
 
 
-def test_a_price_below_the_walk_away_is_still_refused(store, monkeypatch):
+def test_a_price_below_the_walk_away_is_still_refused(store, monkeypatch, business_day):
     eid = costed_enquiry(store, monkeypatch)
     low = store.get_result(eid).walk_away - D("1")
     script(monkeypatch, [{"tool": "notify_owner", "input": {"text": "Drafting at your price."}},
@@ -243,7 +256,7 @@ def test_a_price_below_the_walk_away_is_still_refused(store, monkeypatch):
     assert res.payload["ok"] is False and "G5" in res.payload["error"]
 
 
-def test_an_owner_price_drafts_a_quote_that_still_needs_approval(store, monkeypatch):
+def test_an_owner_price_drafts_a_quote_that_still_needs_approval(store, monkeypatch, business_day):
     eid = costed_enquiry(store, monkeypatch)
     price = str(next(p.price for p in store.get_result(eid).price_points if p.name == "suggested"))
     script(monkeypatch, [{"tool": "notify_owner", "input": {"text": "Drafting the quote."}},
