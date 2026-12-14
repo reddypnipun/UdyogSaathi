@@ -17,10 +17,10 @@
     {"product": "steel bracket", "material": "MS angle", "kg_per_piece": "0.8", "conversion_cost_per_piece": "32", "confidence": "high"}
   ],
   "rates": [
-    {"party_id": "s_sharma", "material": "MS angle", "rate_per_kg_ex_gst": "84.20", "gst_pct": "18", "basis": "delivered", "quoted_on": "2026-12-01", "valid_until": "2026-12-12", "is_firm": true, "confirmed_by_owner": true},
-    {"party_id": "s_far", "material": "MS angle", "rate_per_kg_ex_gst": "80.00", "gst_pct": "18", "basis": "ex_works", "freight_per_kg": "5.00", "quoted_on": "2026-12-01", "valid_until": "2026-12-12", "is_firm": true, "confirmed_by_owner": true},
+    {"party_id": "s_sharma", "material": "MS angle", "rate_per_kg_ex_gst": "84.20", "gst_pct": "18", "basis": "delivered", "quoted_on": "2026-12-01", "valid_until": "2027-12-31", "is_firm": true, "confirmed_by_owner": true},
+    {"party_id": "s_far", "material": "MS angle", "rate_per_kg_ex_gst": "80.00", "gst_pct": "18", "basis": "ex_works", "freight_per_kg": "5.00", "quoted_on": "2026-12-01", "valid_until": "2027-12-31", "is_firm": true, "confirmed_by_owner": true},
     {"party_id": "s_gupta", "material": "MS angle", "rate_per_kg_ex_gst": "86.00", "gst_pct": "18", "basis": "delivered", "quoted_on": "2026-11-20", "valid_until": "2026-11-27", "is_firm": false, "confirmed_by_owner": true, "_note": "STALE on purpose, for the stale-rate demo"},
-    {"party_id": "s_jindal", "material": "MS angle", "rate_per_kg_ex_gst": "82.50", "gst_pct": "18", "basis": "ex_works", "freight_per_kg": "3.10", "quoted_on": "2026-12-02", "valid_until": "2026-12-09", "is_firm": false, "confirmed_by_owner": true}
+    {"party_id": "s_jindal", "material": "MS angle", "rate_per_kg_ex_gst": "82.50", "gst_pct": "18", "basis": "ex_works", "freight_per_kg": "3.10", "quoted_on": "2026-12-02", "valid_until": "2027-12-31", "is_firm": false, "confirmed_by_owner": true}
   ],
   "freight_rates": [
     {"party_id": "t_a", "route_from": "Mandi Gobindgarh", "route_to": "Ludhiana unit", "trip_rate": "1800", "loading": "100", "unloading": "100", "waiting": "0", "capacity_kg": "1000", "is_verbal": false, "quoted_on": "2026-12-01", "valid_until": "2026-12-31", "confirmed_by_owner": true},
