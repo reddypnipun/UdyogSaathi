@@ -45,6 +45,7 @@ import psycopg
 from sqlalchemy import text
 from sqlalchemy.engine import URL, Engine
 
+import api.authorization_sql as az
 import api.control_plane as cp
 import api.workspace_storage as wsg
 from api.store_sql import WorkspaceSchema, workspace_tables
@@ -385,7 +386,7 @@ SELECT pg_get_userbyid(n.nspowner)::text AS owner, obj_description(n.oid, 'pg_na
 @dataclass
 class SchemaRecord:
     name: str
-    kind: str  # "control" | "workspace"
+    kind: str  # "control" | "authz" | "workspace"
     state: str = "reserved"  # reserved -> marked -> dropped | absent | deferred
     reason: str = ""
     owner: str = ADMIN  # 5.5: the role that must own it (the administrator, or the provisioning role)
@@ -404,6 +405,11 @@ class SchemaTracker:
     def control_created(self, owner: str = ADMIN) -> None:
         """Called right after apply_control_migrations returned "created" (or a test created the schema itself)."""
         self._mark(cp.CONTROL_SCHEMA, "control", owner)
+
+    def authz_created(self, owner: str = OWNER) -> None:
+        """5.7/5.8: the atomic authorization schema (api.authorization_sql), installed by the control-schema owner.
+        It may hold exactly the expected functions and nothing else; dropped after the workspaces, before control."""
+        self._mark(az.AUTHZ_SCHEMA, "authz", owner)
 
     def new_workspace(self) -> WorkspaceSchema:
         ws = WorkspaceSchema.generate()
@@ -457,7 +463,9 @@ class SchemaTracker:
         if quiet:
             rec.state, rec.reason = "deferred", quiet
             return False
-        allowed = CONTROL_RELATIONS if rec.kind == "control" else WORKSPACE_RELATIONS
+        allowed = (CONTROL_RELATIONS if rec.kind == "control" else frozenset() if rec.kind == "authz"
+                   else WORKSPACE_RELATIONS)
+        functions = len(az.FUNCTIONS) if rec.kind == "authz" else 0
         try:
             with self.admin.connect() as c, c.begin():
                 c.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
@@ -468,7 +476,7 @@ class SchemaTracker:
                 if rec.state != "marked" or f["owner"] != rec.owner or f["marker"] != self.marker:
                     rec.state, rec.reason = "deferred", "not verifiably this run's (state, owner or marker)"
                     return False
-                if set(f["relations"]) - allowed or f["functions"] or f["types"]:
+                if set(f["relations"]) - allowed or f["functions"] != functions or f["types"]:
                     rec.state, rec.reason = "deferred", "contains unexpected objects: preserved for review"
                     return False
                 c.execute(text(f"DROP SCHEMA {wsg.quote_identifier(c, name)} CASCADE"))
@@ -483,7 +491,8 @@ class SchemaTracker:
 
     def drop_all(self) -> list[str]:
         failures = []
-        for name in sorted(self.records, key=lambda n: (self.records[n].kind == "control", n)):  # workspaces first
+        order = {"workspace": 0, "authz": 1, "control": 2}  # workspaces first, control last
+        for name in sorted(self.records, key=lambda n: (order[self.records[n].kind], n)):
             if not self.drop(name):
                 failures.append(f"{name}: {self.records[name].reason}")
         return failures

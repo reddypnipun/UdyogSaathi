@@ -27,6 +27,7 @@ import pytest
 from sqlalchemy import insert, select, text
 
 import api.auth as auth
+import api.authorization_sql as az
 import api.control_plane as cp
 import api.workspace_context as wc
 import api.workspace_lifecycle as wl
@@ -91,12 +92,15 @@ _READY: dict = {}
 
 def ready(env) -> None:
     """Once: the control schema created BY THE OWNER ROLE (the production migration, direct), tracked as the owner's,
-    with the control role granted by its owner."""
+    with the control role granted by its owner, and (5.7/5.8 correction) the atomic authorization functions installed
+    by the same non-superuser owner, EXECUTE for the workspace runtime role only."""
     if _READY:
         return
     assert cp.apply_control_migrations(env.owner) == "created"
     env.tracker.control_created(owner=ae.OWNER)
     cp.grant_control_runtime(env.owner, ae.CONTROL)
+    assert az.install_authorization(env.owner, ae.RUNTIME) == "created"
+    env.tracker.authz_created(owner=ae.OWNER)
     _READY["ok"] = True
 
 

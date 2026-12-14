@@ -4,6 +4,9 @@
 
   migrate                                      create / verify the control schema (explicit; never at app startup)
   grant-control-role --role NAME               grant the control-plane runtime role exactly its privileges
+  install-authorization --runtime-role NAME    5.7/5.8: install / restore the atomic-authorization functions
+                                               (udyog_authz, api.authorization_sql) as the NON-superuser
+                                               control-schema owner; EXECUTE for the workspace runtime role only
   check-privileges                             verify the control role's EXACT effective privileges and the workspace
                                                runtime role's exclusion (reads CONTROL_RUNTIME_DATABASE_URL and
                                                WORKSPACE_RUNTIME_DATABASE_URL)
@@ -98,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("migrate")
     g = sub.add_parser("grant-control-role")
     g.add_argument("--role", required=True)
+    z = sub.add_parser("install-authorization")
+    z.add_argument("--runtime-role", required=True, help="the existing workspace runtime role")
     sub.add_parser("check-privileges")
     r = sub.add_parser("register-workspace")
     r.add_argument("--workspace-id", required=True)
@@ -180,6 +185,12 @@ def _dispatch(args, admin_engine_factory, read_password, stdin, out, hasher) -> 
         elif args.command == "grant-control-role":
             grant_control_runtime(engine, args.role)
             print("control role: granted", file=out)
+        elif args.command == "install-authorization":
+            from api.authorization_sql import AuthorizationUnavailable, install_authorization
+            try:
+                print(f"authorization functions: {install_authorization(engine, args.runtime_role)}", file=out)
+            except AuthorizationUnavailable as e:
+                raise CommandRefused(str(e)) from None
         elif args.command == "register-workspace":
             if not is_valid_workspace_id(args.workspace_id):
                 raise CommandRefused("invalid workspace id")

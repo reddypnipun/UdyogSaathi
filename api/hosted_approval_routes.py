@@ -3,7 +3,8 @@
 Hosted only (404 locally: the local routes in api.approvals and api.manual, with their localhost-only manual mode, are
 unchanged and are refused in hosted mode by the route policy). Admission is api.workspace_context.ROUTE_POLICY (deny by
 default; session, CSRF and Origin are checked there); each operation then re-validates its authority INSIDE the
-transaction that commits it (api.consequential.owner_fence). Nothing here sends a message.
+transaction that commits it (api.consequential.authorized_write: one PostgreSQL transaction). Nothing here sends a
+message.
 
   GET  /hosted/approvals/{id}/review        decide   read-only review (+ review_revision when it can be approved)
   POST /hosted/approvals/{id}/decide        decide   {"approved": bool, "expected_review"?: hex64, "note"?: str}
@@ -22,7 +23,7 @@ from fastapi.concurrency import run_in_threadpool
 from api import hosted_approvals as ha, workspace_context as wc
 from api.auth import SessionAuth
 from api.auth_routes import _json_body
-from api.consequential import ConsequentialRefused, clock_of
+from api.consequential import ConcurrentChange, ConsequentialRefused, clock_of
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -41,6 +42,8 @@ def _execute(request: Request, operation):
             return operation(scope, auth.control, clock_of(auth))
     except ha.HostedApprovalRefused as exc:
         raise HTTPException(exc.status, exc.message) from None
+    except ConcurrentChange:
+        raise HTTPException(409, "changed concurrently: review again") from None
     except ConsequentialRefused:
         raise HTTPException(409, "authorization changed or unavailable") from None
     except HTTPException:

@@ -46,19 +46,48 @@ only. If the owner then reports that they sent it, the report is recorded truthf
 | One authorization per approval | database (primary key on the binding) |
 | Audit cannot be edited or deleted by the app's runtime role | database privilege (runtime: SELECT + INSERT on `hosted_audit` only), applied at provisioning and by the v1→v2 migration |
 | Business values, recipient and permission bound and re-checked; G5/G7/G8 and the re-cost run on the decision's own transaction | application code (tested with the real guardrails) |
-| Authority (account, session, membership, role, workspace) still valid when the write commits | application protocol over TWO transactions (see below) |
+| Authority (account, session, membership, role, workspace) still valid when the write commits | ONE PostgreSQL transaction: the `udyog_authz` functions lock it in the write's own transaction (see below) |
 | Trial workspaces never authorize outbound | application code (403) |
 | Delivery | not enforced or verified at all: the owner sends manually |
 
-**Authorization is two transactions, verified, not one atomic transaction.** The authority lives in the control
-schema, the write in the workspace schema, and neither database role may touch the other's tables. The control
-transaction locks the account, session and workspace rows; the workspace transaction runs inside it. Just before and
-just after the workspace COMMIT, the app checks that the *same* control transaction is still open (so its locks were
-held across the commit and every revocation had to wait). If the control connection is lost before the commit, the
-write rolls back (409). If it is lost in the short window around the commit, the write has happened and the response
-is a 409 "authorization changed or unavailable" after a restrictive correction: the decision's authorization is
-invalidated, an attestation is withdrawn, or the link is withheld (never returned). The UI should reload the approval.
+**Authorization and the write are one transaction.** The authority lives in the control schema and the write in the
+workspace schema; the app's workspace role has no privilege on the control schema and gets none. Instead, the first
+statement of every consequential write calls one of two narrow `SECURITY DEFINER` functions in the `udyog_authz`
+schema (`owner_write` for owner actions, `job_write` for agent writes). Running as the control-schema owner, they
+lock the account, session or job, workspace and membership rows `FOR SHARE` and check everything. They return only
+true/false (or a fixed verdict word), never control data. Those locks belong to the write's own transaction, so:
 
+- a revocation (logout, password reset, account status change, membership removal, suspension or retirement, job
+  takeover or cancellation) either committed before the check, and the write is refused (409) with nothing written,
+  or it waits until the write has committed or rolled back;
+- a lost connection ends the whole transaction: locks and uncommitted write go together;
+- there is no second transaction and no "unconfirmed" window on PostgreSQL.
+
+Hardening: owned by the non-superuser control-schema owner, `search_path = pg_catalog, pg_temp`, static SQL only,
+EXECUTE revoked from PUBLIC and granted to the workspace runtime role only, and verified exactly (definition text,
+owner, settings, grants) before the first consequential write. Any drift refuses every consequential write. They are
+a consistency fence for the application, not a boundary against someone holding the runtime role's credentials. The
+older two-transaction fence (with `AuthorizationUnconfirmed` and restrictive compensation) remains only for the
+offline SQLite tests.
+
+**Concurrent business changes.** Decisions and links run at REPEATABLE READ, so the guardrails, the re-cost and the
+review digest read one snapshot:
+
+- a rate, settings or enquiry change committed after that snapshot is ordered after the decision or link, and the
+  next link request re-derives everything and invalidates a changed authorization;
+- a change to a row they lock (the approval, contact, permission or binding) makes them fail with 409 "changed
+  concurrently: review again", never proceed on stale data;
+- a contact edit that races a decision waits for it and then invalidates the new authorization.
+
+What cannot be ordered: a link already shown to the owner cannot be taken back.
+
+**Limits of these guarantees.**
+- REPEATABLE READ gives a consistent snapshot. It is not full serializable isolation.
+- A WhatsApp link already shown to the owner cannot be retracted.
+- Someone who holds the runtime role's credentials is outside the application authorization guarantee.
+- The functions' verification must pass against the final deployment database; local acceptance does not cover it.
+- Accepted for one application instance with NTP-synchronised UTC: leases, sessions and quota periods use the
+  application clock.
 ### Routes (role: owner only, capability DECIDE; permission: CONFIGURE)
 | Route | Body | Answer |
 |---|---|---|
@@ -93,9 +122,19 @@ lost its lease is charged its whole reservation (a call in flight may have happe
 attempt wrote nothing, needs a new reservation, and is limited by `AGENT_MAX_ATTEMPTS`. Budgets are per UTC day: an
 attempt is always settled against the day it reserved in, and a retry reserves in the day it starts. The database
 enforces `reserved + used <= limit` for every budget row. The global budget keeps the reserve
-(`AGENT_PROVIDER_RESERVE_PERCENT`) unspendable. Agent tools that call other services themselves (market price, FX)
-are **not** counted by this quota (an activation prerequisite).
+(`AGENT_PROVIDER_RESERVE_PERCENT`) unspendable.
 
+**Which tools a hosted job may use (fail closed).** A hosted job is offered and may run only the reviewed tools in
+`HOSTED_ALLOWED_TOOLS`. Each one is local (the workspace store, engine maths, the owner outbox, approval requests that
+are never sent) or calls the metered LLM. A tool registered later is neither offered nor run in hosted mode until it
+is reviewed and added. Two capabilities are deliberately **unavailable** in hosted mode, because the quota counts only
+LLM calls and they call other external services:
+
+- live market lookup (`market_price` with its FX rate);
+- voice transcription (`transcribe_voice` with its media download and speech-to-text).
+
+They stay unavailable until a separately approved, metered implementation exists. The hosted MVP has no voice
+support. The `/market` route is not admitted in hosted mode. Local mode is unchanged.
 ### Routes (owner and member: OPERATE; reading: READ)
 | Route | Body | Answer |
 |---|---|---|
@@ -105,15 +144,17 @@ are **not** counted by this quota (an activation prerequisite).
 
 States: `queued → running → succeeded | failed | cancelled | interrupted`. `interrupted` means the worker lost
 its lease (or its write authority could not be confirmed) after the run had started writing. It is never replayed
-automatically; the owner decides. Every agent write uses the same before-and-after commit check as approvals, against
-the job's lease, fencing token, cancellation and the initiator's membership; a stale worker cannot commit after
-another worker took over (it cannot take over while a write is in flight). Claims run oldest first, by admission order. Send the same
+automatically; the owner decides. Every agent write calls `udyog_authz.job_write` in its own transaction. It checks
+the job's lease, fencing token, cancellation, the initiator's account and membership, and the workspace. A stale
+worker cannot commit after another worker took over, and no worker can take over while a write is in flight. Claims run oldest first, by admission order. Send the same
 `idempotency_key` again after a network error: you get the same job. Reusing a key with different text gives 409.
 Other answers: 429 (quota or queue full), 404, 422, 503 (execution not enabled or database unavailable).
 
 ## Operator migrations (offline, by the operator only)
 1. `auth_admin migrate` upgrades the control schema 2 → 3 (adds `agent_jobs`, `quota_budgets` only). Then grant the
-   control runtime role again (`grant_control_runtime`).
+   control runtime role again (`grant_control_runtime`), and run `auth_admin install-authorization --runtime-role
+   <runtime role>` as the control-schema owner (a non-superuser; refused otherwise). It is idempotent and restores
+   the exact versioned definition. Until it verifies, every consequential hosted write is refused.
 2. For each workspace: suspend it, `auth_admin migrate-workspace <id> --runtime-role <runtime role>` (adds the three
    hosted tables only; data untouched; grants the runtime role exactly what a fresh workspace gets, including the
    append-only `hosted_audit`), then reactivate it.

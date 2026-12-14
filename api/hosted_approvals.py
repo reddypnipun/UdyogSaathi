@@ -4,15 +4,18 @@ Nothing here sends anything, calls a provider or opens WhatsApp. The app's part 
 sends the message themselves. Opening the link is not proof of sending, and the owner's "I sent it" is recorded as
 owner_confirmed_sent: an owner report, never a provider-verified delivery (sent_verified is always False).
 
-State machine (one workspace transaction each, every write inside api.consequential.owner_fence):
+State machine (one workspace transaction each, every write inside api.consequential.authorized_write: on
+PostgreSQL the authority check, its row locks and the write are ONE transaction; see api.authorization_sql):
 
   recipient permission   (none) --attest--> active(g=1) --withdraw--> inactive(g+1) --attest--> active(g+1) ...
   approval               pending --decide(approved)--> approved + binding(awaiting_manual_send) + delivery record
                          pending --decide(rejected)--> rejected                           (no binding, ever)
   binding                awaiting_manual_send --link (all checks pass)--> awaiting_manual_send, opened_at set
                          awaiting_manual_send --link (anything changed)--> invalidated  (delivery: refused; terminal)
-                         awaiting_manual_send --withdraw permission-----> invalidated  (delivery: refused; terminal)
+                         awaiting_manual_send --withdraw / contact edit-> invalidated  (delivery: refused)
                          awaiting_manual_send (opened) --manual-sent----> owner_confirmed_sent (terminal)
+                         invalidated AFTER opened     --manual-sent----> owner_confirmed_sent, after_invalidation
+                         (a disclosed link cannot be retracted: the owner's report is recorded truthfully, flagged)
 
 Binding. An approval is decided against a REVIEW REVISION: SHA-256 over the exact workspace, approval, action and args,
 message text, recipient party, canonical phone, contact revision, recipient-permission generation and the business
@@ -28,6 +31,13 @@ outbound authorization (no attestation, no approval, no link), whatever number a
 
 Guardrails. The existing read-only checks (api.approvals._refusal: quote expiry, G5/G7/G8, the current recost) run on
 the decision transaction's own connection, so they see exactly the rows the decision commits against.
+
+Consistency (decision and link). Both run at REPEATABLE READ: the guardrails, the re-cost and the digest read ONE
+snapshot. A concurrent rate / settings / enquiry change committed after that snapshot is ordered AFTER the decision or
+link (it was not visible to it; that order is a valid serial order because the change reads nothing the decision
+or link writes); a link re-derives everything at its own snapshot, so a change committed before it is caught
+there (the binding is invalidated). A concurrent update to a row they lock makes them fail (409: retry), never
+proceed on stale data. What cannot be ordered: a link already returned to the owner cannot be retracted.
 
 Locks. Every workspace transaction here takes row locks in ONE order: approval -> party -> permission -> binding
 (a path that skips a level keeps the order of the rest). The genuine PostgreSQL race between a withdrawal (party ->
@@ -50,7 +60,7 @@ from sqlalchemy import and_, insert, select, update
 
 from api import approvals, contact_management as cm, workspace_context as wc
 from api import control_plane as cp
-from api.consequential import AuthorizationUnconfirmed, fenced_write, owner_fence
+from api.consequential import AuthorizationUnconfirmed, authorized_write
 from api.store_sql import (SqlStore, approval_deliveries, approvals as approval_rows,
                            hosted_approval_bindings as bindings, hosted_audit, hosted_contact_permissions as permissions,
                            parties)
@@ -231,8 +241,7 @@ def set_permission(scope, control, party_id: str, *, attest: bool, expected_revi
 
 
 def _set_permission(scope, control, store, party_id, attest, expected_revision, clock) -> dict:
-    with owner_fence(control, scope, capability=wc.CONFIGURE, clock=clock) as fence, \
-            fenced_write(fence, store) as conn:
+    with authorized_write(control, scope, store, capability=wc.CONFIGURE, clock=clock) as conn:
         party = _party(conn, party_id, lock=True)
         if party is None:
             raise HostedApprovalRefused(404, "contact not found")
@@ -343,8 +352,10 @@ def decide(scope, control, approval_id: str, *, approved: bool, expected_review:
 
 
 def _decide(scope, control, store, approval_id, approved, expected_review, note, clock) -> ApprovalRequest:
-    with owner_fence(control, scope, capability=wc.DECIDE, clock=clock) as fence, \
-            fenced_write(fence, store) as conn:
+    # REPEATABLE READ: the guardrails, the re-cost and the bound digest read ONE snapshot (no torn read across a
+    # concurrent rate / settings / enquiry change); a concurrent change to a row this locks fails it (409, retry).
+    with authorized_write(control, scope, store, capability=wc.DECIDE, clock=clock, isolation="REPEATABLE READ") \
+            as conn:
         approval = _approval(conn, approval_id, lock=True)  # serialises every decision on this approval
         if approval.status != ApprovalStatus.pending:
             raise HostedApprovalRefused(409, "approval already decided")
@@ -393,8 +404,8 @@ def whatsapp_link(scope, control, approval_id: str, clock=None) -> dict:
 
 def _whatsapp_link(scope, control, store, approval_id, clock) -> dict:
     stale = False
-    with owner_fence(control, scope, capability=wc.DECIDE, clock=clock) as fence, \
-            fenced_write(fence, store) as conn:
+    with authorized_write(control, scope, store, capability=wc.DECIDE, clock=clock, isolation="REPEATABLE READ") \
+            as conn:
         approval = _approval(conn, approval_id, lock=True)
         if approval.status != ApprovalStatus.approved:
             raise HostedApprovalRefused(409, "manual delivery unavailable")
@@ -428,8 +439,7 @@ def owner_confirmed_sent(scope, control, approval_id: str, clock=None) -> dict:
     of the same confirmation answers the same outcome (idempotent); anything else is refused."""
     store = _store(scope)
     clock = clock or cp.utc_now
-    with owner_fence(control, scope, capability=wc.DECIDE, clock=clock) as fence, \
-            fenced_write(fence, store) as conn:
+    with authorized_write(control, scope, store, capability=wc.DECIDE, clock=clock) as conn:
         approval = _approval(conn, approval_id, lock=True)
         binding = conn.execute(select(bindings).where(bindings.c.approval_id == approval.id)
                                .with_for_update()).first()

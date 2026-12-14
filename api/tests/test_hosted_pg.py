@@ -12,6 +12,9 @@ control and runtime roles (directly and through PgBouncer in transaction mode). 
   X  execution: concurrent admissions and quota hard limits, duplicate requests, concurrent claims, expired leases and
      stale-worker writes under a held fence, restart recovery, settlement and cancellation, revocation mid-run,
      HTTP end to end with cross-workspace isolation, worker cleanup
+  Z  atomic authorization (udyog_authz SECURITY DEFINER functions, one transaction): privileges, misuse and tamper
+     detection, revocation in both directions at both isolation levels, connection loss, stale vs replacement worker,
+     concurrent business-value changes, hosted external-tool refusal end to end
 """
 from __future__ import annotations
 
@@ -602,14 +605,19 @@ def test_x7_worker_threads_and_runtime_close_leave_nothing_running(quiet_jobs, e
 _IDLE_CONTROL = text("SELECT pid FROM pg_stat_activity WHERE usename = :r AND state LIKE 'idle in transaction%'")
 
 
-def _kill_idle_control(env) -> int:
-    """Terminate the control role's idle-in-transaction backend(s): the fence's control transaction (directly, or the
-    PgBouncer server connection behind it). Its row locks vanish with it."""
+def _kill_idle(env, role) -> int:
+    """Terminate `role`'s idle-in-transaction backend(s) (directly, or the PgBouncer server connection behind it).
+    Its row locks and its uncommitted work vanish with it."""
     with env.admin.connect() as c:
-        pids = c.execute(_IDLE_CONTROL, {"r": ae.CONTROL}).scalars().all()
+        pids = c.execute(_IDLE_CONTROL, {"r": role}).scalars().all()
         for pid in pids:
             c.execute(text("SELECT pg_terminate_backend(:p)"), {"p": pid})
     return len(pids)
+
+
+def _kill_idle_control(env) -> int:
+    """The control role's: the two-transaction fence's control transaction."""
+    return _kill_idle(env, ae.CONTROL)
 
 
 @pytest.mark.parametrize("pattern", ["unverified_two_transactions", "fenced_write"])
@@ -654,7 +662,9 @@ def test_k1_a_lost_control_connection_lets_a_revocation_win_and_only_fenced_writ
         assert rows == [(1,)]  # the defect: committed after the suspension had committed
 
 
-def test_k2_a_lost_job_fence_rolls_the_agent_write_back_and_the_attempt_stops(quiet_jobs, env):
+def test_k2_a_lost_job_write_connection_rolls_the_agent_write_back_and_the_attempt_stops(quiet_jobs, env):
+    """Atomic path: the job's authority locks live in the workspace transaction itself (udyog_authz.job_write), so
+    the connection to kill is the RUNTIME's: the locks and the uncommitted write go together."""
     wid, uid, _ = provision(env)
     jobs = repo(env)
     jobs.admit(workspace_id=wid, workspace_kind="business", user_id=uid, idempotency_key="key-k2-0001", text_="x")
@@ -678,7 +688,7 @@ def test_k2_a_lost_job_fence_rolls_the_agent_write_back_and_the_attempt_stops(qu
     t = poc.start_worker(write, name="hosted-k2")
     try:
         assert reached.wait(30)
-        assert _kill_idle_control(env) >= 1
+        assert _kill_idle(env, ae.RUNTIME) >= 1
     finally:
         release.set()
         t.join(30)
@@ -767,3 +777,387 @@ def test_k5_hosted_audit_is_append_only_by_privilege_after_provisioning_and_afte
                     c.execute(text(stmt))
                 assert "permission denied" in str(e.value).lower(), stmt
     adopt_all(env)
+
+# ================================================================ Z: atomic authorization (the architectural correction)
+from api import authorization_sql as az  # noqa: E402
+from api.consequential import ConcurrentChange, authorized_write  # noqa: E402
+
+_SQLSTATE = lambda e: getattr(getattr(e, "orig", None), "sqlstate", None)  # noqa: E731
+_OW_SIG = f"{az.AUTHZ_SCHEMA}.owner_write({az.OWNER_WRITE_ARGS_TYPES})"
+
+
+def _probe(conn, actor, event, subject):
+    conn.execute(hosted_audit.insert().values(at=datetime.now(timezone.utc), actor=actor, event=event,
+                                              subject=subject, detail={}))
+
+
+def test_z1_privileges_misuse_and_tamper_detection(env, mode):
+    """The functions as installed by the NON-superuser control owner: verified exactly through the runtime role; the
+    runtime role still has no access to the control schema; no other role (PUBLIC, the control login, the leaky
+    group) may execute them; forged identifiers authorize nothing; a superuser installer and any drift are refused."""
+    ready(env)
+    rt = env.engine("runtime", mode)
+    az.verify_authorization(rt)
+    assert az.status(rt).ready
+    cp.verify_control_privileges(env.engine("control", mode), rt)  # the runtime exclusion still holds exactly
+    with env.admin.connect() as c:
+        for role, expected in ((ae.RUNTIME, True), (ae.CONTROL, False), (ae.LEAKY, False), (ae.OWNER, True)):
+            assert c.execute(text("SELECT has_function_privilege(:r, :f, 'EXECUTE')"),
+                             {"r": role, "f": _OW_SIG}).scalar() is expected, role
+        assert c.execute(text("SELECT has_schema_privilege(:r, 'udyog_control', 'USAGE'), "
+                              "has_schema_privilege(:r, :a, 'CREATE')"), {"r": ae.RUNTIME, "a": az.AUTHZ_SCHEMA}).one() \
+            == (False, False)
+        f = c.execute(text("SELECT p.prosecdef, p.proconfig, r.rolsuper, r.rolbypassrls, r.rolname::text "
+                           "FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner JOIN pg_namespace n "
+                           "ON n.oid = p.pronamespace WHERE n.nspname = :a ORDER BY p.proname"),
+                      {"a": az.AUTHZ_SCHEMA}).all()
+        assert [tuple(x) for x in f] == [(True, ["search_path=pg_catalog, pg_temp"], False, False, ae.OWNER)] * 2
+    from sqlalchemy.exc import DBAPIError
+    with rt.connect() as c:
+        for stmt in ("SELECT password_hash FROM udyog_control.users LIMIT 1",
+                     "SELECT session_key FROM udyog_control.sessions LIMIT 1",
+                     f"CREATE FUNCTION {az.AUTHZ_SCHEMA}.x() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                     f"CREATE OR REPLACE FUNCTION {az.AUTHZ_SCHEMA}.owner_write({az.OWNER_WRITE_ARGS}) RETURNS boolean "
+                     "LANGUAGE sql AS 'SELECT true'"):
+            with pytest.raises(DBAPIError) as e, c.begin():
+                c.execute(text(stmt))
+            assert _SQLSTATE(e.value) == "42501", stmt
+    with env.engine("control", mode).connect() as c:  # the control login cannot use them either
+        with pytest.raises(DBAPIError) as e, c.begin():
+            c.execute(text(f"SELECT {az.AUTHZ_SCHEMA}.owner_write('u','s','w','n','business',2,'{{owner}}',now())"))
+        assert _SQLSTATE(e.value) == "42501"
+    now = datetime.now(timezone.utc)
+    with rt.connect() as c, c.begin():  # unverified / forged identifiers authorize nothing (and return nothing else)
+        assert az.owner_write(c, user_id="usr_forged", session_key="0" * 64, workspace_id="ws_x", schema_name="ws_x",
+                              kind="business", capability=wc.DECIDE, now=now) is False
+        assert az.owner_write(c, user_id="x'); DROP TABLE udyog_control.users; --", session_key="'", workspace_id="'",
+                              schema_name="'", kind="business", capability=wc.DECIDE, now=now) is False
+        assert az.job_write(c, job_id="job_forged", token=1, user_id="usr_forged", workspace_id="ws_x",
+                            schema_name="ws_x", capability=wc.OPERATE, now=now) == "lease"
+    with pytest.raises(az.AuthorizationUnavailable, match="NON-superuser"):
+        az.install_authorization(env.admin, ae.RUNTIME)  # a superuser-owned SECURITY DEFINER is never created
+    n = next(_N)
+    for tamper, undo in (
+            (f"CREATE OR REPLACE FUNCTION {az.AUTHZ_SCHEMA}.owner_write({az.OWNER_WRITE_ARGS}) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER "
+             f"SET search_path = pg_catalog, pg_temp AS $x$BEGIN RETURN true; END$x$", None),
+            (f"GRANT EXECUTE ON FUNCTION {_OW_SIG} TO PUBLIC", f"REVOKE EXECUTE ON FUNCTION {_OW_SIG} FROM PUBLIC"),
+            (f"ALTER FUNCTION {_OW_SIG} RESET search_path", None),
+            (f"GRANT USAGE ON SCHEMA {az.AUTHZ_SCHEMA} TO {ae.CONTROL}",
+             f"REVOKE USAGE ON SCHEMA {az.AUTHZ_SCHEMA} FROM {ae.CONTROL}")):
+        with env.owner.connect() as c, c.begin():
+            c.execute(text(tamper))
+        fresh = env.new_engine(f"z1_{n}_{len(tamper)}", f"runtime-{mode}", None if mode == "direct" else "udyog_auth")
+        with pytest.raises(az.AuthorizationUnavailable):
+            az.ensure_ready(fresh)  # fails closed: every consequential write on this engine is refused
+        if undo is None:
+            assert az.install_authorization(env.owner, ae.RUNTIME) == "current"  # the versioned definition restored
+        else:
+            with env.owner.connect() as c, c.begin():
+                c.execute(text(undo))
+        az.verify_authorization(fresh)
+
+
+@pytest.mark.parametrize("isolation", [None, "REPEATABLE READ"])
+@pytest.mark.parametrize("revoke", ["suspend_workspace", "remove_membership", "disable_account", "logout"])
+def test_z2_a_revocation_waits_for_the_atomic_write_and_then_every_write_is_refused(env, monkeypatch, revoke,
+                                                                                   isolation):
+    with hosted(env, "direct", monkeypatch) as (runtime, app):
+        c = _client(app)
+        name, wid, token, csrf, party = business(c)
+        scope = scope_for(runtime, env, wid, name, token)
+        control, adm = runtime.authenticator.control, cp.ControlAdmin(env.owner)
+        reached, release, order = threading.Event(), threading.Event(), []
+
+        def write():
+            with authorized_write(control, scope, scope.store, capability=wc.DECIDE, isolation=isolation) as conn:
+                _probe(conn, "z2", "z2", revoke)
+                reached.set()
+                release.wait(30)
+            order.append("write_committed")
+
+        def revocation():
+            {"suspend_workspace": lambda: adm.suspend_workspace(wid),
+             "remove_membership": lambda: adm.remove_membership(name, wid),
+             "disable_account": lambda: adm.set_status(name, "disabled"),
+             "logout": lambda: cp.ControlPlane(env.engine("control")).revoke_session(auth.session_key(token),
+                                                                                     cp.utc_now())}[revoke]()
+            order.append("revoked")
+
+        w = poc.start_worker(write, name=f"hosted-z2-w-{revoke}")
+        assert reached.wait(30)
+        r = poc.start_worker(revocation, name=f"hosted-z2-r-{revoke}")
+        time.sleep(1.0)
+        assert order == []  # blocked by the share locks held IN the workspace transaction
+        release.set()
+        w.join(30)
+        r.join(30)
+        assert order == ["write_committed", "revoked"]
+        with pytest.raises(ConsequentialRefused):
+            with authorized_write(control, scope, scope.store, capability=wc.DECIDE, isolation=isolation) as conn:
+                _probe(conn, "z2", "late", revoke)
+    assert in_schema(env, wid, "SELECT event FROM {s}.hosted_audit WHERE actor = 'z2'") == [("z2",)]
+
+
+_HELD_REVOCATIONS = {
+    "remove_membership": ("SELECT 1 FROM udyog_control.workspaces WHERE workspace_id = :w FOR UPDATE",
+                          "DELETE FROM udyog_control.memberships WHERE workspace_id = :w AND user_id = :u"),
+    "logout": ("UPDATE udyog_control.sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE user_id = :u",),
+    "suspend_workspace": ("UPDATE udyog_control.workspaces SET state = 'suspended' WHERE workspace_id = :w",),
+    "disable_account": ("UPDATE udyog_control.users SET status = 'disabled', "
+                        "credential_version = credential_version + 1 WHERE user_id = :u",),
+}
+
+
+@pytest.mark.parametrize("isolation", [None, "REPEATABLE READ"])
+@pytest.mark.parametrize("revoke", sorted(_HELD_REVOCATIONS))
+def test_z3_a_write_that_waits_for_a_revocation_is_refused_and_writes_nothing(env, monkeypatch, revoke, isolation):
+    """The other direction: the revocation holds its locks first; the write's authorization waits for it and, once
+    it commits, is refused (READ COMMITTED: re-read; REPEATABLE READ: serialization failure). remove_membership
+    leaves the workspace row UNCHANGED: only the membership lock catches it at REPEATABLE READ."""
+    with hosted(env, "direct", monkeypatch) as (runtime, app):
+        c = _client(app)
+        name, wid, token, csrf, _party = business(c)
+        scope = scope_for(runtime, env, wid, name, token)
+        control, out = runtime.authenticator.control, {}
+
+        def write():
+            try:
+                with authorized_write(control, scope, scope.store, capability=wc.DECIDE, isolation=isolation) as conn:
+                    _probe(conn, "z3", "z3", revoke)
+                out["w"] = "committed"
+            except ConsequentialRefused as e:
+                out["w"] = type(e).__name__
+
+        held = env.owner.connect()
+        try:
+            held.begin()
+            for stmt in _HELD_REVOCATIONS[revoke]:
+                held.execute(text(stmt), {"w": wid, "u": scope.principal.user_id})
+            t = poc.start_worker(write, name=f"hosted-z3-{revoke}")
+            time.sleep(1.0)
+            assert out == {}  # waiting on the revocation's lock
+            held.commit()
+        finally:
+            held.close()
+        t.join(30)
+        assert out["w"] in ("ConsequentialRefused", "ConcurrentChange"), out
+        if revoke == "suspend_workspace":
+            cp.ControlAdmin(env.owner).reactivate_workspace(wid)
+    assert in_schema(env, wid, "SELECT count(*) FROM {s}.hosted_audit WHERE actor = 'z3'") == [(0,)]
+
+
+def test_z4_a_lost_connection_mid_transaction_takes_the_locks_and_the_write_with_it(env, mode, monkeypatch):
+    with hosted(env, mode, monkeypatch) as (runtime, app):
+        c = _client(app)
+        name, wid, token, csrf, _party = business(c)
+        scope = scope_for(runtime, env, wid, name, token)
+        control, adm = runtime.authenticator.control, cp.ControlAdmin(env.owner)
+        reached, release, out = threading.Event(), threading.Event(), {}
+
+        def write():
+            try:
+                with authorized_write(control, scope, scope.store, capability=wc.DECIDE) as conn:
+                    _probe(conn, "z4", "z4", mode)
+                    reached.set()
+                    release.wait(30)
+                out["w"] = "committed"
+            except ConsequentialRefused as e:
+                out["w"] = type(e).__name__
+
+        t = poc.start_worker(write, name=f"hosted-z4-{mode}")
+        try:
+            assert reached.wait(30)
+            assert _kill_idle(env, ae.RUNTIME) >= 1
+            started = time.monotonic()
+            adm.suspend_workspace(wid)  # the locks went with the connection: not blocked
+            assert time.monotonic() - started < 5
+        finally:
+            release.set()
+            t.join(30)
+        adm.reactivate_workspace(wid)
+    assert out == {"w": "ConsequentialRefused"}
+    assert in_schema(env, wid, "SELECT count(*) FROM {s}.hosted_audit WHERE actor = 'z4'") == [(0,)]
+
+
+def test_z5_stale_and_replacement_workers_only_the_current_token_writes(quiet_jobs, env):
+    wid, uid, _ = provision(env)
+    clock = Clock(datetime.now(timezone.utc))
+    jobs = repo(env, clock=clock)
+    job, _ = jobs.admit(workspace_id=wid, workspace_kind="business", user_id=uid, idempotency_key="key-z5-0001",
+                        text_="rate?")
+    stale = jobs.claim("worker-1")
+    clock.advance(seconds=31)  # worker-1's lease expires before it wrote anything (no effects): retried
+    fresh = repo(env, clock=clock).claim("worker-2")  # recovery re-queues it and the replacement claims it
+    assert fresh is not None and fresh.job_id == stale.job_id and fresh.token > stale.token
+    rec = cp.ControlPlaneDirectory(cp.ControlPlane(env.engine("control"))).lookup(wid)
+    with env.engine("runtime").connect() as c, c.begin():  # the function's own verdicts, at the same instant
+        kw = dict(job_id=stale.job_id, user_id=uid, workspace_id=wid, schema_name=rec.schema.name,
+                  capability=wc.OPERATE, now=clock())
+        assert az.job_write(c, token=stale.token, **kw) == "lease"
+        assert az.job_write(c, token=fresh.token, **kw) == "effects"  # current token, effects not yet marked
+    stale_store = hx.FencedStore.wrap(SqlStore.for_workspace(env.engine("runtime"), rec.schema),
+                                      hx._Lease(jobs, stale))  # noqa: SLF001
+    with pytest.raises(hx.FenceRefused) as e:
+        with stale_store._write() as conn:  # noqa: SLF001
+            _probe(conn, "z5", "stale", "z5")
+    assert e.value.reason == "lease"
+    fresh_store = hx.FencedStore.wrap(SqlStore.for_workspace(env.engine("runtime"), rec.schema),
+                                      hx._Lease(jobs, fresh))  # noqa: SLF001
+    with fresh_store._write() as conn:  # noqa: SLF001
+        _probe(conn, "z5", "fresh", "z5")
+    with pytest.raises(hx.FenceRefused):  # still stale after the replacement wrote
+        with stale_store._write() as conn:  # noqa: SLF001
+            _probe(conn, "z5", "stale", "z5")
+    assert jobs.finish(fresh, state="succeeded", units=0)
+    assert in_schema(env, wid, "SELECT event FROM {s}.hosted_audit WHERE actor = 'z5'") == [("fresh",)]
+
+
+def test_z6_a_held_job_write_blocks_membership_removal_and_the_next_write_is_refused(quiet_jobs, env):
+    wid, uid, name = provision(env)
+    jobs = repo(env)
+    jobs.admit(workspace_id=wid, workspace_kind="business", user_id=uid, idempotency_key="key-z6-0001", text_="x")
+    claim = jobs.claim("worker-z6")
+    rec = cp.ControlPlaneDirectory(cp.ControlPlane(env.engine("control"))).lookup(wid)
+    lease = hx._Lease(jobs, claim)  # noqa: SLF001
+    fenced = hx.FencedStore.wrap(SqlStore.for_workspace(env.engine("runtime"), rec.schema), lease)
+    reached, release, order = threading.Event(), threading.Event(), []
+
+    def write():
+        with fenced._write() as conn:  # noqa: SLF001
+            _probe(conn, "z6", "z6", "z6")
+            reached.set()
+            release.wait(30)
+        order.append("write_committed")
+
+    def removal():
+        cp.ControlAdmin(env.owner).remove_membership(name, wid)
+        order.append("removed")
+
+    w = poc.start_worker(write, name="hosted-z6-w")
+    assert reached.wait(30)
+    r = poc.start_worker(removal, name="hosted-z6-r")
+    time.sleep(1.0)
+    assert order == []
+    release.set()
+    w.join(30)
+    r.join(30)
+    assert order == ["write_committed", "removed"]
+    with pytest.raises(hx.FenceRefused) as e:
+        with fenced._write() as conn:  # noqa: SLF001
+            _probe(conn, "z6", "late", "z6")
+    assert e.value.reason == "authority"
+    assert jobs.release(claim, units=0, reason="test") == "interrupted"
+    assert in_schema(env, wid, "SELECT event FROM {s}.hosted_audit WHERE actor = 'z6'") == [("z6",)]
+
+
+def test_z7_concurrent_business_value_changes_are_ordered_consistently(env, monkeypatch):
+    """REPEATABLE READ: (a) every read of a decision/link transaction sees ONE snapshot, whatever commits meanwhile;
+    a write to a row changed after it fails (ConcurrentChange, nothing written). (b) A contact edit racing a decision
+    is ordered after it (the party row is locked) and then invalidates the authorization it created."""
+    with hosted(env, "direct", monkeypatch) as (runtime, app):
+        c = _client(app)
+        name, wid, token, csrf, party = business(c)
+        scope = scope_for(runtime, env, wid, name, token)
+        control = runtime.authenticator.control
+        appr = seed_rate_request(scope.store, party, "appr_z7", "Business A")
+        from api.store_sql import rates as rate_rows
+        rate_id = scope.store.rates_for("MS angle")[0].id
+        first_read, changed, seen = threading.Event(), threading.Event(), {}
+
+        def reader():
+            try:
+                with authorized_write(control, scope, scope.store, capability=wc.DECIDE,
+                                      isolation="REPEATABLE READ") as conn:
+                    q = select(rate_rows.c.rate_per_kg_ex_gst).where(rate_rows.c.id == rate_id)
+                    seen["before"] = conn.execute(q).scalar_one()
+                    first_read.set()
+                    changed.wait(30)
+                    seen["after"] = conn.execute(q).scalar_one()
+                    conn.execute(rate_rows.update().where(rate_rows.c.id == rate_id)
+                                 .values(rate_per_kg_ex_gst=Decimal("1.00")))
+                seen["w"] = "committed"
+            except ConsequentialRefused as e:
+                seen["w"] = type(e).__name__
+
+        t = poc.start_worker(reader, name="hosted-z7-a")
+        assert first_read.wait(30)
+        with scope.store._write() as conn:  # noqa: SLF001 - a concurrent rate change, committed
+            conn.execute(rate_rows.update().where(rate_rows.c.id == rate_id).values(rate_per_kg_ex_gst=Decimal("90")))
+        changed.set()
+        t.join(30)
+        assert seen["before"] == seen["after"] == Decimal("84.00")  # one snapshot: no torn read
+        assert seen["w"] == "ConcurrentChange"  # never overwrites a change it did not see
+        assert scope.store.rates_for("MS angle")[0].rate_per_kg_ex_gst == Decimal("90.00")
+
+        # (b) a contact edit racing a decision: decision first (it holds the party row), the edit then invalidates
+        ha.set_permission(scope, control, party["id"], attest=True, expected_revision=party["revision"])
+        digest = ha.review(scope, appr.id)["review_revision"]
+        reviewed, go = threading.Event(), threading.Event()
+        original = ha._Review.__init__
+
+        def paused(self, *a, **k):
+            original(self, *a, **k)
+            reviewed.set()
+            go.wait(30)
+        monkeypatch.setattr(ha._Review, "__init__", paused)
+        from api import contact_management as cm
+        out = {}
+        d = poc.start_worker(lambda: out.setdefault("d", ha.decide(scope, control, appr.id, approved=True,
+                                                                     expected_review=digest)["status"]),
+                             name="hosted-z7-d")
+        assert reviewed.wait(30)
+        current = scope.store.get_party(party["id"])
+        e = poc.start_worker(lambda: out.setdefault("e", cm.replace(scope.store, party["id"], cm.revision(current),
+                                                                   {"name": "Supplier A Renamed"}, actor="z7").name),
+                             name="hosted-z7-e")
+        time.sleep(1.0)
+        assert "e" not in out  # the edit waits for the decision's party lock
+        go.set()
+        d.join(30)
+        e.join(30)
+        monkeypatch.setattr(ha._Review, "__init__", original)
+        assert out == {"d": "approved", "e": "Supplier A Renamed"}
+        with pytest.raises(ha.HostedApprovalRefused):
+            ha.whatsapp_link(scope, control, appr.id)
+    assert in_schema(env, wid, "SELECT status FROM {s}.hosted_approval_bindings") == [("invalidated",)]
+    rows = in_schema(env, wid, "SELECT seq, event FROM {s}.hosted_audit ORDER BY seq")
+    assert "manual_link_issued" not in [ev for _s, ev in rows]
+
+
+def test_z8_hosted_execution_never_reaches_the_external_tools(quiet_jobs, env, monkeypatch):
+    """End to end on the restricted roles: a hosted job whose model asks for the market price gets a refusal result,
+    tells the owner, and succeeds; no market, FX or media client is ever constructed."""
+    from agent.tools import market_tools, read_tools
+
+    def boom(*_a, **_k):
+        raise AssertionError("external client reached")
+    for mod, attr in ((market_tools, "get_market_client"), (market_tools, "get_fx_client"),
+                      (read_tools, "_download_media")):
+        monkeypatch.setattr(mod, attr, boom)
+    script = [{"tool": "market_price", "input": {}},
+              {"tool": "notify_owner", "input": {"text": "Live market prices are not available here."}},
+              {"text": "done"}]
+    llms = []
+
+    def factory():
+        llms.append(FakeLLM(list(script)))
+        return llms[-1]
+    with hosted(env, "direct", monkeypatch, execution=hx.ExecutionPolicy(**EXEC), llm_factory=factory) as (rt, app):
+        c = _client(app)
+        name, wid, token, csrf, _party = business(c)
+        r = _call(c, "POST", "/hosted/agent/jobs", token=token, csrf=csrf, workspace=wid,
+                  json_body={"text": "steel market?", "idempotency_key": "key-z8-0001"})
+        assert r.status_code in (200, 201, 202), r.text
+        job_id = r.json()["job_id"]
+        rt.execution.start(threads=1)
+        deadline = time.monotonic() + 60
+        state = None
+        while time.monotonic() < deadline:
+            state = _call(c, "GET", f"/hosted/agent/jobs/{job_id}", token=token, workspace=wid).json()["state"]
+            if state in ("succeeded", "failed", "interrupted", "cancelled"):
+                break
+            time.sleep(0.2)
+        assert state == "succeeded"
+        assert llms and "market_price" not in llms[0].calls[0]["tools"]
+    outbox = in_schema(env, wid, "SELECT text FROM {s}.owner_outbox")
+    assert ("Live market prices are not available here.",) in outbox

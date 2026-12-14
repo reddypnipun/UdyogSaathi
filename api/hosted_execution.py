@@ -14,7 +14,7 @@ the durable envelope around it for HOSTED workspaces:
                                then requeue ONLY if the job never started effects (else "interrupted": never replayed)
 
 Fencing. A worker whose lease expired, was taken over (token changed), was cancelled, or whose initiator/workspace lost
-authority cannot commit a workspace write: the fence refuses before the workspace transaction, and a takeover or
+authority cannot commit a workspace write: the check refuses before anything is written, and a takeover or
 revocation that starts during a write waits (FOR SHARE vs FOR UPDATE) until that write has committed. Finish and
 release are token-checked, so a stale worker can never settle or overwrite another attempt.
 
@@ -628,10 +628,44 @@ class FencedStore(SqlStore):
         return fenced
 
     @contextmanager
-    def _write(self):
-        """Pre-commit: the job fence's control transaction is still open (else the workspace write rolls back).
-        Post-commit: it still is (else the write stands, the attempt is treated as lost and stops: "unconfirmed")."""
+    def _write(self, isolation_level=None):
+        """Every agent write. The effects marker is committed first (a crash after it makes the job "interrupted",
+        never replayed). PostgreSQL: the FIRST statement of the workspace transaction is udyog_authz.job_write, which
+        locks the initiator, job and workspace rows for the rest of THIS transaction and checks token, lease,
+        cancellation, membership and workspace state: one transaction, so a replacement worker (or a cancellation,
+        recovery, revocation) cannot act between the check and the commit; a stale attempt is refused before it writes.
+        Other dialects (offline tests only): the verified two-transaction fence."""
         self._lease.before_write()
+        if self.engine.dialect.name != "postgresql":
+            with self._fenced_two_transactions() as c:
+                yield c
+            return
+        from api import authorization_sql as az
+        claim = self._lease.claim
+        try:
+            az.ensure_ready(self.engine)
+        except (az.AuthorizationUnavailable, SQLAlchemyError):
+            log.error("agent job %s: writes refused: atomic authorization is not installed as required", claim.job_id)
+            self._lease._note("unavailable")  # noqa: SLF001
+            raise FenceRefused("unavailable") from None
+        try:
+            with SqlStore._write(self, isolation_level) as c:
+                bound_waits(c)
+                verdict = az.job_write(c, job_id=claim.job_id, token=claim.token, user_id=claim.initiated_by,
+                                       workspace_id=claim.workspace_id, schema_name=self.workspace.name,
+                                       capability=wc.OPERATE, now=self._lease.repo._clock())  # noqa: SLF001
+                if verdict != "ok":
+                    reason = verdict if verdict in ("lease", "cancelled", "authority") else "unavailable"
+                    self._lease._note(reason)  # noqa: SLF001
+                    raise FenceRefused(reason)
+                yield c
+        except SQLAlchemyError:
+            self._lease._note("unavailable")  # noqa: SLF001
+            raise FenceRefused("unavailable") from None
+
+    @contextmanager
+    def _fenced_two_transactions(self):
+        """Offline (SQLite) only: the verified two-transaction fence (pre- and post-commit checks)."""
         with self._lease.fence() as fence:
             with SqlStore._write(self) as c:
                 yield c
@@ -681,9 +715,55 @@ class MeteredLLM:
         return getattr(self._inner, name)
 
 
+# FAIL CLOSED: the ONLY tools a hosted job may see or run, each reviewed (5.8 closure). Every one is local (the
+# workspace store, engine/ maths, the owner outbox, approval requests that are never sent) or calls the LLM through
+# ctx.llm, which is MeteredLLM in hosted jobs. A tool registered later is refused in hosted execution until it is
+# reviewed and added here. Local mode is unaffected (the shared registry is never modified).
+HOSTED_ALLOWED_TOOLS = frozenset({
+    "extract_quote", "extract_enquiry",                      # LLM extraction via ctx.llm (metered)
+    "stage_rate", "lookup_rates", "get_party_profile", "remember_note", "create_enquiry",  # workspace store
+    "cost_enquiry", "price_check",                           # engine/ maths on the store
+    "notify_owner",                                          # owner outbox only
+    "draft_quote", "request_rates",                          # ApprovalRequest only: never sends
+})
+# Reviewed and deliberately UNAVAILABLE (they call external services the LLM-call quota does not meter), pending a
+# separately approved, metered implementation. The message tells the model what to say to the owner.
+HOSTED_UNAVAILABLE_TOOLS = {
+    "market_price": "the live market price is not available in the hosted service yet; tell the owner to check "
+                    "their usual market source. Costing never depends on it.",
+    "transcribe_voice": "voice notes cannot be transcribed in the hosted service yet; ask the owner to type the "
+                        "message.",
+}
+_UNREVIEWED = "this tool is not available in the hosted service."
+
+
+class HostedToolRegistry:
+    """The execution boundary for hosted jobs: wraps the shared registry (never modifies it). Only HOSTED_ALLOWED_TOOLS
+    are offered to the model (claude_tools) or run (run); anything else, unavailable or simply unreviewed, is refused
+    BEFORE validation or any handler code. The allowlist is the module constant: it cannot be widened per instance."""
+
+    def __init__(self, base):
+        self._base = base
+        self.specs = {n: s for n, s in base.specs.items() if n in HOSTED_ALLOWED_TOOLS}
+
+    def claude_tools(self, names):
+        return self._base.claude_tools([n for n in names if n in HOSTED_ALLOWED_TOOLS])
+
+    def run(self, name, raw_input, ctx, prepare=None):
+        from shared.models import ToolResult
+        if name not in HOSTED_ALLOWED_TOOLS:
+            log.info("hosted job: tool refused (not admitted in hosted execution)")
+            return ToolResult(ok=False, error="tool unavailable: " + HOSTED_UNAVAILABLE_TOOLS.get(name, _UNREVIEWED))
+        return self._base.run(name, raw_input, ctx, prepare)
+
+
 def _default_registry():
     from api.deps import get_registry
     return get_registry()
+
+
+def hosted_registry(registry) -> HostedToolRegistry:
+    return registry if isinstance(registry, HostedToolRegistry) else HostedToolRegistry(registry)
 
 
 class HostedExecution:
@@ -806,7 +886,8 @@ class HostedExecution:
             llm = MeteredLLM(self._llm_factory(), claim.reserved, should_stop)
             event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.owner_message,
                                text=claim.text, created_at=self._clock())
-            run = run_with_business_identity(identity, run_agent, event, store, llm, self._registry_factory())
+            run = run_with_business_identity(identity, run_agent, event, store, llm,
+                                             hosted_registry(self._registry_factory()))
         except BusinessIdentityUnavailable:
             return self._finish(claim, "failed", 0, None, "business_identity")
         except FenceRefused as e:

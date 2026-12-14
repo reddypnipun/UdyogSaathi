@@ -342,7 +342,10 @@ def test_the_activation_requirements_record_the_5_7_5_8_limits_and_prerequisites
     reqs = " ".join(wc.HOSTED_ACTIVATION_REQUIREMENTS)
     for needle in ("not proof of sending", "not provider-verified", "no automatic outbound", "--runtime-role",
                    "append-only BY DATABASE PRIVILEGE", "TWO transactions", "AuthorizationUnconfirmed", "cannot be retracted",
-                   "NOT metered by the LLM-call quota", "AGENT_EXECUTION_ENABLED=1", "FakeLLM only",
+                   "LLM-call quota does not meter them", "ONE transaction", "udyog_authz", "NON-superuser control-schema owner",
+                   "install-authorization", "UNAVAILABLE in hosted execution", "REPEATABLE READ", "HOSTED_ALLOWED_TOOLS",
+                   "no voice support", "NOT full serializability", "FINAL deployment", "runtime credentials",
+                   "NTP-synchronised UTC", "AGENT_EXECUTION_ENABLED=1", "FakeLLM only",
                    "control schema version 3", "never replayed", "trial workspaces never send outbound"):
         assert needle in reqs, needle
     assert wc.HOSTED_ACTIVATION_ENABLED is False

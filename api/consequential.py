@@ -1,4 +1,12 @@
-"""Authorization fence for hosted consequential writes (Batch 5.7; closure revision). OWNER: Tarang.
+"""Authorization for hosted consequential writes (Batch 5.7/5.8). OWNER: Tarang.
+
+PRODUCTION PATH (PostgreSQL): authorized_write -> api.authorization_sql. The authority check, its row locks and the
+workspace write are ONE PostgreSQL transaction (see that module). Everything below describes the TWO-transaction
+fence, which remains only for (a) control-schema writes that use fence.conn directly (agent admission and
+cancellation: genuinely one control transaction) and (b) the offline SQLite test databases, where the control plane
+and the workspace are separate files and one transaction is impossible. Hosted mode never runs on SQLite.
+
+--- the two-transaction fence (offline / control-only use) ---
 
 A consequential workspace write (an owner decision, a recipient attestation, a manual-delivery transition, an agent
 job's write) must not commit after the authority behind it was withdrawn. HTTP-time authentication alone cannot promise
@@ -56,6 +64,11 @@ STATEMENT_TIMEOUT_MS = 5000
 
 class ConsequentialRefused(Exception):
     """Generic: the reason (revoked, suspended, lock timeout, database error) is never reflected to the client."""
+
+
+class ConcurrentChange(ConsequentialRefused):
+    """A concurrent change to a row this write reads or locks (serialization failure / deadlock): NOTHING was
+    written; the owner reviews again and retries."""
 
 
 class AuthorizationUnconfirmed(ConsequentialRefused):
@@ -166,6 +179,54 @@ def fenced_write(fence: Fence, store) -> Iterator:
     except ConsequentialRefused:
         log.error("a fenced workspace write committed but its authorization could not be confirmed")
         raise AuthorizationUnconfirmed("authorization unconfirmed") from None
+
+
+_ISOLATION = (None, "REPEATABLE READ")
+
+
+@contextmanager
+def authorized_write(control: cp.ControlPlane, scope: wc.WorkspaceScope, store, *, capability: str,
+                     clock: Callable = cp.utc_now, isolation: Optional[str] = None) -> Iterator:
+    """ONE consequential workspace write transaction that commits only under valid authority.
+
+    PostgreSQL: the FIRST statement is udyog_authz.owner_write (locks the account, session and workspace rows for the
+    rest of THIS transaction and checks the membership role); refused -> nothing written; the write commits with the
+    locks. `now` is the application clock read immediately before the call (lock waits are bounded to
+    LOCK_TIMEOUT_MS). isolation="REPEATABLE READ": every read of the transaction sees one snapshot.
+    Other dialects (offline tests only): the verified two-transaction fence (owner_fence + fenced_write)."""
+    if isolation not in _ISOLATION:
+        raise ValueError("unsupported isolation level")
+    if not isinstance(scope, wc.WorkspaceScope) or not scope.active:
+        raise ConsequentialRefused("authorization unavailable")
+    p = scope.principal
+    if (p is None or p.workspace_id != scope.workspace_id or not p.session_key or not p.has(capability)):
+        raise ConsequentialRefused("authorization unavailable")
+    if store.engine.dialect.name != "postgresql":
+        with owner_fence(control, scope, capability=capability, clock=clock) as fence, \
+                fenced_write(fence, store) as conn:
+            yield conn
+        return
+    from api import authorization_sql as az
+    try:
+        az.ensure_ready(store.engine)
+    except (az.AuthorizationUnavailable, SQLAlchemyError):
+        log.error("hosted consequential writes refused: atomic authorization is not installed as required")
+        raise ConsequentialRefused("authorization unavailable") from None
+    try:
+        with store._write(isolation_level=isolation) as conn:  # noqa: SLF001 - the store's own mapped transaction
+            bound_waits(conn)
+            if not az.owner_write(conn, user_id=p.user_id, session_key=p.session_key,
+                                  workspace_id=scope.workspace_id, schema_name=scope.schema.name, kind=scope.kind,
+                                  capability=capability, now=clock()):
+                raise ConsequentialRefused("authorization changed")
+            yield conn
+    except SQLAlchemyError as e:
+        if getattr(getattr(e, "orig", None), "sqlstate", None) in _CONFLICT_STATES:
+            raise ConcurrentChange("changed concurrently") from None
+        raise ConsequentialRefused("authorization unavailable") from None
+
+
+_CONFLICT_STATES = ("40001", "40P01")  # serialization failure (REPEATABLE READ), deadlock: rolled back, retry
 
 
 def _authorized(u, s, w, m, user_id: str, scope: wc.WorkspaceScope, capability: str, now) -> bool:

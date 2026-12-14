@@ -678,10 +678,16 @@ class SqlStore:
                 raise UnsafeTranslateMap("the connection is not mapped to this store's workspace")
 
     @contextmanager
-    def _write(self) -> Iterator[Connection]:
-        """One short write transaction, committed on normal exit, rolled back on any exception."""
+    def _write(self, isolation_level: Optional[str] = None) -> Iterator[Connection]:
+        """One short write transaction, committed on normal exit, rolled back on any exception. isolation_level
+        (5.7, PostgreSQL only): "REPEATABLE READ" gives the whole transaction ONE snapshot (set before BEGIN; the
+        pool resets it when the connection is returned)."""
         with self.engine.connect() as c:
             c.execution_options(store_write=True)
+            if isolation_level is not None and c.dialect.name == "postgresql":
+                if isolation_level not in ("REPEATABLE READ",):
+                    raise ValueError("unsupported isolation level")
+                c.execution_options(isolation_level=isolation_level)
             self._map_connection(c)
             with c.begin():
                 yield c

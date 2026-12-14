@@ -115,13 +115,17 @@ HOSTED_ACTIVATION_REQUIREMENTS = (
     "mode). Implemented and accepted LOCALLY on the disposable PostgreSQL 16 + PgBouncer environment "
     "(api/tests/test_hosted_pg.py); not accepted for any hosted environment. Opening a link is not proof of sending "
     "and the owner's confirmation is not provider-verified; there is no automatic outbound",
-    "5.7 (known limitation, application level): authorization and workspace write are TWO transactions (control role "
-    "and runtime role; neither may touch the other's tables). Each fenced write verifies the same control "
-    "transaction, and so its row locks, is alive before AND after the workspace COMMIT; a control connection lost "
-    "before the commit rolls the write back, one lost in the short pre-/post-commit window is reported "
-    "(AuthorizationUnconfirmed) and compensated restrictively, never hidden. Closing that window entirely needs the "
-    "authority and the write in ONE transaction: an architectural decision, escalated (agent admission and "
-    "cancellation already are one control transaction)",
+    "5.7/5.8 (architectural correction, accepted LOCALLY): on PostgreSQL every consequential hosted write (recipient "
+    "permission, approval decision, Click-to-Chat link, manual-sent confirmation, every agent write) runs the "
+    "authority check, its row locks and the workspace write in ONE transaction through the udyog_authz SECURITY "
+    "DEFINER functions (api.authorization_sql: owned by the NON-superuser control-schema owner, search_path pinned, "
+    "EXECUTE for the workspace runtime role only, verified exactly before the first consequential write; the runtime "
+    "role still has no privilege on the control schema). Deployment prerequisite: the operator installs them "
+    "(auth_admin install-authorization, as the control-schema owner) after every control migration; until they "
+    "verify, every consequential write is refused; the verification must pass against the FINAL deployment "
+    "database (local acceptance does not cover it). The functions are a consistency fence, not a boundary: a "
+    "compromise of the runtime credentials is outside the application authorization guarantee. The older TWO transactions fence (AuthorizationUnconfirmed + restrictive "
+    "compensation) remains only for the offline SQLite tests; admission and cancellation are one control transaction",
     "5.7 (known limitation): a Click-to-Chat link already disclosed to the owner cannot be retracted, and nothing "
     "after WhatsApp opens is controlled or observed by the application; a later invalidation stops new links only, "
     "and an owner's report of a send after it is recorded and flagged (after_invalidation)",
@@ -136,9 +140,18 @@ HOSTED_ACTIVATION_REQUIREMENTS = (
     "5.8 (deployment prerequisite): control schema version 3 (operator: auth_admin migrate upgrades 2 -> 3, then "
     "grant_control_runtime again for agent_jobs and quota_budgets); one application instance with NTP-synchronised UTC "
     "(leases and quota periods use the application clock)",
-    "5.8 (mandatory before activation): agent tools that call external services themselves (market price, FX) are "
-    "NOT metered by the LLM-call quota (bounded only indirectly by the metered LLM turns); meter or disable them for "
-    "hosted jobs before any real provider is configured",
+    "5.8 (initial hosted release): hosted jobs run ONLY the reviewed tools in "
+    "api.hosted_execution.HOSTED_ALLOWED_TOOLS (fail closed: a tool registered later is neither offered nor run "
+    "until reviewed). Voice transcription and live market lookup (market_price with its FX lookup, "
+    "transcribe_voice with its media download and speech-to-text) are UNAVAILABLE in hosted execution, because the "
+    "LLM-call quota does not meter them, pending a separately approved, metered implementation; the hosted MVP has "
+    "no voice support. The /market route is not admitted in hosted mode. Local mode is unchanged",
+    "5.7/5.8 (consistency guarantee, NOT full serializability): decisions and links read ONE snapshot "
+    "(REPEATABLE READ, not SERIALIZABLE); a business-value "
+    "change committed after that snapshot is ordered after the decision or link, and a later link re-derives "
+    "everything and invalidates a changed authorization; a concurrent change to a row they lock fails them "
+    "(409, review again). Contact edits and other ordinary workspace writes are request-authorized, not fenced: they "
+    "only ever narrow outbound eligibility (a contact edit invalidates awaiting authorizations in its transaction)",
     "5.8 (known limitation): a provider call that was in flight when its lease was lost is charged in full and the job "
     "is marked interrupted (never replayed); bounded statement execution covers the fences (lock_timeout and "
     "statement_timeout), not every route; HTTP request deadlines and driver/network interruption remain 5.10/5.11",
