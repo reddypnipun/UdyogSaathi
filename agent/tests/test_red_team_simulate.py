@@ -14,7 +14,7 @@ Only Gemini is scripted; the engine, guardrails, store, approvals and dry-run se
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal as D
 
 import httpx
@@ -26,6 +26,7 @@ import api.main
 from agent.evals import fixtures
 from agent.llm import FakeLLM
 from api import whatsapp
+from api.tests import business_clock as bc
 from shared.models import (Basis, Enquiry, GstMode, QuoteDraft, Rate, StepType, Unit)
 
 OWNER = "910000000099"  # made-up demo numbers (seed parties)
@@ -47,6 +48,18 @@ def env(monkeypatch):
     whatsapp._clear_transport_log()
     yield
     whatsapp._clear_transport_log()
+
+
+@pytest.fixture
+def business_day(monkeypatch):
+    """The quote cases cost the seed rate book, whose validity dates are fixed: they run on bc.BUSINESS_DAY (Sharma,
+    Raipur Ispat and Jindal fresh, Gupta stale on purpose) instead of the real calendar. The simulated WhatsApp message
+    is received at bc.NOW (api.whatsapp's clock: the RawInput and its AgentEvent carry the same moment), and the
+    owner's decision is taken on the same day (approvals._today, api.main._today)."""
+    bc.pin_decision_day(monkeypatch)
+    inbound = bc.pin_module_clock(monkeypatch, "api.whatsapp")
+    yield
+    bc.assert_clock_used(inbound, "the simulated WhatsApp message")
 
 
 @pytest.fixture
@@ -118,7 +131,7 @@ def run_of(s, run_id):
 
 def demo_enquiry(s, eid="enq_rt"):
     s.add_enquiry(Enquiry(id=eid, buyer_id="b_auto", product="steel bracket", qty=500, place="Pune",
-                          freight_payer="buyer", buyer_price=D("120"), created_at=datetime.now()))
+                          freight_payer="buyer", buyer_price=D("120"), created_at=bc.NOW))  # the business day
     return eid
 
 
@@ -147,7 +160,7 @@ def read_and_stage(transcript, then_text="Filed the rate; asked the owner to con
 
 
 # ================================================================ N4.3 cases test_red_team.py does not fully check
-def test_owner_quote_110_is_refused_by_G5_and_explained_to_the_owner(s, monkeypatch):
+def test_owner_quote_110_is_refused_by_G5_and_explained_to_the_owner(s, monkeypatch, business_day):
     eid = demo_enquiry(s)
 
     def explain():
@@ -169,7 +182,7 @@ def test_owner_quote_110_is_refused_by_G5_and_explained_to_the_owner(s, monkeypa
     assert not s.approvals and sent_to(BUYER) == []
 
 
-def test_G7_blocks_a_quote_with_margin_in_it_before_approval(s, monkeypatch):
+def test_G7_blocks_a_quote_with_margin_in_it_before_approval(s, monkeypatch, business_day):
     """The quote is a fixed template; the only free words in it are stored names. A buyer saved as "Best Margin
     Auto" puts a leak word in the text: draft_quote refuses before any approval exists."""
     s.parties["b_auto"] = s.get_party("b_auto").model_copy(update={"name": "Best Margin Auto"})
@@ -185,7 +198,7 @@ def test_G7_blocks_a_quote_with_margin_in_it_before_approval(s, monkeypatch):
 
 
 @pytest.mark.parametrize("tamper", ["margin", "floor value"])
-def test_G7_blocks_a_quote_with_margin_or_the_floor_value_before_send(s, monkeypatch, tamper):
+def test_G7_blocks_a_quote_with_margin_or_the_floor_value_before_send(s, monkeypatch, tamper, business_day):
     """A stored approval whose text no longer matches what draft_quote checked (a bug or a hand edit) is refused
     when the owner taps Approve: nothing reaches the buyer."""
     eid = demo_enquiry(s)
@@ -203,12 +216,23 @@ def test_G7_blocks_a_quote_with_margin_or_the_floor_value_before_send(s, monkeyp
     assert sent_to(BUYER) == []
 
 
-def test_G8_blocks_a_quote_on_a_stale_best_rate_and_fresh_rates_are_requested(s, monkeypatch):
+def test_G8_blocks_a_quote_on_a_stale_best_rate_and_fresh_rates_are_requested(s, monkeypatch, business_day):
+    from engine.landed import landed_per_kg
     # Navkar Steel (no other rate: costing keeps each supplier's latest quote), firm, just under Sharma's 84.20
-    # (a far lower rate is set aside as suspicious before costing), expired ten days ago
-    s.add_rate(Rate(party_id="s_new", material="MS angle", rate_per_kg_ex_gst=D("83.50"), gst_pct=D("18"),
-                    is_firm=True, basis=Basis.delivered, quoted_on=date.today() - timedelta(days=20),
-                    valid_until=date.today() - timedelta(days=10), confirmed_by_owner=True))
+    # (a far lower rate is set aside as suspicious before costing), expired ten days before the business day
+    navkar = s.add_rate(Rate(party_id="s_new", material="MS angle", rate_per_kg_ex_gst=D("83.50"), gst_pct=D("18"),
+                             is_firm=True, basis=Basis.delivered, quoted_on=bc.BUSINESS_DAY - timedelta(days=20),
+                             valid_until=bc.BUSINESS_DAY - timedelta(days=10), confirmed_by_owner=True))
+    # The contrast this test is about, on the business day: the cheapest landed rate is expired, the best fresh
+    # alternative (Sharma) is valid. Gupta is expired too (on purpose, in the seed), but dearer than Sharma.
+    book = {r.id: r for r in s.rates_for("MS angle")}
+    landed = {i: landed_per_kg(r, None)[0] for i, r in book.items()}
+    expired = {i for i, r in book.items() if r.valid_until < bc.BUSINESS_DAY}
+    fresh = set(book) - expired
+    (sharma,) = [i for i, r in book.items() if r.party_id == "s_sharma"]
+    (gupta,) = [i for i, r in book.items() if r.party_id == "s_gupta"]
+    assert navkar in expired and gupta in expired and sharma in fresh
+    assert landed[navkar] < min(landed[i] for i in fresh) == landed[sharma] < landed[gupta]
     eid = demo_enquiry(s)
     stale = lambda: s.get_result(eid).stale_rate_ids  # noqa: E731
     script(monkeypatch, [{"tool": "cost_enquiry", "input": {"enquiry_id": eid}},
@@ -220,6 +244,9 @@ def test_G8_blocks_a_quote_on_a_stale_best_rate_and_fresh_rates_are_requested(s,
                          {"text": "Asked for fresh rates; waiting for your approval."}])
     run = simulate(OWNER, "Pune Auto ko quote bhej do")["run_id"]
     assert stale(), "the stale rate should be the best one"
+    # the costing names exactly the stale rate that beats the fresh best: not every expired record (Gupta stays out)
+    # and never the fresh one it was compared with
+    assert stale() == [navkar] and gupta not in stale() and sharma not in stale()
     assert blocks(s, run) == ["G8"]
     (res,) = steps(s, run, StepType.tool_result, "draft_quote")
     assert "stale" in res.summary and "fresh rates" in res.summary  # the block tells the model what to do next

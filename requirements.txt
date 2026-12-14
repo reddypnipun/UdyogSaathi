@@ -7,3 +7,4 @@ python-dotenv>=1.0
 sqlalchemy>=2.0
 psycopg[binary]>=3.2
 pytest>=8.0
+phonenumbers>=9.0
