@@ -54,8 +54,7 @@ docker compose -f compose.yaml -f docker/compose.postgres.yaml down -v
 
 `down -v` also deletes this stack's own database volume (`udyogsaathi-local_pgdata`) and nothing else. The database
 is reachable only from the API container. This rehearses `DATABASE_URL` on PostgreSQL with the existing `SqlStore`;
-it is **not** the hosted schema-per-workspace / PgBouncer setup (that lives on the backend branch, see
-`docs/deploy/RUNBOOK.md`).
+it is **not** the hosted schema-per-workspace / PgBouncer setup (see `docs/deploy/RUNBOOK.md`).
 
 ## Smoke test
 
@@ -80,6 +79,20 @@ the end. It never runs `docker prune`. It checks:
   "Application shutdown complete"; Next.js exits 143, which is its normal SIGTERM exit) and nothing is left behind.
 
 `--keep` leaves the stack running and prints the exact `down` command.
+
+### Hosted image and genuine local acceptance
+
+Build the hosted dashboard with public path values only. The internal API URL is supplied to the web server at
+runtime, never during the browser build:
+
+```powershell
+docker build --build-arg NEXT_PUBLIC_HOSTED_MODE=1 --build-arg NEXT_PUBLIC_USE_MOCKS=0 --build-arg NEXT_PUBLIC_API_URL=/api -f docker/web.Dockerfile -t udyogsaathi-web:hosted web
+```
+
+The guarded browser/PgBouncer suite and its exact startup and teardown commands are in
+`docs/deploy/RUNBOOK.md`. Its test-only API server is outside the production image, and production hosted activation
+remains off. Regenerate `docker/constraints.txt` from the built API image by the procedure below whenever a Python
+dependency changes; it now includes both `argon2-cffi` and `phonenumbers`.
 
 ## Design notes
 

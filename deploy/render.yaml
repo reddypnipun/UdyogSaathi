@@ -1,67 +1,74 @@
-# TEMPLATE ONLY - NOT APPLIED. UdyogSaathi on Render (staging first). Read docs/deploy/RUNBOOK.md before using it.
-#
-# Do NOT create these services yet: hosted execution stays disabled until milestones 5.5-5.12 land (accounts,
-# workspaces, approvals, delivery safeguards). The API on `main` today has no login; exposing it publicly would let
-# anyone read and approve. Placeholders marked PENDING come from backend work that is not merged yet.
-#
-# It lives in deploy/, not the repository root, so connecting the repo to Render never picks it up by accident.
-# Every secret is `sync: false`: Render asks for it in the dashboard once; no value is stored in git.
-# Field names checked against https://render.com/docs/blueprint-spec on 2026-12-14.
-
+# Staging preparation template. Do not apply while HOSTED_ACTIVATION_ENABLED is False.
+# Operator steps and provider feasibility gates: docs/deploy/RUNBOOK.md.
+# Private API is reachable only from the public web service's server-side /api proxy.
 services:
-  # ---------------- API (FastAPI + agent + engine)
-  - type: web                      # PENDING decision: `pserv` (private, paid only) if the dashboard proxies it,
-                                   # see RUNBOOK "Same-origin routing"
+  - type: pserv
     name: udyogsaathi-api-staging
     runtime: docker
     dockerfilePath: ./docker/api.Dockerfile
     dockerContext: .
-    region: singapore              # closest Render region to India; must match the Supabase region's latency
-    plan: 1c-2g                    # see RUNBOOK "Sizing"; never `free` (512 MB, spins down, no shutdown guarantees)
-    numInstances: 1                # one process holds per-process state today: do not scale out until the backend
-                                   # confirms durable execution (milestone 5.8)
+    region: singapore
+    plan: 1c-2g
+    numInstances: 1
     healthCheckPath: /health
-    maxShutdownDelaySeconds: 30    # uvicorn finishes in-flight requests within 20 s (docker/api.Dockerfile)
-    autoDeployTrigger: "off"       # deploys are manual and owner-confirmed; never automatic to a public service
+    maxShutdownDelaySeconds: 60
+    autoDeployTrigger: "off"
     buildFilter:
-      paths: ["agent/**", "api/**", "engine/**", "shared/**", "requirements.txt", "docker/api.Dockerfile",
-              "docker/constraints.txt"]
+      paths: ["agent/**", "api/**", "engine/**", "shared/**", "requirements.txt", "docker/api.Dockerfile", "docker/constraints.txt"]
     envVars:
-      # --- runtime mode (safe values; each change is a release decision, see docs/deploy/ENVIRONMENT.md)
+      - key: STORAGE_MODE
+        value: hosted
+      - key: UDYOG_PUBLIC_ORIGINS
+        sync: false  # Exact HTTPS origin of the public web service; no path or wildcard.
+      - key: CONTROL_ADMIN_DATABASE_URL
+        sync: false  # Non-superuser control-schema owner, DIRECT connection; registration only.
+      - key: CONTROL_RUNTIME_DATABASE_URL
+        sync: false  # Restricted control role on transaction pooler.
+      - key: WORKSPACE_RUNTIME_DATABASE_URL
+        sync: false  # Restricted workspace role on transaction pooler.
+      - key: REGISTRATION_KINDS
+        value: business,trial
+      - key: REGISTRATION_MAX_ACCOUNTS
+        sync: false
+      - key: REGISTRATION_MAX_WORKSPACES
+        sync: false
+      - key: REGISTRATION_MAX_TRIAL_WORKSPACES
+        sync: false
+      - key: AGENT_EXECUTION_ENABLED
+        value: "1"
+      - key: AGENT_PROVIDER_BUDGET_UNITS
+        sync: false
+      - key: AGENT_WORKSPACE_BUDGET_UNITS
+        sync: false
+      - key: AGENT_TRIAL_BUDGET_UNITS
+        sync: false
+      - key: AGENT_UNITS_PER_JOB
+        sync: false
+      - key: AGENT_MAX_CONCURRENT
+        sync: false
+      - key: AGENT_MAX_CONCURRENT_PER_WORKSPACE
+        sync: false
+      - key: AGENT_MAX_QUEUED_PER_WORKSPACE
+        sync: false
       - key: USE_FAKE_LLM
-        value: "1"                 # staging smoke first; "0" only once GEMINI_API_KEY is set and approved
+        value: "1"
       - key: WHATSAPP_DRY_RUN
-        value: "1"                 # nothing is ever sent from staging
+        value: "1"
       - key: WHATSAPP_OUTBOUND_MODE
-        value: "cloud"             # with WHATSAPP_DRY_RUN=1 nothing is sent. NOT "manual" yet: on main, manual mode
-                                   # answers only Host 127.0.0.1/localhost, so Render's health check (Host =
-                                   # *.onrender.com) would get 403 and every deploy would fail. The hosted policy
-                                   # that replaces that check is PENDING (milestones 5.4/5.7); switch then.
+        value: manual
       - key: SIMULATE_ENABLED
-        value: "0"                 # /simulate has no login: never on a hosted service
+        value: "0"
       - key: ASSISTED_ENABLED
         value: "0"
       - key: LOCAL_MEDIA_ENABLED
         value: "0"
       - key: STT_PROVIDER
-        value: "fake"
+        value: fake
       - key: MARKET_FX_SOURCE
         value: "off"
-      - key: UNIT_NAME
-        sync: false
-      # --- secrets: entered in the Render dashboard, never in git
-      - key: DATABASE_URL          # Supabase shared pooler, see RUNBOOK "Supabase"
-        sync: false
       - key: GEMINI_API_KEY
-        sync: false
-      - key: OWNER_PHONE
-        sync: false
-      # - key: PENDING_HOSTED_EXECUTION_GATE   # name comes from the backend branch (5.3 fail-closed boundary);
-      # - key: PENDING_SESSION_SECRET          # and from 5.4 auth (session cookies, CSRF); do not invent them here
-      # - key: PENDING_CONTROL_PLANE_DATABASE_URL  # 5.4 restricted control-plane role
-      # PORT is set by Render (default 10000); the image listens on $PORT.
+        sync: false  # Needed only if a later release switches USE_FAKE_LLM to 0.
 
-  # ---------------- Dashboard (Next.js)
   - type: web
     name: udyogsaathi-web-staging
     runtime: docker
@@ -70,14 +77,19 @@ services:
     region: singapore
     plan: 0.5c-512mb
     numInstances: 1
-    healthCheckPath: /activity
-    maxShutdownDelaySeconds: 15
+    healthCheckPath: /api/health
+    maxShutdownDelaySeconds: 30
     autoDeployTrigger: "off"
     buildFilter:
       paths: ["web/**", "docker/web.Dockerfile", "docker/web.Dockerfile.dockerignore"]
     envVars:
-      # Render passes environment variables to Docker builds as build args; NEXT_PUBLIC_* are compiled in and public.
       - key: NEXT_PUBLIC_USE_MOCKS
         value: "0"
-      - key: NEXT_PUBLIC_API_URL   # PENDING: the public API URL today; "" / same-origin path once routing lands
-        sync: false
+      - key: NEXT_PUBLIC_HOSTED_MODE
+        value: "1"
+      - key: NEXT_PUBLIC_API_URL
+        value: /api  # Public same-origin path only, compiled at build time.
+      - key: UDYOG_API_INTERNAL_URL
+        sync: false  # Server-only private API root, e.g. http://<private-host>:<port>/.
+      - key: UDYOG_TRUST_EDGE_FORWARDED_FOR
+        value: "0"  # 1 only after staging verifies Render's edge APPENDS the client address (RUNBOOK "Client address").

@@ -183,6 +183,41 @@ def test_c1_local_startup_routes_and_shutdown_are_unchanged():
     assert deps._store is None  # closed at shutdown, as before
 
 
+def test_c1_hosted_health_reflects_runtime_and_engine_availability(hosted):
+    """5.10 readiness: an open in-memory runtime (no engine owner) is ready; one whose owner's engines answer is
+    ready; an owner whose engine fails, one missing an engine, and a closed runtime are all 503 (fail closed)."""
+    assert hosted.client.get("/health").status_code == 200
+
+    class Conn:
+        def __init__(self, ok): self.ok = ok
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def execute(self, _sql):
+            if not self.ok:
+                raise RuntimeError("database down")
+
+    class Engine:
+        def __init__(self, ok): self.ok = ok
+        def connect(self): return Conn(self.ok)
+
+    rt = hosted.runtime
+    rt._owner = SimpleNamespace(control=Engine(True), runtime=Engine(True))
+    try:
+        assert hosted.client.get("/health").status_code == 200
+        rt._owner = SimpleNamespace(control=Engine(True), runtime=Engine(False))
+        r = hosted.client.get("/health")
+        assert r.status_code == 503 and r.json() == {"detail": "hosted runtime unavailable"}
+        rt._owner = SimpleNamespace(runtime=Engine(True))  # no control engine
+        assert hosted.client.get("/health").status_code == 503
+    finally:
+        rt._owner = None
+    rt._closed = True
+    try:
+        assert hosted.client.get("/health").status_code == 503
+    finally:
+        rt._closed = False
+
+
 def test_c1_invalid_mode_refuses_startup_requests_and_store_access(monkeypatch):
     monkeypatch.setenv(wc.MODE_ENV, "Hosted")
     with pytest.raises(wc.InvalidExecutionMode):

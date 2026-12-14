@@ -1,52 +1,160 @@
-# Deployment runbook: Render + Supabase (staging first)
+# Hosted staging runbook: Render and Supabase
 
-Preparation only. Nothing here has been deployed, no Render service or Supabase project was created, and no
-credential exists. Follow it only when the release owner decides to stand up **staging**, after the gates in
-"Before anything is created" are met. Owner: Nipun (N3). Companion files: `deploy/render.yaml` (template),
-`docs/deploy/ENVIRONMENT.md` (variables), `docs/DOCKER.md` (images), `docs/CI.md` (quality gates).
+Owner: Nipun (infrastructure). This reconciles Nipun's Docker and deployment template with the accepted hosted
+backend and frontend through milestone 5.10. **Preparation only:** no cloud resource was created. The normal
+`api.main:app` still has `HOSTED_ACTIVATION_ENABLED = False` and refuses `STORAGE_MODE=hosted`, even if an
+environment variable or a test toggles a gate. Cloud staging needs the separate 5.11 provider verification and
+the later explicit hosted activation decision. Do not apply `deploy/render.yaml` yet.
 
-Provider facts below were read from the official docs on 2026-12-14 and are marked **[verified]** with the page.
-Everything else is **[assumption]** or **[pending]** (needs unmerged backend work) and must be confirmed.
+## Architecture and release boundary
 
-## 1. Before anything is created (hard gates)
+Browser HTTPS -> one public Next.js web service -> same-origin `/api/*` route handler -> private FastAPI service
+(`/*`, `/api` stripped) -> PostgreSQL. The API has one instance, one bounded durable worker pool, and a UTC clock
+synchronized by the host. The web proxy forwards the session cookie, exact browser Origin, CSRF token and intended
+workspace header. It does not expose the private API address to browser JavaScript. A `__Host-udyog_session` cookie
+is Secure, HttpOnly, SameSite=Lax and Path=/; the browser can only set/use it through HTTPS on the web host. No
+cross-origin browser API access is configured in hosted mode.
 
-1. Milestones 5.4 (auth) and 5.5 (workspace lifecycle) are merged to `main`, and the backend owner confirms the
-   hosted policy that replaces today's "localhost only" protections. **The API on `main` today has no login: it must
-   never be reachable from the internet.**
-2. Hosted execution stays disabled (5.3 fail-closed boundary) until milestone 5.12 acceptance.
-3. CI is green on the release commit (`docs/CI.md`), including `docker`.
-4. `docker/smoke_test.py --postgres` passes on the release commit.
-5. The release owner has approved creating paid resources, in writing.
+Three application database URLs have different roles and purposes:
 
-## 2. Target architecture
-
-```
-browser --HTTPS--> Render (TLS ends at Render's proxy)
-                     |-- udyogsaathi-web   (Next.js, docker/web.Dockerfile)
-                     |-- udyogsaathi-api   (FastAPI, docker/api.Dockerfile, 1 instance)
-                                |
-                                +--TLS--> Supabase Postgres via the shared pooler (Supavisor)
-                                           runtime: restricted role, schema per workspace   [pending 5.2/5.3]
-                                           auth control plane: separate restricted role     [pending 5.4]
-                                           migrations: admin role, run manually             [pending]
-WhatsApp: manual, owner-confirmed sending only (Click-to-Chat). No automated outbound delivery.
-```
-
-### Same-origin routing [pending decision]
-
-The hosted design wants the dashboard and API on one origin (secure cookies without cross-site rules, no CORS).
-Today the browser calls `NEXT_PUBLIC_API_URL` directly. Options, in order of preference:
-
-| Option | How | Trade-offs |
+| Variable | Role and endpoint | Application use |
 |---|---|---|
-| A. Next.js proxies `/api/*` to the API | `rewrites()` in `web/next.config.ts` to the API's internal URL; `NEXT_PUBLIC_API_URL=/api` | One public service. Needs Priyanshu's change and a path prefix agreed with Tarang. The API can be a private service (paid; free services cannot receive private-network traffic **[verified: render.com/docs/free]**). |
-| B. One custom domain, path routing at a proxy | e.g. a small reverse-proxy service in front of both | Extra service to run. |
-| C. Static-site rewrite to the API | Render static-site `routes` | Our dashboard is a Node server, not a static site; whether a rewrite to another service proxies content is **not stated** in the docs. Not recommended. |
+| `CONTROL_ADMIN_DATABASE_URL` | **Non-superuser** control-schema owner, direct PostgreSQL only | Self-service registration and schema provisioning. No operator superuser credential in the app. |
+| `CONTROL_RUNTIME_DATABASE_URL` | Restricted control role, transaction pooler | Sessions, membership, directory and job control state. |
+| `WORKSPACE_RUNTIME_DATABASE_URL` | Restricted workspace role, transaction pooler | Workspace data and fenced writes. No control-schema grants. |
 
-Until this lands, staging can only run cross-origin (API CORS is `*` in cloud mode on `main`), which is acceptable
-for a private, auth-less smoke at most. Decide A vs B with Tarang (API) and Priyanshu (web) before 5.9.
+The runtime URL factories disable server-side prepared statements (`prepare_threshold=None`) and use request/transaction
+scoped connections. No session-level `SET`, temporary table, session advisory lock or `LISTEN` is used in pooled
+requests. The provisioner uses a transaction advisory lock on the **direct** connection. Verify the exact chosen
+pooler and custom-role connection behavior in 5.11; a successful local PgBouncer test does not establish Supabase
+feasibility.
 
-## 3. Render
+## Privileged operator procedure (not application startup)
+
+1. Create a separate staging project and backup policy. Record the database name and the **direct** administrative
+   endpoint. The operator keeps the bootstrap superuser credential outside Render and outside the application.
+   Before changes, take a restorable database backup. Verify UTC time synchronization and that the API will have
+   exactly one instance.
+2. Using the privileged direct connection, create three distinct SCRAM login roles: a non-superuser owner, a
+   restricted control runtime role and a restricted workspace runtime role. Revoke database CONNECT/TEMPORARY from
+   PUBLIC and CREATE on `public` from PUBLIC; grant CONNECT to the three roles and database CREATE only to the
+   owner. Each role must be NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, NOINHERIT, with no
+   membership in a more privileged role and an empty search path. Set passwords through a protected secret path,
+   never a shell argument, SQL log or repository file. The local reference implementation and its identity checks
+   are `api/tests/auth_pg_provision.py` and `api/tests/auth_pg_env.py`; cloud role creation must be reviewed against
+   the provider's actual privilege model in 5.11.
+3. Configure `CONTROL_ADMIN_DATABASE_URL` for that **owner** on the direct endpoint. With the approved application
+   code and its CLI, execute these commands in order from a privileged operator shell. They are explicit steps,
+   never startup hooks or Render pre-deploy commands:
+
+   ```text
+   python -m api.auth_admin migrate
+   python -m api.auth_admin grant-control-role --role <control-runtime-role>
+   python -m api.auth_admin install-authorization --runtime-role <workspace-runtime-role>
+   python -m api.auth_admin check-privileges
+   python -c "import os; from api.workspace_storage import make_runtime_engine; from api.authorization_sql import verify_authorization; e=make_runtime_engine(os.environ['WORKSPACE_RUNTIME_DATABASE_URL']); verify_authorization(e); e.dispose()"
+   ```
+
+   `migrate` creates or upgrades the **control schema to v3** (the released v2->v3 path); it refuses unknown,
+   damaged or unstamped schemas. `install-authorization` creates/verifies the hardened `udyog_authz` SECURITY
+   DEFINER functions and grants EXECUTE only to the workspace runtime role. `check-privileges` needs both restricted
+   URLs and verifies exact effective control grants and workspace-role exclusion. Also call
+   `api.authorization_sql.verify_authorization` using the workspace runtime engine before opening staging: that verifies
+   function ownership, definition, search path and EXECUTE grants against the installed release. A mismatch blocks
+   consequential writes; do not bypass it.
+4. Set an initial operator account through `python -m api.auth_admin create-user --username <name>` (password is
+   prompted securely). Provision a business or trial workspace with
+   `python -m api.auth_admin provision-workspace --kind business|trial --runtime-role <workspace-runtime-role> --owner <name>`;
+   optionally supply `--unit-name`, `--city` and `--gstin` for a business. Record the returned workspace ID, then
+   verify it with `workspace-status --workspace-id <id>`. To add a member, use
+   `add-membership --username <name> --workspace-id <id> --role member`. If an existing released workspace is v1,
+   suspend it, run `migrate-workspace --workspace-id <id> --runtime-role <workspace-runtime-role>` to reach
+   **workspace schema v2** and restore runtime grants, verify it, then reactivate it. Migration refuses unknown
+   stamps and incompatible layout; do not manually edit its version counter. A newly provisioned workspace uses
+   the current schema version. Public registration, when enabled, uses the same guarded provisioner atomically.
+5. Configure the application variables in the host secret store. Set an exact HTTPS `UDYOG_PUBLIC_ORIGINS` entry
+   for the web host, the three database URLs, `REGISTRATION_KINDS` plus all three explicit registration caps, and
+   `AGENT_EXECUTION_ENABLED=1` plus provider/workspace/trial unit budgets, units per job and concurrency/queue
+   limits. Choose values from the staging capacity plan; the code refuses missing values. Keep `USE_FAKE_LLM=1`,
+   `WHATSAPP_DRY_RUN=1`, simulation/media/assisted routes off and market lookup off for the initial smoke. The
+   production hosted activation constant remains False until its own release. Do not set a public activation env
+   var: none exists.
+6. Build the web image with `NEXT_PUBLIC_HOSTED_MODE=1`, `NEXT_PUBLIC_USE_MOCKS=0` and
+   `NEXT_PUBLIC_API_URL=/api`. Set `UDYOG_API_INTERNAL_URL` at **web runtime only** to the private API root ending
+   in `/`. It is not a `NEXT_PUBLIC_*` value. No database URL, provider key, password, token, full recipient or
+   private service address is bundled into the frontend.
+
+## Health, shutdown and release
+
+- API `/health` answers 200 only after hosted startup verification and while control and workspace roles can each
+  run a database probe and at least one configured worker is alive. It answers 503 on unavailable runtime or DB.
+  Web `/api/health` traverses the same proxy and is the template's public readiness path. The default local Docker
+  image still uses its existing `/activity` smoke path.
+- The API image runs one Uvicorn worker. Uvicorn has a 20-second request drain; hosted runtime shutdown then stops
+  and joins agent workers before disposing engines, with a total 30-second runtime deadline. The template reserves
+  60 seconds for API shutdown. If work remains past the deadline, engines stay open rather than being disposed
+  underneath an active request or worker; the host then terminates the process. Confirm the provider's actual
+  signal and grace behavior in 5.11.
+- Deploy web and API only after code activation and a green staging acceptance. Verify HTTPS, host-only cookie,
+  exact Origin refusal, CSRF refusal, workspace header refusal, restricted pooled roles, schema versions, atomic
+  function readiness, registration and quota caps, and no provider operation. Inspect logs for secret leakage.
+- Roll back the web build first when a frontend/API contract changes, then API. Application rollback never
+  reverses schema migrations. Stop traffic before restoring the database backup and deploy the matching release.
+  Test rollback on staging. Never run the privileged migration commands automatically at each app restart.
+
+## Local acceptance and CI
+
+The ordinary `docker/smoke_test.py` retains the local in-memory/PostgreSQL paths. The genuine hosted suite uses
+only the accepted disposable `udyogsaathi-pg-auth` and `udyogsaathi-pgbouncer-auth` containers. It checks their
+identity, ACLs, ownership and cleanup report; it never touches the 5.2 PoC. Build the hosted web first, then:
+
+```powershell
+$env:NEXT_PUBLIC_HOSTED_MODE='1'; $env:NEXT_PUBLIC_API_URL='/api'; $env:NEXT_PUBLIC_USE_MOCKS='0'
+cd web; npm run build; cd ..
+.\.venv\Scripts\python.exe -m api.tests.auth_pg_provision preflight
+.\.venv\Scripts\python.exe -m api.tests.auth_pg_provision up
+.\.venv\Scripts\python.exe -m api.tests.auth_pg_provision run --pooled --suite browser
+.\.venv\Scripts\python.exe -m api.tests.auth_pg_provision status
+.\.venv\Scripts\python.exe -m api.tests.auth_pg_provision teardown
+```
+
+The browser suite uses installed Chrome via `playwright-core` (`UDYOG_ACCEPTANCE_CHROME` can select another
+installed executable), a disposable local HTTPS certificate, actual Next production server, real HTTP, the
+test-only `api.tests.hosted_test_server` entry point, FakeLLM and restricted PostgreSQL/PgBouncer roles. It mocks
+only external providers and never opens the generated WhatsApp URL. The test entry point is excluded from the API
+image and requires an explicit test marker, loopback origin, FakeLLM and dry run. The normal API entry point remains
+closed. CI runs offline Python, frontend checks, both builds, Docker smoke and secret scan. The database/browser
+suite is opt-in because it requires the guarded disposable environment and an installed browser; its run evidence
+must be attached to the 5.10 acceptance.
+
+## 5.11 provider verification gates
+
+Confirm private-service routing and Blueprint field support, direct owner access, custom role support through the
+chosen transaction pooler, role and function grants, exact TLS/Origin behavior, health and termination semantics,
+NTP/UTC and budget sizing on an isolated staging provider setup. No Render or Supabase resource is created by 5.10.
+
+## Client address for throttling
+
+Login and registration throttle per client address (`api/auth.py`; IPv6 grouped by /64) and per username. The API
+never reads forwarded headers itself; it uses the ASGI client address, which uvicorn rewrites from
+`X-Forwarded-For` only for peers in `FORWARDED_ALLOW_IPS`. With `*`, uvicorn takes the **leftmost** entry, which a
+browser can write. The web proxy therefore never relays the browser's `X-Forwarded-For`:
+
+- `UDYOG_TRUST_EDGE_FORWARDED_FOR=0` (template default): no client address is sent. Every login and registration
+  shares the web service's address bucket. This is safe (more throttling, never less) but one abusive client can
+  delay sign-ins for everyone; the per-username bucket still limits guessing on each account.
+- `UDYOG_TRUST_EDGE_FORWARDED_FOR=1`: the proxy sends exactly one value, the rightmost `X-Forwarded-For` entry,
+  and only if it is a plain IP literal. Enable it only after 5.11 verifies on staging that the edge in front of the
+  web service **appends** the connecting address (send a forged header and confirm the API buckets by the real
+  address), and that the API is reachable only from the web service.
+
+## Retained provider reference (Nipun, read from official docs on 2026-12-14)
+
+Kept from the original runbook because the hosted design did not change these facts. **[verified]** items cite the
+page read then; **[assumption]** items must still be confirmed in 5.11. Where the hosted design superseded a line,
+the hosted rule above wins and the line is adapted here.
+
+### Render
 
 **[verified]** (render.com/docs/blueprint-spec, /docker, /free, /deploys, /health-checks, /web-services,
 /environment-variables, /disks, /rollbacks):
@@ -54,15 +162,15 @@ for a private, auth-less smoke at most. Decide A vs B with Tarang (API) and Priy
 - A web service must bind `0.0.0.0` on `PORT` (default **10000**). Both images read `$PORT`.
 - Docker services are built with **BuildKit**; `.dockerignore` is honoured. Dockerfile-specific ignore files
   (`docker/*.Dockerfile.dockerignore`) are **not mentioned** in the docs **[assumption: BuildKit honours them]**.
-  Render builds from a git clone, so `.env` and `.venv` are absent anyway; verify on the first build by checking the
-  image size and that `web/node_modules` was not sent.
+  Verify on the first build that `web/node_modules`, `.env` and the API test-only entry point are absent.
 - Environment variables are passed to Docker builds as build args (so `NEXT_PUBLIC_*` reach `next build`).
 - TLS is terminated at Render's load balancer, which forwards plain HTTP to the service.
-- Free instances: 0.1 CPU / 512 MB, spin down after 15 minutes idle (about a minute to wake), 750 hours per month,
-  single instance, no persistent disk, no private-network inbound, may be restarted at any time. **Not suitable for
-  the API.** Pre-deploy commands are for paid services only.
-- Filesystem is ephemeral. A persistent disk disables zero-downtime deploys. The app needs no disk: all state is in
-  PostgreSQL (`DATABASE_URL`). Never run with an empty `DATABASE_URL` on a host (in-memory data is lost).
+- Free instances: 0.1 CPU / 512 MB, spin down after 15 minutes idle, 750 hours per month, single instance, no
+  persistent disk, **no private-network inbound**, may be restarted at any time. **Not suitable for the API**, and
+  the hosted design needs a private (paid) API service. Pre-deploy commands are for paid services only (and the
+  privileged migration steps above must never be one).
+- Filesystem is ephemeral; the app needs no disk (all state is in PostgreSQL). A persistent disk disables
+  zero-downtime deploys.
 - Zero-downtime deploys: the new instance must pass health checks; 60 s after it is live the old one gets
   **SIGTERM**, then **SIGKILL** after `maxShutdownDelaySeconds` (default 30, max 300).
 - Health checks: HTTP 2xx/3xx within 5 s. During a deploy, traffic moves only when all new instances pass; after
@@ -73,20 +181,15 @@ for a private, auth-less smoke at most. Decide A vs B with Tarang (API) and Priy
 - `autoDeployTrigger`: `commit`, `checksPass` or `off`. The template uses `off`: deploys are manual.
 - Regions include Singapore (closest to India).
 
-**[assumption]** Render sets `FORWARDED_ALLOW_IPS=*` for Python services (listed among Python defaults on the
-environment-variables page); whether `X-Forwarded-For` / `X-Forwarded-Proto` are sent is **not stated**. Login
-throttling (5.4) and secure-cookie logic must not trust client IPs or scheme until this is verified on staging.
+**[assumption]** Render sets `FORWARDED_ALLOW_IPS=*` for Python services; whether `X-Forwarded-For` /
+`X-Forwarded-Proto` are sent is **not stated**. Throttling and secure-cookie behaviour must not trust client
+addresses or scheme until verified on staging (see "Client address for throttling").
 
-### Sizing **[assumption, verify with staging metrics]**
+Sizing **[assumption, verify with staging metrics]**: API `1c-2g` (Python, SQLAlchemy, Argon2id hashing and the
+agent worker pool; `0.5c-512mb` is likely too tight), web `0.5c-512mb` (`next start` plus the `/api` proxy; raise if
+memory alerts fire). Keep the API at `numInstances: 1` (the hosted design assumes a single instance).
 
-| Service | Plan in template | Why |
-|---|---|---|
-| API | `1c-2g` | Python + SQLAlchemy + google-genai, one uvicorn worker; agent runs are CPU-light but memory spikes on large prompts. `0.5c-512mb` is likely too tight. |
-| Web | `0.5c-512mb` | `next start` for a small dashboard. Raise if memory alerts fire. |
-
-Scale the API only after 5.8 (durable execution, quotas, restart safety); until then `numInstances: 1`.
-
-## 4. Supabase
+### Supabase
 
 **[verified]** (supabase.com/docs/guides/database/connecting-to-postgres, /connection-management,
 /platform/compute-and-disk, /platform/ipv4-address, /platform/billing-on-supabase, /pricing,
@@ -94,24 +197,19 @@ Scale the API only after 5.8 (durable execution, quotas, restart safety); until 
 
 | Connection | Host : port | User | Use for |
 |---|---|---|---|
-| Direct | `db.<ref>.supabase.co:5432` | `postgres` (or a role) | Migrations, dumps. **IPv6 only** unless the paid IPv4 add-on (Pro+). |
+| Direct | `db.<ref>.supabase.co:5432` | `postgres` (or a role) | Operator steps, owner URL, dumps. **IPv6 only** unless the paid IPv4 add-on (Pro+). |
 | Shared pooler, session mode | `aws-<n>-<region>.pooler.supabase.com:5432` (copy from the Connect dialog) | `<role>.<ref>` | Persistent servers when direct is not reachable. IPv4. |
-| Shared pooler, transaction mode | same host, `:6543` | `<role>.<ref>` | Many short connections. IPv4. No prepared statements, no session state (SET, advisory locks, LISTEN/NOTIFY, temp tables). |
+| Shared pooler, transaction mode | same host, `:6543` | `<role>.<ref>` | Hosted restricted runtime roles. IPv4. No prepared statements, no session state. |
 | Dedicated pooler (PgBouncer) | `db.<ref>.supabase.co:6543` | `postgres` | Pro+ only, transaction mode. |
 
-- `api/store_sql.py` already disables server-side prepared statements for PostgreSQL (`prepare_threshold=None`),
-  so transaction mode is compatible on `main`.
 - Use `sslmode=require` at least; `verify-full` with the CA certificate from Database settings is better. Turn on
-  "enforce SSL" in Database settings.
-- Custom roles connect through the pooler as `<role>.<ref>`. Create one restricted role per purpose (runtime,
-  control plane, admin) **[pending: exact grants come from the 5.2-5.4 work]**.
-- Percent-encode special characters in passwords inside URLs.
+  "enforce SSL" in Database settings. Percent-encode special characters in passwords inside URLs.
+- **[assumption]** Render's outbound connections are IPv4, so the direct IPv6 host may be unreachable from Render.
+  `CONTROL_ADMIN_DATABASE_URL` must be direct (the provisioner's transaction advisory lock and DDL), so registration
+  may need the IPv4 add-on, or stay disabled (`REGISTRATION_KINDS` empty) with operator provisioning from a machine
+  with IPv6. Verify with a one-off connection test in 5.11.
 
-**[assumption]** Render's outbound connections are IPv4, so the direct IPv6 host may be unreachable from Render:
-plan on the shared pooler for runtime and run migrations from a machine with IPv6 (or buy the IPv4 add-on).
-Verify with a one-off connection test from staging before the first migration.
-
-### Connection budget
+Connection budget:
 
 | Compute | Max DB connections | Pooler max clients | Default pool size (per role) |
 |---|---|---|---|
@@ -120,111 +218,59 @@ Verify with a one-off connection test from staging before the first migration.
 | Small | 90 | 400 | 15 |
 | Medium | 120 | 600 | 15 |
 
-SQLAlchemy's default pool is 5 connections + 10 overflow per process. One API instance therefore uses at most 15
-pooler clients per role today; with schema-per-workspace on one role, the budget does not grow with workspaces.
-Keep `instances x (pool_size + max_overflow)` well under the pool size for that role, leave headroom for
-migrations and the dashboard, and revisit when 5.3's request-scoped access is merged **[pending]**.
+The single hosted API process holds at most 10 pooled clients per restricted role (control and workspace engines:
+`pool_size=5` + `max_overflow=5` each). The owner (admin) engine uses NullPool in the bootstrap: one direct
+connection per concurrent registration, held only for that operation and not pooled. Keep `instances x 10` under each role's pool size, and leave headroom for operator sessions and backups.
 
-### Plan limits
+Plan limits: Free has a 500 MB database, is **paused after 1 week of inactivity**, 2 active projects, **no automatic
+backups**, 1-day logs. Pro has daily backups kept 7 days; PITR is a paid add-on. **Free is fine for a throwaway
+staging; production needs Pro**, plus `supabase db dump` exports before every migration on any plan.
 
-Free: 500 MB database, **paused after 1 week of inactivity**, 2 active projects, **no automatic backups**, 1-day
-logs. Pro: daily backups kept 7 days; PITR is a paid add-on. **Free is fine for a throwaway staging; production
-needs Pro** (no pausing, backups), plus `supabase db dump` exports before every migration on any plan.
-
-## 5. Step-by-step: first staging deployment (when the gates in section 1 are met)
-
-1. **Supabase (staging project, Singapore / Mumbai region).** Create it in the agreed organisation. Enforce SSL.
-   Create the restricted roles from the backend's role script **[pending]**. Record the pooler host and roles in the
-   team's secret store (not in git, not in chat).
-2. **Schema.** Run the backend's migration step manually with the admin connection **[pending: command from 5.3]**.
-   CI never migrates. Take `supabase db dump` first once data exists.
-3. **Render blueprint.** Copy `deploy/render.yaml`, fill the PENDING items agreed by then, review it in a PR,
-   then create the services from it in the Render dashboard (New, Blueprint, path `deploy/render.yaml`)
-   **[assumption: the Blueprint path is selectable; otherwise copy it to the root on a release branch]**.
-4. **Secrets.** Enter every `sync: false` value in the dashboard: `DATABASE_URL` (runtime role, pooler, `sslmode=require`),
-   `OWNER_PHONE`, `UNIT_NAME`, later `GEMINI_API_KEY`. Keep `USE_FAKE_LLM=1`, `WHATSAPP_DRY_RUN=1` for the first deploy.
-5. **Deploy manually** (autoDeploy is off) the API, then the dashboard with the API's URL.
-6. **Run the staging acceptance checklist** (section 8). Only then switch `USE_FAKE_LLM=0` with a key, as a
-   separate, recorded change.
-
-## 5a. Free-tier staging with a keep-alive monitor (demo / staging only)
-
-The team may run staging on free plans, with an external uptime monitor (e.g. any HTTP uptime service) pinging the
-app so it does not sleep. What that fixes and what it does not:
+### Free-tier staging with a keep-alive monitor (demo / staging only)
 
 | Problem | Fixed by pinging? | What to do |
 |---|---|---|
-| Render free web service spins down after 15 min idle **[verified: render.com/docs/free]** | Yes, with a ping every 5-10 min | Ping the API |
-| Render free hours: 750 per workspace per month **[verified]**; one always-on service uses ~744 | **No: pinging two services exceeds it** and both get suspended until next month | Keep only the API awake (the dashboard may sleep, about 1 min to wake), or run both on one paid plan |
-| Supabase Free pauses a project after 1 week of inactivity **[verified: supabase.com/pricing]** | Only if the ping reaches the database. `/health` does **not** query it | Ping a route that reads the database (today `GET /rates`). Once 5.4 puts it behind login, the backend must provide a read-only, unauthenticated database health route **[pending]**, that returns no data |
-| 512 MB RAM / 0.1 CPU on Render Free **[verified]** | No | Expect slow agent runs; watch memory; move to `1c-2g` if it is restarted for memory |
-| Render may restart free services at any time **[verified]** | No | An agent run in progress is lost until 5.8 (durable execution) |
-| No automatic backups on Supabase Free **[verified]** | No | Scheduled `supabase db dump` (e.g. daily) to storage the team controls; test a restore once |
+| Render free web service spins down after 15 min idle **[verified]** | Yes, every 5-10 min | Ping the web `/api/health` |
+| Render free hours: 750 per workspace per month **[verified]** | **No: pinging two services exceeds it** | The hosted API must be a paid private service anyway |
+| Supabase Free pauses after 1 week of inactivity **[verified]** | Yes now: hosted `/health` probes both runtime roles | Ping the web `/api/health` (it reaches the API's database probe) |
+| Render may restart free services at any time **[verified]** | No | Durable jobs recover (5.8); an interrupted attempt is retried or reported |
+| No automatic backups on Supabase Free **[verified]** | No | Scheduled `supabase db dump` to storage the team controls; test a restore once |
 
-**[assumption]** Neither provider's docs, as read on 2026-12-14, forbid keep-alive pings; re-check their terms
-before relying on it. Use this only for demo and staging data. **Production stays on paid plans** (Render paid
-instance for the API, Supabase Pro): no sleeping, no pausing, daily backups.
+**[assumption]** Neither provider's docs, as read on 2026-12-14, forbid keep-alive pings; re-check their terms.
+Demo and staging data only. **Production stays on paid plans.**
 
-## 6. Startup and shutdown
+### Monitoring, logs and secrets
 
-- API start: `uvicorn api.main:app --host 0.0.0.0 --port $PORT --workers 1 --timeout-graceful-shutdown 20`. The
-  lifespan opens (and on an empty database creates and seeds) the store before `/health` answers; a database it
-  cannot open stops the process (exit code 3, `StoreInitError` naming only the error class, never the URL), so
-  Render keeps the previous version **[verified locally 2026-12-14 with an unreachable `DATABASE_URL`]**.
-- API stop: SIGTERM, in-flight requests finish (max 20 s), the store closes its connections. `maxShutdownDelaySeconds:
-  30` leaves margin before SIGKILL. Long agent runs are not resumable yet (5.8): a deploy during a run can cut it off.
-- Dashboard: `next start` on `$PORT`; SIGTERM exits immediately (exit 143), it holds no state.
-- Deploy order when the API contract changes: API first (backward compatible), then dashboard.
+- **Health:** Render checks `/health` (API) and `/api/health` (web, hosted). An external uptime check on the web
+  path every 5 minutes alerts the release owner.
+- **What to watch:** 5xx rate, health latency, memory against the plan, restarts, pooled connections per role vs
+  pool size, database size against the plan limit, 429s (quotas, throttling), job states `failed`/`interrupted`.
+- **Log hygiene (already in the code):** phone numbers masked to the last 4 digits, no message bodies, no tokens,
+  no database URLs; provider errors are replaced by our own messages.
+- **Before every release:** no log of database URLs, keys, session tokens or full numbers in new code; secret scan
+  green in CI; `.env` never in an image (smoke test); `NEXT_PUBLIC_*` contain nothing private; rotate any secret
+  that appears in a log, a screenshot or a chat, immediately.
 
-## 7. Monitoring, logs and secrets
+### Staging acceptance checklist (hosted)
 
-- **Health:** Render HTTP health checks on `/health` (API) and `/activity` (web). External uptime check on the same
-  paths every 5 minutes, alerting the release owner.
-- **What to watch:** 5xx rate, `/health` latency, memory against the plan, restarts, Supabase connections in use vs
-  pool size, database size against the plan limit, Gemini 429s / 503s (`AgentUnavailable`).
-- **Log hygiene (already in the code):** phone numbers masked to the last 4 digits (`api/whatsapp.py mask_phone`),
-  no message bodies, no tokens; `AgentUnavailable` returns our own message, never provider text.
-- **Checklist before every release:** no `print`/log of `DATABASE_URL`, keys or full numbers in new code; secret
-  scan green in CI; `.env` never in an image (smoke test); `NEXT_PUBLIC_*` contain nothing private; Render log
-  streams (if added) go only to a destination the team controls; rotate any secret that appears in a log, a
-  screenshot or a chat, immediately.
-
-## 8. Staging acceptance checklist
-
-- [ ] `GET /health` 200 over HTTPS; HTTP redirects to HTTPS.
-- [ ] `GET /capabilities` shows `dry_run: true`, `simulation: false`, `assisted_import: false`.
-- [ ] `POST /simulate/message` answers 404/403 (simulate is off).
-- [ ] The dashboard loads, shows "Simulated / dry run", and loads the rate book from the API (no mock badge).
-- [ ] Restart the API from the dashboard: data survives (PostgreSQL, not in-memory).
-- [ ] Database connections from the API stay within the budget in section 4.
-- [ ] No secret, full phone number or message body in Render logs after a test flow.
-- [ ] Unauthenticated requests are refused on every protected route **[pending 5.4 policy tests]**.
-- [ ] Session cookies are `Secure`, `HttpOnly`, `SameSite` as designed behind Render's proxy **[pending 5.4]**.
-- [ ] Workspace isolation holds across two test workspaces **[pending 5.3/5.5 acceptance tests]**.
-- [ ] Nothing was sent to WhatsApp (dry run log lines only).
+- [ ] Web `/api/health` 200 over HTTPS; HTTP redirects to HTTPS; the API has no public URL.
+- [ ] Hosted-refused routes (`/capabilities`, `/simulate/*`, `/market`, local decide, settings changes) answer 403.
+- [ ] Login sets `__Host-udyog_session` with `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`; wrong Origin, missing
+      CSRF and a foreign workspace header are refused.
+- [ ] Registration discloses mock verification; trial workspaces show fictional data and no outbound actions.
+- [ ] Workspace isolation holds across two test workspaces; a member gets no owner controls.
+- [ ] Throttling buckets by the real client address, or deliberately by one shared bucket (see above).
+- [ ] Restart the API: data, sessions and queued jobs survive; shutdown leaves no worker or open transaction.
+- [ ] Pooled connections stay within the budget above.
+- [ ] No secret, full phone number or message body in Render logs after a test flow; nothing was sent to WhatsApp.
 - [ ] A rollback to the previous deploy works and the database is untouched.
 
-## 9. Rollback
+### Rollback detail
 
-1. **Application:** Render, service, Deploys, "Rollback" on the last good deploy (reuses its build and env vars;
-   turns auto-deploy off, which is already off). Do the API and dashboard separately; roll back the dashboard
-   first if a contract change is involved.
+1. **Application:** Render, service, Deploys, "Rollback" on the last good deploy (reuses its build and env vars).
+   Roll back the web service first if a contract change is involved, then the API.
 2. **Configuration mistake:** restore the previous env var value, then redeploy the same commit.
 3. **Database:** application rollbacks never touch the database. Migrations must be backward compatible for one
-   release (expand, then contract later). If a migration must be undone: stop the API (scale to 0 or suspend),
-   restore from the `supabase db dump` taken before the migration (or Pro daily backup / PITR), then deploy the
-   matching application version. Practise this on staging before the first production migration.
+   release. To undo one: stop the API, restore the dump taken before the migration (or Pro backup / PITR), then
+   deploy the matching application version. Practise this on staging before the first production migration.
 4. **Leaked secret:** rotate it at the provider first, update it in Render, redeploy, then investigate.
-
-## 10. Remaining integration requirements
-
-| Item | Owner | Blocks |
-|---|---|---|
-| Hosted-execution gate, session/CSRF secrets, control-plane DB URL: names and semantics | Backend (Tarang) | Final `render.yaml`, staging |
-| Hosted replacement for manual mode's localhost Host/Origin check (verified: `/health` with `Host: *.onrender.com` gets 403 in manual mode, so Render health checks would fail) | Backend | Any hosted `manual` mode |
-| Migration command and restricted role grants (runtime, control plane, admin) | Backend | Supabase setup |
-| Same-origin routing (option A or B) and `NEXT_PUBLIC_API_URL` | Web (Priyanshu) + backend | Secure cookies, 5.9 |
-| `output: "standalone"` in `web/next.config.ts` (smaller image, faster deploys) | Web | Nice to have |
-| Trusted-proxy / client-IP rules for throttling behind Render | Backend | 5.4 throttling on hosted |
-| Pooler mode choice (transaction vs session) with request-scoped access | Backend | Connection budget |
-| Durable execution before scaling or frequent deploys | Backend (5.8) | `numInstances > 1` |

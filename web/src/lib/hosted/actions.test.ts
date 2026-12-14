@@ -5,7 +5,7 @@ import type { Audit, Membership, Review } from "./types";
 
 const owner: Membership = { workspace_id: "w1", role: "owner", kind: "business", state: "active", unit_name: "Factory", verification: "pending" };
 const pending: Review = { approval_id: "a1", action: "send_message", status: "pending", preview_text: "Exact", workspace_kind: "business", can_approve: true, refusal: null, review_revision: "revision", recipient: null, recipient_permission: true };
-const issued: Audit[] = [{ at: "2026-12-14T00:00:00Z", actor: "owner", event: "manual_link_issued", detail: "" }];
+const issued: Audit[] = [{ at: "2026-12-14T00:00:00Z", actor: "owner", event: "manual_link_issued", detail: { phone_last4: "5678" } }];
 
 test("owner can manage and decide an exact ready review", () => {
   assert.equal(hostedActions(owner, pending).manageContacts, true);

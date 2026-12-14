@@ -47,6 +47,8 @@ jobs:
       - run: pip install -r requirements.txt -c docker/constraints.txt
       - name: Byte-compile (syntax gate)
         run: python -m compileall -q agent api engine shared scripts
+      - name: Hosted production gate remains closed
+        run: python -c "from api.workspace_context import HOSTED_ACTIVATION_ENABLED; assert HOSTED_ACTIVATION_ENABLED is False"
       - name: Tests (agent, api, shared)
         # -rs lists every skip with its reason, so expected opt-in skips are told apart from failures.
         run: python -m pytest -q -rs agent api shared --junitxml=pytest-agent-api.xml
@@ -71,8 +73,7 @@ jobs:
         if: always()
         run: python .github/scripts/junit_summary.py pytest-engine.xml >> "$GITHUB_STEP_SUMMARY"
 
-  # Dashboard: lockfile install, lint, type check, unit tests. Its production build is gated by the docker job,
-  # which builds the real image (npm run build inside docker/web.Dockerfile), so it is not repeated here.
+  # Dashboard: lockfile install, lint, type check, unit tests and both production configurations.
   web:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -94,6 +95,17 @@ jobs:
           npx --no-install next typegen
           npx --no-install tsc --noEmit
       - run: npm test
+      - name: Default production build
+        run: npm run build
+        env:
+          NEXT_PUBLIC_HOSTED_MODE: "0"
+          NEXT_PUBLIC_USE_MOCKS: "0"
+      - name: Hosted production build
+        run: npm run build
+        env:
+          NEXT_PUBLIC_HOSTED_MODE: "1"
+          NEXT_PUBLIC_USE_MOCKS: "0"
+          NEXT_PUBLIC_API_URL: /api
 
   # Builds both images and runs the container smoke test (health, data, CORS, loopback ports, non-root, no secrets
   # in images, clean SIGTERM shutdown, cleanup of its own Compose project only).
@@ -107,6 +119,8 @@ jobs:
           python-version: "3.13"
       - name: Build images and smoke test
         run: python docker/smoke_test.py
+      - name: Build hosted web image
+        run: docker build --build-arg NEXT_PUBLIC_API_URL=/api --build-arg NEXT_PUBLIC_HOSTED_MODE=1 --build-arg NEXT_PUBLIC_USE_MOCKS=0 -f docker/web.Dockerfile -t udyogsaathi-web:hosted web
 
   # Blocks committed secrets: .env files, private keys and provider token formats used by this project.
   secret-scan:

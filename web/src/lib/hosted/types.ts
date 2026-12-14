@@ -10,5 +10,5 @@ export type Review = { approval_id: string; action: string; status: string; prev
 export type Decision = { ok: boolean; status: string; delivery_status: string | null; sent_verified: false };
 export type Link = { approval_id: string; url: string; recipient: { party_id: string; name: string; phone_masked: string }; delivery_status: string; sent_verified: false; notice: string };
 export type ManualSent = { ok: boolean; approval_id: string; delivery_status: "owner_confirmed_sent"; sent_verified: false; repeated: boolean; after_invalidation: boolean };
-export type Audit = { at: string; actor: string; event: string; detail: string };
+export type Audit = { at: string; actor: string; event: string; detail: Record<string, string | number | boolean> };
 export type Approval = { id: string; action: string; preview_text: string; to_party_id: string | null; status: string; delivery_status?: string | null; decided_at?: string | null };

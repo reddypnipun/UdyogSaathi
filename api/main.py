@@ -10,7 +10,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
 
@@ -19,6 +19,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from sqlalchemy import text
 
 load_dotenv()
 
@@ -33,8 +34,7 @@ async def lifespan(_app: FastAPI):
     """Open (and seed) the store before the first request; a failure raises, so the server never starts serving or
     answers /health. Close it on shutdown (SqlStore releases its connections).
     STORAGE_MODE (api.workspace_context): unset/local = exactly the above. Malformed = refuse to start. hosted =
-    refuse to start until hosted activation is accepted (5.12; it will then use workspace_context.hosted_lifespan
-    with api.auth.build_hosted_runtime). Nothing is opened before the mode is known, so a refused start leaves
+    refuse to start until hosted activation is accepted (5.12). Nothing is opened before the mode is known, so a refused start leaves
     nothing behind."""
     if workspace_context.execution_mode() is workspace_context.ExecutionMode.HOSTED:
         workspace_context.refuse_hosted_startup()
@@ -135,7 +135,21 @@ async def agent_unavailable(_request: Request, exc: AgentUnavailable):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "time": datetime.now().isoformat()}
+    if workspace_context.execution_mode() is workspace_context.ExecutionMode.HOSTED:
+        runtime = workspace_context.active_runtime(app)
+        if runtime is None or runtime.closed or (runtime.execution is not None and runtime.execution.alive() == 0):
+            raise HTTPException(503, "hosted runtime unavailable")
+        # A runtime without a database owner (in-memory stores) has no engine to probe. One WITH an owner must answer
+        # on both the control and the workspace engine; anything missing or failing is unavailable (fail closed).
+        owner = runtime._owner
+        try:
+            if owner is not None:
+                with owner.control.connect() as control, owner.runtime.connect() as workspace:
+                    control.execute(text("SELECT 1"))
+                    workspace.execute(text("SELECT 1"))
+        except Exception:
+            raise HTTPException(503, "hosted runtime unavailable") from None
+    return {"ok": True, "time": datetime.now(timezone.utc).isoformat()}
 
 
 # ---------------- rate book

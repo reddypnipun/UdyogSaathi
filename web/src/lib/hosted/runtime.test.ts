@@ -9,6 +9,13 @@ const a: Session = { user: { user_id: "u1", username: "owner" }, memberships: [
 ], selected_workspace_id: "w1", csrf_token: "memory-csrf" };
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
 
+test("default browser fetch keeps its required global receiver", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = function (this: unknown) { assert.equal(this, globalThis); return Promise.resolve(json(a)); } as typeof fetch;
+  try { assert.equal((await new HostedClient().restore())?.user.user_id, "u1"); }
+  finally { globalThis.fetch = original; }
+});
+
 test("session restoration, cookie and workspace headers, CSRF kept in memory", async () => {
   const calls: { path: string; init: RequestInit }[] = [];
   const fetcher = async (path: string | URL | Request, init?: RequestInit) => { calls.push({ path: String(path), init: init! }); return json(a); };

@@ -7,8 +7,8 @@ One workflow, `.github/workflows/ci.yml`, runs on every pull request, on pushes 
 |---|---|---|
 | `agent-and-api` | Python 3.13 with the API image's exact pins: byte-compile, then `pytest agent api shared` | see "Python" below |
 | `engine` | Pricing engine tests on Python 3.11 (the oldest supported version) | `python -m pytest -q -rs engine` |
-| `web` | `npm ci` from the lockfile, ESLint, `next typegen` + `tsc --noEmit`, `npm test` | see "Dashboard" below |
-| `docker` | Builds both images (this is also the dashboard's production `next build`) and runs `docker/smoke_test.py` | `python docker/smoke_test.py` |
+| `web` | `npm ci` from the lockfile, ESLint, `next typegen` + `tsc --noEmit`, `npm test`, default and hosted production builds | see "Dashboard" below |
+| `docker` | Builds both default images, runs `docker/smoke_test.py`, then builds the hosted web image | `python docker/smoke_test.py` and the hosted build in `docs/DOCKER.md` |
 | `secret-scan` | Scanner self-test, then no `.env` file, private key, provider token or real DB password in tracked files | `python .github/scripts/secret_scan.py` |
 
 The job names `agent-and-api` and `engine` are unchanged on purpose: branch protection on `main` requires them.
@@ -25,6 +25,9 @@ protection settings (a repository admin does this; the workflow cannot).
   setting is missing; pytest runs with `-rs`, and each Python job writes a summary (passed / failed / errors /
   skipped, skips grouped by reason) to the run's summary page, so an expected skip never looks like a failure or a
   pass. No disposable CI database is configured yet; add one only together with the backend owner.
+- **Genuine browser acceptance is separate.** `auth_pg_provision run --pooled --suite browser` uses the guarded
+  disposable PostgreSQL/PgBouncer environment, an installed Chrome, local HTTPS, the production hosted web build,
+  actual API HTTP and FakeLLM. The exact command and cleanup sequence are in `docs/deploy/RUNBOOK.md`.
 - **No fixed test counts.** Nothing in CI asserts how many tests exist; the suite can grow freely.
 - **Caching.** pip (keyed on `requirements.txt` + `docker/constraints.txt`) and npm (keyed on
   `web/package-lock.json`). Docker layers are not cached between runs (kept simple; ~3-5 min).
@@ -59,6 +62,8 @@ npm run lint
 npx next typegen
 npx tsc --noEmit
 npm test
+$env:NEXT_PUBLIC_HOSTED_MODE='0'; npm run build
+$env:NEXT_PUBLIC_HOSTED_MODE='1'; $env:NEXT_PUBLIC_API_URL='/api'; $env:NEXT_PUBLIC_USE_MOCKS='0'; npm run build
 ```
 
 ### Containers and secrets
@@ -72,11 +77,8 @@ npm test
 A deliberate fake value that trips the secret scan can end its line with `secret-scan: allow` plus a reason.
 Reserved example hosts (`*.invalid`, `*.example`, `*.test`, `localhost`) are already accepted in database URLs.
 
-## Known state when this was added (2026-12-14, `main` at `d7d8f96`)
+## Date-regression note
 
-`pytest agent api shared engine` on `d7d8f96` gives 2398 passed, 11 failed, 5 skipped. The 11 failures are the
-date-dependent tests (`agent/tests/test_red_team_simulate.py`, `api/tests/test_owner_instruction.py`,
-`api/tests/test_store_flows.py`): the seed supplier rates expired on 2026-12-12, so flows that need a fresh rate are
-refused. They are fixed on the backend's stabilisation checkpoint (`dbcc770`), which is not on GitHub yet. Until that
-lands, `agent-and-api` is red on `main` for exactly these tests, as it already was before this workflow change. That
-is the gate working, not a CI problem; do not skip them.
+The deterministic seed and mock date fixes are now in the merged history. The original CI gate still runs the
+date-sensitive tests; no skip or weakening was added. The old pre-merge failure counts are historical evidence,
+not the expected result for this integrated branch.

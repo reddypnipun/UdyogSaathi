@@ -13,6 +13,7 @@ const button = "rounded bg-emerald-700 px-4 py-2 text-white disabled:opacity-50 
 const secondary = "rounded border px-4 py-2 hover:bg-slate-100 disabled:opacity-50";
 const terminal = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
 const message = (error: unknown) => error instanceof ApiError ? `${error.message} (${error.status})` : error instanceof Error ? error.message : String(error);
+const auditDetail = (detail: Audit["detail"]) => Object.entries(detail ?? {}).map(([key, value]) => `${key}: ${String(value)}`).join(", ");
 const scoped = <T,>(method: string, path: string, body?: unknown) => client.request<T>(method, path, body, { workspace: true, timeoutMs: 15000 });
 
 export function HostedDashboard() {
@@ -198,7 +199,7 @@ function Approvals({ member, onContacts }: { member: Membership; onContacts: () 
         {actions.reportSent && <button className={secondary} disabled={busy} onClick={confirm}>I sent it in WhatsApp</button>}</div>}
       {decision && <p>Decision: {decision.status}; {decision.delivery_status ?? "no delivery"}; provider verified: no.</p>}
       {reported && <p>Owner report: {reported.delivery_status}; provider verified: no.</p>}
-      <h4 className="font-semibold">Audit</h4>{audit.length === 0 ? <p>No audit events.</p> : <ul>{audit.map((event, i) => <li key={i}>{event.at} · {event.event} · {event.detail}</li>)}</ul>}
+      <h4 className="font-semibold">Audit</h4>{audit.length === 0 ? <p>No audit events.</p> : <ul>{audit.map((event, i) => <li key={i}>{event.at} · {event.event} · {auditDetail(event.detail)}</li>)}</ul>}
     </div>}
   </section>;
 }

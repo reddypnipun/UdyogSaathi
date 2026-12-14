@@ -48,7 +48,8 @@ DIR = LOCAL / ae.CREDENTIAL_DIR_NAME
 EVIDENCE = LOCAL / "udyog-auth-evidence"
 SECRET_FILES = ("admin.pw", "control.pw", "runtime.pw", "owner.pw", *ae.PASSFILES.values(), "userlist.txt")
 SUITES = {"auth": "api/tests/test_auth_pg.py", "lifecycle": "api/tests/test_lifecycle_pg.py",
-          "contacts": "api/tests/test_contacts_pg.py", "hosted": "api/tests/test_hosted_pg.py"}  # one per fresh run
+          "contacts": "api/tests/test_contacts_pg.py", "hosted": "api/tests/test_hosted_pg.py",
+          "browser": "api/tests/test_browser_pg.py"}  # one per fresh run
 USERLIST_RE = re.compile(r'"(udyog_auth_control|udyog_auth_runtime)" "SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$'
                          r'[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+"')
 
@@ -335,7 +336,7 @@ def run(argv: list[str]) -> int:
     if argv[:1] == ["--suite"] and len(argv) >= 2:
         suite, argv = argv[1], argv[2:]
     if suite not in SUITES:
-        raise Stop("unknown suite (auth, lifecycle, contacts or hosted)")
+        raise Stop("unknown suite (auth, lifecycle, contacts, hosted or browser)")
     instance = instance_id()
     if not (labels_ok("container", PG_CT, instance) and labels_ok("container", PGB_CT, instance)):
         raise Stop("containers are not this instance's")

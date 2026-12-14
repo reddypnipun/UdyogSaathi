@@ -750,12 +750,16 @@ class HostedRuntime:
         none); False = not yet (resolutions still running at the deadline, another close() still disposing within
         it, or an earlier owner close failed). Never holds the lock while the owner is closed."""
         deadline = time.monotonic() + max(0.0, DRAIN_TIMEOUT_S if timeout is None else timeout)
-        if self._execution is not None:
-            # 5.8: no new claims; running attempts stop before their next LLM call. Their database work is counted
-            # as operations, so the drain below waits for it and the engines are never disposed under a worker.
-            self._execution.request_stop()
         with self._changed:
             self._closed = True
+        if self._execution is not None:
+            # 5.8: no new claims; running attempts stop before their next LLM call. Their database work is counted
+            # as operations. Join workers before engine disposal, including workers between claims.
+            self._execution.request_stop()
+            if not self._execution.shutdown(max(0.0, deadline - time.monotonic())):
+                log.error("hosted runtime close deferred: agent worker(s) still alive; engines left open")
+                return False
+        with self._changed:
             while True:
                 if self._owner_state == _OWNER_FAILED:
                     return False

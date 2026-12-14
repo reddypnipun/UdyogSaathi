@@ -15,7 +15,7 @@ export class HostedClient {
   private generation = 0;
   private controllers = new Set<AbortController>();
   private listeners = new Set<Listener>();
-  constructor(base = HOSTED_API_URL, fetcher: typeof fetch = fetch) { this.base = base; this.fetcher = fetcher; }
+  constructor(base = HOSTED_API_URL, fetcher: typeof fetch = globalThis.fetch.bind(globalThis)) { this.base = base; this.fetcher = fetcher; }
   get session() { return this.sessionValue; }
   get epoch() { return this.generation; }
   get switching() { return this.switchingValue; }

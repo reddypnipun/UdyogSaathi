@@ -1,9 +1,11 @@
-# Exact versions for the API image (docker/api.Dockerfile), resolved on python:3.13-slim (linux/amd64) on 2026-12-14.
+# Exact versions for the API image (docker/api.Dockerfile), resolved on python:3.13-slim (linux/amd64) on 2026-12-15.
 # Constraints only pin what requirements.txt pulls in; a new requirement installs unpinned until this is regenerated.
 # Regenerate: see "Updating pinned dependencies" in docs/DOCKER.md.
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.2.0
 certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.3
