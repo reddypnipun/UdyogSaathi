@@ -4,6 +4,7 @@ import { ApiError } from "@/lib/api-error";
 import { safeWhatsAppUrl } from "@/lib/assisted";
 import { hostedClient as client } from "@/lib/hosted/runtime";
 import { hostedActions } from "@/lib/hosted/actions";
+import { HostedAvailabilityNotice } from "./availability";
 import { clearRecovery, readRecovery, saveRecovery } from "@/lib/hosted/recovery";
 import type { Approval, Audit, Contact, Decision, Job, Link, ManualSent, Membership, OwnerContact, Permission, Registration, Review, Session } from "@/lib/hosted/types";
 import type { AgentRun, AgentStep } from "@/lib/types";
@@ -33,6 +34,7 @@ export function HostedDashboard() {
         <button className={secondary} onClick={() => client.logout().catch(e => setError(message(e)))}>Log out</button></div>}
     </header>
     <main className="mx-auto max-w-5xl p-4 sm:p-6 space-y-4">
+      <HostedAvailabilityNotice />
       {error && <p role="alert" className="rounded border border-red-300 bg-red-50 p-3">{error} <button className="underline" onClick={() => client.restore().catch(e => setError(message(e)))}>Refresh session</button></p>}
       {!ready ? <p role="status">Restoring session…</p> : !session ? <Access onLogin={() => setError("")} /> : <>
         <section className="rounded border bg-white p-4 space-y-2"><h1 className="text-2xl font-bold">Workspace</h1>
@@ -115,7 +117,7 @@ function Activity({ userId, workspaceId }: { userId: string; workspaceId: string
       if (alive) timer = setTimeout(tick, 3000); }; let timer = setTimeout(tick, 3000); return () => { alive = false; clearTimeout(timer); }; }, [jobId, jobState]);
   const cancel = async () => { if (!job) return; try { setJob(await scoped<Job>("POST", `/hosted/agent/jobs/${encodeURIComponent(job.job_id)}/cancel`)); } catch (err) { setError(message(err)); } };
   const check = async () => { if (!job) return; try { setJob(await scoped<Job>("GET", `/hosted/agent/jobs/${encodeURIComponent(job.job_id)}`)); setError(""); } catch (err) { setError(message(err)); } };
-  return <section className="rounded border bg-white p-4 space-y-3"><h2 className="text-xl font-semibold">Agent job</h2><p>Type an instruction. Voice transcription and live market lookup are unavailable in hosted mode.</p>
+  return <section className="rounded border bg-white p-4 space-y-3"><h2 className="text-xl font-semibold">Agent job</h2><p>Type an instruction.</p>
     <form onSubmit={submit} className="space-y-2"><label className="block">Instruction<textarea className={input} value={text} onChange={e => setText(e.target.value)} required maxLength={3000} rows={3} /></label>
       <button className={button} disabled={busy || !text.trim()}>{busy ? "Submitting…" : submission && !job ? "Retry same submission" : "Submit job"}</button></form>
     {job && terminal.has(job.state) && <button className={secondary} onClick={() => { clearRecovery(window.sessionStorage, userId, workspaceId); setSubmission(null); setJob(null); setText(""); setError(""); }}>Start a new job</button>}

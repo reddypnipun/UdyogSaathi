@@ -314,7 +314,7 @@ def test_s8_factories_tag_their_role_hide_parameters_and_never_prepare(monkeypat
         ad.dispose()
 
 
-@pytest.mark.parametrize("bad", ["sqlite:///x.db", "not a url placeholder-not-a-secret", "mysql://u:p@h/d"])
+@pytest.mark.parametrize("bad", ["sqlite:///x.db", "not a url placeholder-not-a-secret", "mysql://u:p@h/d"])  # secret-scan: allow deliberate fake invalid-driver URL for refusal test
 def test_s8_factories_refuse_non_postgresql_and_never_echo_the_url(bad):
     with pytest.raises(wsg.StorageConfigError) as e:
         wsg.make_runtime_engine(bad)
