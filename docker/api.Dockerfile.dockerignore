@@ -1,0 +1,21 @@
+# Build context allow-list for docker/api.Dockerfile (context = repository root). BuildKit reads this file instead
+# of a root .dockerignore because it sits next to the Dockerfile with the same name + ".dockerignore".
+# Everything is excluded, then only what the API needs is let back in.
+*
+!requirements.txt
+!docker/constraints.txt
+!shared/
+!engine/
+!agent/
+!api/
+
+# Never inside the image, even below an allowed folder
+**/.env
+**/.env.*
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/*.db
+**/*.db-*
+**/tests/
+# agent/evals stays: agent/stt.py and api/whatsapp.py import agent.evals.fixtures for the fake STT provider.

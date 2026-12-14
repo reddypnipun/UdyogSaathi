@@ -1,0 +1,13 @@
+# Build context exclusions for docker/web.Dockerfile (context = web/). BuildKit uses this file for that Dockerfile.
+node_modules
+.next
+out
+.env
+.env.*
+!.env.example
+*.log
+.git
+.vscode
+coverage
+*.tsbuildinfo
+SKETCHES.md
