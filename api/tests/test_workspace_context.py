@@ -49,9 +49,15 @@ def _local_by_default(monkeypatch):
 
 
 # ================================================================ test doubles (5.4/5.5 stand-ins)
+def member_ref(wid, role=wc.OWNER):
+    """What a 5.4 membership resolver returns: the workspace plus the authenticated principal that is its member."""
+    return wc.WorkspaceRef(wid, principal=wc.Principal(user_id=f"usr_{wid}", username=f"user-{wid.lower()}",
+                                                       workspace_id=wid, role=role, selected_workspace_id=wid))
+
+
 class TokenMembership:
-    """Stand-in for 5.4 authentication: 'Authorization: Bearer <token>' -> the workspace that principal belongs to.
-    It never reads a workspace id from the request."""
+    """Stand-in for 5.4 authentication: 'Authorization: Bearer <token>' -> the workspace that principal belongs to
+    (as an owner principal of it). It never reads a workspace id from the request."""
 
     def __init__(self, tokens):
         self.tokens, self.calls = dict(tokens), 0
@@ -61,7 +67,7 @@ class TokenMembership:
         for k, v in request.headers:
             if k == b"authorization" and v.startswith(b"Bearer "):
                 wid = self.tokens.get(v[7:].decode("latin-1"))
-                return wc.WorkspaceRef(wid) if wid else None
+                return member_ref(wid) if wid else None
         return None
 
 
@@ -1237,18 +1243,22 @@ def test_c8_shared_engines_are_owned_centrally_and_a_store_close_never_disposes_
 def test_c8_a_request_scope_holds_no_connection_or_engine_reference_of_its_own(probe):
     probe.client.get("/probe/sync", headers=A)
     s = probe.seen[0]
-    assert set(wc.WorkspaceScope.__slots__) == {"workspace_id", "schema", "store", "config", "_open"}
+    assert set(wc.WorkspaceScope.__slots__) == {"workspace_id", "schema", "store", "config", "principal", "_open"}
     assert "ws_" not in repr(s) and OWNER_A not in repr(s)
+    # 5.4: the principal is plain request-scoped data (strings), never an engine, connection or store
+    from dataclasses import fields
+    assert isinstance(s.principal, wc.Principal) and s.principal.workspace_id == "wsA"
+    assert all(v is None or isinstance(v, str) for v in (getattr(s.principal, f.name) for f in fields(s.principal)))
 
 
 # ================================================================ C9: unsafe hosted operations
 def _route_samples():
     """Every HTTP route the real app serves: its own routes, the docs routes, and the four included routers (FastAPI
     0.165 keeps included routers as _IncludedRouter entries, so they are walked explicitly)."""
-    from api import approvals
+    from api import approvals, auth_routes
     from starlette.routing import Route
     routes = list(main.app.routes)
-    for router in (whatsapp.router, approvals.router, assisted.router, manual.router):
+    for router in (whatsapp.router, approvals.router, assisted.router, manual.router, auth_routes.router):
         routes += list(router.routes)
     for r in routes:
         if not isinstance(r, Route):
@@ -1272,17 +1282,24 @@ def test_c9_every_real_route_not_on_the_allowlist_is_refused_before_it_runs(host
     samples = list(_route_samples())
     templates = {t for _m, _s, t in samples}
     assert {"/webhook/whatsapp", "/approvals/{approval_id}/decide", "/approvals/{approval_id}/whatsapp-link",
-            "/assisted/import", "/owner/instruction", "/market", "/docs"} <= templates
+            "/assisted/import", "/owner/instruction", "/market", "/docs", "/auth/login", "/auth/session"} <= templates
     for method, sample, template in samples:
         r = hosted.client.request(method, sample, headers=A, json={})
         if wc.hosted_route(method, sample) is None:
             assert r.status_code == 403 and r.json() == {"detail": wc.NOT_IN_HOSTED}, (method, template)
             refused += 1
+        elif template.startswith("/auth/"):
+            # 5.4: this 5.3 runtime has no authenticator: login is unavailable (503), the authenticated routes
+            # refuse (401). A bearer token stand-in never authenticates them.
+            assert r.status_code == (503 if template == "/auth/login" else 401), (method, template)
+            allowed += 1
         else:
             assert r.status_code != 403, (method, template)
             allowed += 1
-    assert allowed == len(wc.HOSTED_ROUTES) and refused == len(samples) - allowed and refused >= 20
-    assert set(hosted.stores.calls) <= {"wsA"} and len(hosted.stores.calls) == allowed - 1  # /health has none
+    assert allowed == len(wc.ROUTE_POLICY) == len(wc.HOSTED_ROUTES) + len(wc.AUTH_ROUTES)
+    assert refused == len(samples) - allowed and refused >= 20
+    # /health and the four /auth routes resolve no workspace store
+    assert set(hosted.stores.calls) <= {"wsA"} and len(hosted.stores.calls) == len(wc.HOSTED_ROUTES) - 1
     assert whatsapp.transport_log() == log_before and dict(whatsapp._seen_ids) == seen_before
     assert dict(manual._bindings) == bindings_before
     assert {k: dict(t.entries) for k, t in (("i", assisted._imports), ("o", assisted._instructions),
@@ -1470,10 +1487,26 @@ def _hosted_with(monkeypatch, store_a):
     return h
 
 
+AUDITED_AUTH = {  # 5.4: the ONLY routes authentication adds; none touches a workspace store or business data
+    ("POST", "/auth/login"): wc.PUBLIC,
+    ("POST", "/auth/logout"): wc.AUTHENTICATED,
+    ("GET", "/auth/session"): wc.AUTHENTICATED,
+    ("POST", "/auth/workspace"): wc.AUTHENTICATED,
+}
+
+
 def test_c9_allowlist_is_exactly_the_audited_read_only_set():
     samples = list(_route_samples())
     allowed = {(m, t) for m, _s, t in samples if wc.hosted_route(m, _s) is not None}
-    assert allowed == AUDITED_READ_ONLY
+    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH)
+    for m, s, t in samples:  # every audited read route needs READ in a workspace; /health is public
+        access = wc.route_access(m, s)
+        if (m, t) in AUDITED_AUTH:
+            assert access.kind == AUDITED_AUTH[(m, t)] and access.capability is None, (m, t)
+        elif (m, t) == ("GET", "/health"):
+            assert access == wc.PUBLIC_ACCESS
+        elif (m, t) in AUDITED_READ_ONLY:
+            assert access == wc.WORKSPACE_READ, (m, t)
     assert MUST_BE_REFUSED <= {(m, t) for m, _s, t in samples}  # every refused route really exists in the app
     assert not (MUST_BE_REFUSED & allowed)
     for m, t in MUST_BE_REFUSED:

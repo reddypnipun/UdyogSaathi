@@ -7,18 +7,21 @@ Two execution modes, chosen by STORAGE_MODE (process configuration, read where i
                                        -> production SqlStore.for_workspace on the shared runtime engine.
   anything else                        InvalidExecutionMode: never a silent fallback to local.
 
-HOSTED IS NOT AVAILABLE in this batch. Ordinary startup (api.main.lifespan) refuses STORAGE_MODE=hosted, and the only
-other way in, activate_hosted(), is closed by HOSTED_ACTIVATION_ENABLED = False: a code constant (not configuration)
-that Batch 5.4 opens once authentication and membership enforcement exist. Controlled tests open it explicitly, on
+HOSTED IS NOT AVAILABLE. Ordinary startup (api.main.lifespan) refuses STORAGE_MODE=hosted, and the only other way in,
+activate_hosted(), is closed by HOSTED_ACTIVATION_ENABLED = False: a code constant (not configuration) that stays
+closed until every entry of HOSTED_ACTIVATION_REQUIREMENTS is met (5.12). Controlled tests open it explicitly, on
 their own isolated runtime. Neither a resolver object nor anything a client sends can open it.
 
 Request flow in hosted mode (WorkspaceContextMiddleware, pure ASGI, so the context is visible to sync and async routes,
 run_in_threadpool, BackgroundTasks and explicitly copied contexts):
   1. no active HostedRuntime on this app (startup not done, failed, or shut down) -> 503, nothing runs;
-  2. the route must be on HOSTED_ROUTES (read-only routes that depend only on the workspace store) -> else 403 before
-     the route runs, so nothing that needs global state, authentication, contacts or delivery safeguards can start;
-  3. MembershipResolver.resolve(request) -> a WorkspaceRef (5.4: the authenticated principal's workspace). The client
-     never names a schema; a workspace id in a header or query means nothing here;
+  2. the route must be in ROUTE_POLICY (deny by default): public (/health, /auth/login), authenticated (the other
+     /auth routes: a PrincipalScope, no workspace) or workspace + capability (the read-only routes that depend only
+     on the workspace store, READ). Anything else -> 403 before the route runs;
+  3. MembershipResolver.resolve(request) -> a WorkspaceRef carrying the authenticated Principal (5.4: api.auth.
+     SessionAuth: session cookie -> active account -> the session's server-side selected workspace, which must equal
+     the request's declared intended workspace -> membership row -> role). open_scope requires the principal to be a
+     member of exactly that workspace with the route's capability. The client never names a schema;
   4. WorkspaceDirectory.lookup(workspace_id) -> a trusted WorkspaceRecord (schema, owner phone, unit name); unknown,
      inactive or mismatched -> 403; the directory never provisions or seeds;
   5. StoreResolver.store_for(record) -> the store (production: SqlStoreResolver; schema checked on first use,
@@ -53,7 +56,7 @@ import re
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Optional, Protocol, runtime_checkable
 
 from sqlalchemy import inspect as sa_inspect
@@ -67,15 +70,30 @@ log = logging.getLogger(__name__)
 
 MODE_ENV = "STORAGE_MODE"
 
-# Closed until Batch 5.4 (authentication + membership enforcement). A code constant on purpose: no environment
-# variable, file or request can open it. Tests that need a hosted app patch it for their own isolated runtime.
+# Closed until 5.12 (every HOSTED_ACTIVATION_REQUIREMENTS entry). A code constant on purpose: no environment variable,
+# file or request can open it. Tests that need a hosted app patch it for their own isolated runtime.
 HOSTED_ACTIVATION_ENABLED = False
 
 # MANDATORY before this gate may be opened for real (recorded here because hosted activation is enforced here). Each
 # entry names the batch that owns it. Local PoCs and the 5.3 acceptance runs do NOT complete any of them.
 HOSTED_ACTIVATION_REQUIREMENTS = (
-    "5.4: persistent account authentication and verified workspace membership authorization (MembershipResolver)",
-    "5.4/5.5: a persistent WorkspaceDirectory (control-plane registry)",
+    "5.4: persistent account authentication and verified workspace membership authorization (MembershipResolver). "
+    "Implemented in 5.4b-e (api.auth, api.control_plane) and accepted LOCALLY: api/tests/test_auth_pg.py passed on a "
+    "disposable local PostgreSQL 16 server, directly and through a local PgBouncer in transaction mode. Still "
+    "outstanding for activation: the deployment prerequisites below, the managed-database and production-pooler "
+    "validation (5.11), and acceptance on the hosted environment (5.12)",
+    "5.4 (deployment prerequisite): authentication is accepted for ONE application instance with NTP-synchronised UTC; "
+    "several instances need their own review (decisions use the application clock; inter-instance skew is "
+    "unverified)",
+    "5.4 (deployment prerequisite): the control role has NO effective or reachable TEMP or CREATE privilege on the "
+    "database (REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC) and exactly its grants; build_hosted_runtime refuses "
+    "otherwise",
+    "5.4 (deployment decision): the 10-character password minimum (an explicit project decision) is below the NIST "
+    "SP 800-63B-4 single-factor minimum of 15; revisit before any deployment beyond a supervised trial",
+    "5.4/5.5: a persistent WorkspaceDirectory (control-plane registry): read-only lookup in 5.4 "
+    "(api.control_plane.ControlPlaneDirectory); provisioning inserts and the workspace lifecycle are 5.5",
+    "5.4 (deployment prerequisite): Argon2id parameters benchmarked on the hosted instance class, the exact public "
+    "origin(s) configured, and the reverse proxy's trusted forwarded-address configuration",
     "5.5: versioned migrations for workspace schemas (create_all is not a migration mechanism), the workspace "
     "lifecycle, and invalidation of SqlStoreResolver's per-process verified-schema cache",
     "5.7: atomic approvals, recipient binding and delivery safeguards, approval settlement and concurrency",
@@ -134,6 +152,25 @@ class WorkspaceContextConflict(RuntimeError):
     """A workspace context was found where none may exist, or a nested scope would switch workspace."""
 
 
+# Batch 5.4: authentication refusals. Subclasses of WorkspaceAccessRefused, so any code that refuses on the base class
+# still refuses; the middleware maps each to its own generic status. Messages never carry a value.
+class AuthenticationRequired(WorkspaceAccessRefused):
+    """No valid session (missing, malformed, unknown, expired, revoked, or the account is no longer active)."""
+
+
+class AmbiguousRequest(WorkspaceAccessRefused):
+    """A security-critical header or the session cookie appears more than once: refused, never guessed."""
+
+
+class RequestForgeryRefused(WorkspaceAccessRefused):
+    """An unsafe request without an exact trusted Origin or a valid session-bound CSRF token."""
+
+
+class WorkspaceSelectionConflict(WorkspaceAccessRefused):
+    """The request's intended workspace is missing or differs from the session's selected workspace (another tab
+    switched it): refused instead of silently serving another workspace."""
+
+
 # ---------------------------------------------------------------- execution mode
 class ExecutionMode(enum.Enum):
     LOCAL = "local"
@@ -167,14 +204,68 @@ def refuse_in_hosted(feature: str) -> None:
 _WORKSPACE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
+def is_valid_workspace_id(value: object) -> bool:
+    return isinstance(value, str) and _WORKSPACE_ID_RE.fullmatch(value) is not None
+
+
+# ---------------------------------------------------------------- principal and capabilities (Batch 5.4)
+READ, OPERATE, DECIDE, CONFIGURE, MANAGE_MEMBERS = "read", "operate", "decide", "configure", "manage_members"
+OWNER, MEMBER = "owner", "member"
+# The ONE mapping from a membership role to what it may do. Only READ is exercised by a hosted route in 5.4; the
+# others exist so later batches open routes explicitly (a route never derives a capability from authentication alone).
+ROLE_CAPABILITIES = {
+    OWNER: frozenset({READ, OPERATE, DECIDE, CONFIGURE, MANAGE_MEMBERS}),
+    MEMBER: frozenset({READ, OPERATE}),
+}
+
+
+@dataclass(frozen=True)
+class Principal:
+    """The authenticated account for ONE request, built server-side by the authenticator from the session row, the
+    user row and (on workspace routes) the membership row. Never built from client input.
+
+    workspace_id: the workspace this request is authorized for (None on authenticated-only routes); role and
+    capabilities belong to that workspace. selected_workspace_id: the session's server-side selection.
+    session_key (digest of the session token) and csrf_token are request-scoped secrets: never in repr or logs."""
+    user_id: str
+    username: str
+    workspace_id: Optional[str] = None
+    role: Optional[str] = None
+    selected_workspace_id: Optional[str] = None
+    session_key: Optional[str] = field(default=None, repr=False, compare=False)
+    csrf_token: Optional[str] = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        if not isinstance(self.user_id, str) or not self.user_id or not isinstance(self.username, str):
+            raise TypeError("a principal needs a user id and a username")
+        if self.workspace_id is not None:
+            if not is_valid_workspace_id(self.workspace_id) or self.role not in ROLE_CAPABILITIES:
+                raise TypeError("a workspace principal needs a valid workspace id and a known role")
+        elif self.role is not None:
+            raise TypeError("a role exists only for a workspace")
+
+    @property
+    def capabilities(self) -> frozenset:
+        """Derived from the role, never stored separately (so they cannot disagree)."""
+        return ROLE_CAPABILITIES[self.role] if self.workspace_id is not None else frozenset()
+
+    def has(self, capability: str) -> bool:
+        return capability in self.capabilities
+
+
 @dataclass(frozen=True)
 class WorkspaceRef:
     """A workspace id produced by the MEMBERSHIP resolver for an authenticated principal (5.4). Never parsed from a
-    client-chosen header, query, cookie or body by this module."""
+    client-chosen header, query, cookie or body by this module. principal: the authenticated account that is a
+    verified member of workspace_id (HostedRuntime.open_scope refuses a ref without one, or with one for another
+    workspace or without the route's capability)."""
     workspace_id: str
+    principal: Optional[Principal] = None
 
     def __post_init__(self):
         if not isinstance(self.workspace_id, str) or not _WORKSPACE_ID_RE.fullmatch(self.workspace_id):
+            raise WorkspaceAccessRefused("workspace access refused")
+        if self.principal is not None and not isinstance(self.principal, Principal):
             raise WorkspaceAccessRefused("workspace access refused")
 
 
@@ -209,17 +300,29 @@ class WorkspaceRecord:
 
 @dataclass(frozen=True)
 class HostedRequest:
-    """The read-only request facts a membership resolver may use (5.4: session cookie / bearer verification)."""
+    """The read-only request facts a resolver may use (5.4: the session cookie, the CSRF and intended-workspace
+    headers). Built by the middleware only. capability: what the matched ROUTE POLICY demands (server-side, from the
+    policy table; never from the client). The body is never part of it."""
     method: str
     path: str
     headers: tuple
+    capability: str = READ
 
 
 @runtime_checkable
 class MembershipResolver(Protocol):
-    """5.4: authenticate the request and return the workspace the principal is a verified member of, or None."""
+    """5.4: authenticate the request and return the workspace the principal is a verified member of (a WorkspaceRef
+    carrying that Principal), or None / raise a WorkspaceAccessRefused subclass."""
 
     def resolve(self, request: HostedRequest) -> Optional[WorkspaceRef]: ...
+
+
+@runtime_checkable
+class PrincipalResolver(Protocol):
+    """5.4: authenticate the request for a route that needs an account but no workspace (the /auth routes). Returns
+    the Principal (workspace_id None) or None / raises a WorkspaceAccessRefused subclass."""
+
+    def authenticate(self, request: HostedRequest) -> Optional[Principal]: ...
 
 
 @runtime_checkable
@@ -285,11 +388,14 @@ class SqlStoreResolver:
 
 # ---------------------------------------------------------------- the request-scoped context
 class WorkspaceScope:
-    """One request's workspace: fixed identity, one store, its config. Closed when the request ends."""
-    __slots__ = ("workspace_id", "schema", "store", "config", "_open")
+    """One request's workspace: fixed identity, one store, its config, and (5.4) the authenticated principal that is a
+    verified member of it. Closed when the request ends."""
+    __slots__ = ("workspace_id", "schema", "store", "config", "principal", "_open")
 
-    def __init__(self, workspace_id: str, schema: WorkspaceSchema, store, config: WorkspaceConfig):
+    def __init__(self, workspace_id: str, schema: WorkspaceSchema, store, config: WorkspaceConfig,
+                 principal: Optional[Principal] = None):
         self.workspace_id, self.schema, self.store, self.config = workspace_id, schema, store, config
+        self.principal = principal
         self._open = True
 
     @property
@@ -322,6 +428,46 @@ def require_scope() -> WorkspaceScope:
 
 def current_config() -> WorkspaceConfig:
     return require_scope().config
+
+
+class PrincipalScope:
+    """One request's authenticated principal on a route that has no workspace (and, alongside the WorkspaceScope, on
+    workspace routes). Closeable like a WorkspaceScope: once the request ends it grants nothing."""
+    __slots__ = ("principal", "_open")
+
+    def __init__(self, principal: Principal):
+        if not isinstance(principal, Principal):
+            raise TypeError("PrincipalScope needs a Principal")
+        self.principal = principal
+        self._open = True
+
+    @property
+    def active(self) -> bool:
+        return self._open
+
+    def close(self) -> None:
+        self._open = False
+
+    def __repr__(self) -> str:  # never the session key or CSRF token
+        return f"PrincipalScope(active={self._open})"
+
+
+_PRINCIPAL: contextvars.ContextVar[Optional[PrincipalScope]] = contextvars.ContextVar("udyog_principal_scope",
+                                                                                     default=None)
+
+
+def current_principal() -> Optional[Principal]:
+    s = _PRINCIPAL.get()
+    return s.principal if s is not None and s.active else None
+
+
+def require_principal() -> Principal:
+    s = _PRINCIPAL.get()
+    if s is None:
+        raise AuthenticationRequired("authentication required")
+    if not s.active:
+        raise WorkspaceContextClosed("the request that owned this principal has ended")
+    return s.principal
 
 
 @contextmanager
@@ -358,11 +504,14 @@ class _ScopeHandoff:
         self._scope: Optional[WorkspaceScope] = None
         self._abandoned = False
 
-    def resolve(self, runtime: "HostedRuntime", request: "HostedRequest") -> Optional[WorkspaceScope]:
+    def resolve(self, runtime: "HostedRuntime", request: "HostedRequest",
+                opener: Optional[Callable[["HostedRequest"], Any]] = None) -> Optional[WorkspaceScope]:
+        """opener: runtime.open_scope by default (looked up at call time); runtime.open_principal for authenticated-
+        only routes. Whatever it returns has close() and is owned exactly as described above."""
         with self._lock:
             if self._abandoned:
                 return None
-        scope = runtime.open_scope(request)
+        scope = (opener or runtime.open_scope)(request)
         with self._lock:
             if not self._abandoned:
                 self._scope = scope
@@ -414,13 +563,16 @@ class HostedRuntime:
     is reported as failed (the exception propagates once; later close() calls return False) and never as closed."""
 
     def __init__(self, *, membership: MembershipResolver, directory: WorkspaceDirectory, stores: StoreResolver,
-                 owner=None):
+                 owner=None, authenticator: Optional[PrincipalResolver] = None):
         for obj, proto, what in ((membership, MembershipResolver, "membership resolver"),
                                  (directory, WorkspaceDirectory, "workspace directory"),
                                  (stores, StoreResolver, "store resolver")):
             if not isinstance(obj, proto):
                 raise TypeError(f"HostedRuntime needs a {what}")
+        if authenticator is not None and not isinstance(authenticator, PrincipalResolver):
+            raise TypeError("HostedRuntime needs a principal resolver (or none)")
         self._membership, self._directory, self._stores, self._owner = membership, directory, stores, owner
+        self._authenticator = authenticator
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._closed = False  # closed to new resolutions (set by the first close())
@@ -444,6 +596,11 @@ class HostedRuntime:
     def closed(self) -> bool:
         """Closed to new resolutions (close() has begun). See owner_closed for the engines."""
         return self._closed
+
+    @property
+    def authenticator(self) -> Optional[PrincipalResolver]:
+        """The 5.4 authenticator (production: api.auth.SessionAuth), or None: authenticated routes are then refused."""
+        return self._authenticator
 
     @property
     def owner_closed(self) -> bool:
@@ -522,15 +679,33 @@ class HostedRuntime:
             if self._in_flight == 0:
                 self._changed.notify_all()
 
+    @contextmanager
+    def operation(self) -> Iterator[None]:
+        """Count a block of database work that is not a resolution (5.4: login, logout, session view and workspace
+        selection on the control-plane engine) exactly like one: refused once close() has begun, and close() never
+        disposes the engines while it runs. Enter it INSIDE the worker thread that does the work (not around an
+        await): a cancelled request may leave its worker running, and the count must follow the worker."""
+        self._begin_resolution()
+        try:
+            yield
+        finally:
+            self._end_resolution()
+
     def open_scope(self, request: HostedRequest) -> WorkspaceScope:
         """membership -> directory -> store. Blocking (5.4/5.5 resolvers may query a database): run it off the event
-        loop. Every failure is WorkspaceAccessRefused / WorkspaceUnavailable with a generic message. Counted as in
-        flight from before the first resolver call until it returns or raises (close() drains on that count); refused
-        once close() has begun, and no scope is handed out if close() began while it was resolving."""
+        loop. Every failure is WorkspaceAccessRefused (or a 5.4 subclass) / WorkspaceUnavailable with a generic
+        message. 5.4: the ref must carry the Principal that is a member of exactly that workspace and holds the
+        capability the route policy demands (request.capability); anything else is refused. Counted as in flight
+        from before the first resolver call until it returns or raises (close() drains on that count); refused once
+        close() has begun, and no scope is handed out if close() began while it was resolving."""
         self._begin_resolution()
         try:
             ref = self._membership.resolve(request)
             if not isinstance(ref, WorkspaceRef):
+                raise WorkspaceAccessRefused("workspace access refused")
+            principal = ref.principal
+            if (not isinstance(principal, Principal) or principal.workspace_id != ref.workspace_id
+                    or not principal.has(request.capability)):
                 raise WorkspaceAccessRefused("workspace access refused")
             record = self._directory.lookup(ref.workspace_id)
             if (not isinstance(record, WorkspaceRecord) or record.workspace_id != ref.workspace_id
@@ -541,7 +716,23 @@ class HostedRuntime:
                 raise WorkspaceUnavailable("workspace unavailable")
             if self._closed:  # closing began meanwhile: its engines are about to close, so no store is handed out
                 raise HostedModeUnavailable("hosted mode is not active")
-            return WorkspaceScope(record.workspace_id, record.schema, store, record.config)
+            return WorkspaceScope(record.workspace_id, record.schema, store, record.config, principal)
+        finally:
+            self._end_resolution()
+
+    def open_principal(self, request: HostedRequest) -> PrincipalScope:
+        """Authenticated-only routes: the authenticator -> a PrincipalScope with NO workspace (none is fabricated).
+        Counted, refused and closed exactly like open_scope."""
+        self._begin_resolution()
+        try:
+            if self._authenticator is None:
+                raise AuthenticationRequired("authentication required")
+            principal = self._authenticator.authenticate(request)
+            if not isinstance(principal, Principal) or principal.workspace_id is not None:
+                raise AuthenticationRequired("authentication required")
+            if self._closed:
+                raise HostedModeUnavailable("hosted mode is not active")
+            return PrincipalScope(principal)
         finally:
             self._end_resolution()
 
@@ -551,8 +742,7 @@ _APP_STATE_KEY = "udyog_hosted_runtime"
 
 def require_hosted_activation() -> None:
     if not HOSTED_ACTIVATION_ENABLED:
-        raise HostedModeUnavailable("hosted mode is not available until authentication and workspace membership "
-                                    "are implemented")
+        raise HostedModeUnavailable("hosted mode is not available until hosted activation is accepted")
     if execution_mode() is not ExecutionMode.HOSTED:
         raise HostedModeUnavailable(f"hosted activation needs {MODE_ENV}=hosted")
 
@@ -598,45 +788,99 @@ async def hosted_lifespan(app, build: Callable[[], HostedRuntime]):
 
 
 def refuse_hosted_startup() -> None:
-    """api.main's normal startup in hosted mode: always unavailable in this batch, whatever the test gate says."""
-    raise HostedModeUnavailable("STORAGE_MODE=hosted is not available yet: hosted mode needs authentication and "
-                                "workspace membership (Batch 5.4). Unset STORAGE_MODE to run locally.")
+    """api.main's normal startup in hosted mode: always unavailable until 5.12, whatever the test gate says."""
+    raise HostedModeUnavailable("STORAGE_MODE=hosted is not available yet: hosted activation has not been accepted "
+                                "(see HOSTED_ACTIVATION_REQUIREMENTS). Unset STORAGE_MODE to run locally.")
 
 
-# ---------------------------------------------------------------- hosted route allowlist
+# ---------------------------------------------------------------- hosted route policy (deny by default)
 _SEG = r"[^/]+"
-# (method, path regex, needs_workspace). Read-only routes whose only dependency is the workspace store (and the pure
-# engine). Everything else is refused in hosted mode before the route runs: agent runs, provider calls (LLM, STT,
-# market), WhatsApp webhook and sends, manual links and contacts, approvals and settlement, assisted imports,
-# simulation, capabilities (process-global switches), settings and rate decisions (need 5.4 owner authorization).
-HOSTED_ROUTES: tuple = tuple((m, re.compile(p), ws) for m, p, ws in (
-    ("GET", r"/health", False),
-    ("GET", r"/rates", True),
-    ("GET", r"/parties", True),
-    ("GET", r"/enquiries", True),
-    ("GET", rf"/enquiries/{_SEG}/result", True),
-    ("GET", rf"/enquiries/{_SEG}/price", True),
-    ("GET", r"/runs", True),
-    ("GET", rf"/runs/{_SEG}/steps", True),
-    ("GET", r"/owner/outbox", True),
-    ("GET", r"/settings", True),
-    ("GET", r"/alerts", True),
-    ("GET", r"/approvals", True),
-    ("GET", r"/quotes", True),
-))
+
+
+# Batch 5.4: the policy behind each admitted route. Deny by default: a route that is not in the policy table is refused
+# (403) before it runs, whatever the caller presents. Authentication alone never admits a route: a workspace route
+# names the capability it needs, checked against the principal's role in that workspace.
+PUBLIC, AUTHENTICATED, WORKSPACE = "public", "authenticated", "workspace"
+
+
+@dataclass(frozen=True)
+class RouteAccess:
+    kind: str
+    capability: Optional[str] = None
+
+    def __post_init__(self):
+        if self.kind == WORKSPACE:
+            if self.capability not in {c for caps in ROLE_CAPABILITIES.values() for c in caps}:
+                raise ValueError("a workspace route needs a known capability")
+        elif self.kind in (PUBLIC, AUTHENTICATED):
+            if self.capability is not None:
+                raise ValueError("only workspace routes carry a capability")
+        else:
+            raise ValueError("unknown route access kind")
+
+
+PUBLIC_ACCESS, AUTHENTICATED_ACCESS = RouteAccess(PUBLIC), RouteAccess(AUTHENTICATED)
+WORKSPACE_READ = RouteAccess(WORKSPACE, READ)
+
+
+def _access(value) -> RouteAccess:
+    """Legacy spec values: True = a workspace route that needs READ, False = public. RouteAccess passes through."""
+    if isinstance(value, RouteAccess):
+        return value
+    if isinstance(value, bool):
+        return WORKSPACE_READ if value else PUBLIC_ACCESS
+    raise TypeError("a route policy entry needs a RouteAccess (or the legacy needs_workspace bool)")
 
 
 def compile_routes(spec) -> tuple:
-    """[(method, path regex, needs_workspace)] -> the compiled form HOSTED_ROUTES uses."""
-    return tuple((m, re.compile(p), bool(ws)) for m, p, ws in spec)
+    """[(method, path regex, RouteAccess | needs_workspace bool)] -> the compiled policy form."""
+    return tuple((m, re.compile(p), _access(a)) for m, p, a in spec)
 
 
-def hosted_route(method: str, path: str, routes: tuple = HOSTED_ROUTES) -> Optional[bool]:
-    """None = refused in hosted mode; otherwise whether the route needs a workspace."""
-    for m, rx, needs_ws in routes:
+# Read-only routes whose only dependency is the workspace store (and the pure engine); each needs READ in the
+# request's workspace (5.4). Everything else is refused in hosted mode before the route runs: agent runs, provider
+# calls (LLM, STT, market), WhatsApp webhook and sends, manual links and contacts, approvals and settlement, assisted
+# imports, simulation, capabilities (process-global switches), settings changes and rate decisions.
+HOSTED_ROUTES: tuple = compile_routes([
+    ("GET", r"/health", PUBLIC_ACCESS),
+    ("GET", r"/rates", WORKSPACE_READ),
+    ("GET", r"/parties", WORKSPACE_READ),
+    ("GET", r"/enquiries", WORKSPACE_READ),
+    ("GET", rf"/enquiries/{_SEG}/result", WORKSPACE_READ),
+    ("GET", rf"/enquiries/{_SEG}/price", WORKSPACE_READ),
+    ("GET", r"/runs", WORKSPACE_READ),
+    ("GET", rf"/runs/{_SEG}/steps", WORKSPACE_READ),
+    ("GET", r"/owner/outbox", WORKSPACE_READ),
+    ("GET", r"/settings", WORKSPACE_READ),
+    ("GET", r"/alerts", WORKSPACE_READ),
+    ("GET", r"/approvals", WORKSPACE_READ),
+    ("GET", r"/quotes", WORKSPACE_READ),
+])
+
+# The 5.4 authentication endpoints (api.auth_routes). Login is public (it checks the exact Origin itself and is
+# throttled); the others need a valid session (the authenticator checks Origin + CSRF on unsafe methods) and NO
+# workspace. Nothing else is added: authentication opens no business mutation, provider, agent or delivery route.
+AUTH_ROUTES: tuple = compile_routes([
+    ("POST", r"/auth/login", PUBLIC_ACCESS),
+    ("POST", r"/auth/logout", AUTHENTICATED_ACCESS),
+    ("GET", r"/auth/session", AUTHENTICATED_ACCESS),
+    ("POST", r"/auth/workspace", AUTHENTICATED_ACCESS),
+])
+ROUTE_POLICY: tuple = HOSTED_ROUTES + AUTH_ROUTES  # what the production middleware admits
+
+
+def route_access(method: str, path: str, routes: tuple = ROUTE_POLICY) -> Optional[RouteAccess]:
+    """None = refused in hosted mode; otherwise the route's access policy. Exact method and full-path match."""
+    for m, rx, access in routes:
         if m == method and rx.fullmatch(path):
-            return needs_ws
+            return _access(access)
     return None
+
+
+def hosted_route(method: str, path: str, routes: tuple = ROUTE_POLICY) -> Optional[bool]:
+    """Legacy view of route_access: None = refused in hosted mode; otherwise whether the route needs a workspace."""
+    access = route_access(method, path, routes)
+    return None if access is None else access.kind == WORKSPACE
 
 
 # ---------------------------------------------------------------- the middleware
@@ -652,16 +896,53 @@ NOT_IN_HOSTED = "This operation is not available in hosted mode yet."
 ACCESS_REFUSED = "Workspace access refused."
 WORKSPACE_UNAVAILABLE = "This workspace is temporarily unavailable."
 MISCONFIGURED = "The server's storage mode is misconfigured."
+AUTH_REQUIRED = "Authentication required."
+REQUEST_REFUSED = "Request refused."
+AMBIGUOUS_REQUEST = "Ambiguous request."
+SELECTION_CONFLICT = "The selected workspace has changed. Reload and choose a workspace."
+
+
+def _refusal(exc: BaseException) -> tuple:
+    """(status, detail) for a refusal raised while resolving. Most specific first; all generic."""
+    if isinstance(exc, AuthenticationRequired):
+        return 401, AUTH_REQUIRED
+    if isinstance(exc, AmbiguousRequest):
+        return 400, AMBIGUOUS_REQUEST
+    if isinstance(exc, RequestForgeryRefused):
+        return 403, REQUEST_REFUSED
+    if isinstance(exc, WorkspaceSelectionConflict):
+        return 409, SELECTION_CONFLICT
+    return 403, ACCESS_REFUSED  # WorkspaceAccessRefused, HostedModeUnavailable
+
+
+_HOSTED_RESPONSE_HEADERS = ((b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff"))
+
+
+def _no_store(send):
+    """Wrap `send` so every hosted HTTP response carries exactly Cache-Control: no-store and X-Content-Type-Options:
+    nosniff. Any value a route set for those headers (a conflicting cache policy included) is REPLACED, never kept:
+    hosted responses carry account and tenant data and must never be stored by a browser or an intermediary."""
+    forced = {k for k, _v in _HOSTED_RESPONSE_HEADERS}
+
+    async def wrapped(message):
+        if message.get("type") == "http.response.start":
+            headers = [(k, v) for k, v in (message.get("headers") or ()) if bytes(k).lower() not in forced]
+            message = {**message, "headers": headers + list(_HOSTED_RESPONSE_HEADERS)}
+        await send(message)
+    return wrapped
 
 
 class WorkspaceContextMiddleware:
     """Pure ASGI. Local mode: passes every request through untouched (and refuses a stray workspace context).
-    Hosted mode: the flow in the module docstring; the scope is reset and closed in `finally`, so success, errors and
-    cancellation all end the request's workspace authority. No database connection is held by the scope itself."""
+    Hosted mode: the flow in the module docstring, by ROUTE POLICY (5.4): public routes run with no context;
+    authenticated routes get a PrincipalScope (no workspace); workspace routes get a WorkspaceScope whose principal
+    holds the route's capability, plus its PrincipalScope. Both are reset and closed in `finally`, so success, errors
+    and cancellation all end the request's authority. Every hosted response is Cache-Control: no-store. No database
+    connection is held by either scope."""
 
     def __init__(self, app, *, routes: Optional[tuple] = None):
         self.app = app
-        self.routes = HOSTED_ROUTES if routes is None else tuple(routes)  # api.main uses the default
+        self.routes = ROUTE_POLICY if routes is None else tuple(routes)  # api.main uses the default
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
@@ -681,39 +962,55 @@ class WorkspaceContextMiddleware:
             return await _reply(scope, receive, send, 503, UNAVAILABLE)
         if scope["type"] != "http":
             return await _reply(scope, receive, send, 403, NOT_IN_HOSTED)
-        needs_ws = hosted_route(scope.get("method", ""), scope.get("path", ""), self.routes)
-        if needs_ws is None:
+        send = _no_store(send)
+        access = route_access(scope.get("method", ""), scope.get("path", ""), self.routes)
+        if access is None:
             return await _reply(scope, receive, send, 403, NOT_IN_HOSTED)
-        if _CURRENT.get() is not None:  # a context can only come from this middleware; one must never be inherited
-            log.error("request refused: an inherited workspace context was found")
+        if _CURRENT.get() is not None or _PRINCIPAL.get() is not None:  # only this middleware sets them
+            log.error("request refused: an inherited workspace or principal context was found")
             return await _reply(scope, receive, send, 500, MISCONFIGURED)
-        if not needs_ws:
+        if access.kind == PUBLIC:
             return await self.app(scope, receive, send)
-        request = HostedRequest(scope.get("method", ""), scope.get("path", ""), tuple(scope.get("headers") or ()))
+        request = HostedRequest(scope.get("method", ""), scope.get("path", ""), tuple(scope.get("headers") or ()),
+                                access.capability or READ)
+        opener = runtime.open_principal if access.kind == AUTHENTICATED else None
         handoff = _ScopeHandoff()
         try:
             try:
-                await run_in_threadpool(handoff.resolve, runtime, request)
+                await run_in_threadpool(handoff.resolve, runtime, request, opener)
             except BaseException:
                 handoff.abandon()  # no result taken (cancelled or failed): a scope produced for us is closed
                 raise
-        except (WorkspaceAccessRefused, HostedModeUnavailable):
-            return await _reply(scope, receive, send, 403, ACCESS_REFUSED)
+        except (WorkspaceAccessRefused, HostedModeUnavailable) as e:
+            status, detail = _refusal(e)
+            return await _reply(scope, receive, send, status, detail)
         except WorkspaceUnavailable:
             return await _reply(scope, receive, send, 503, WORKSPACE_UNAVAILABLE)
         except Exception as e:  # noqa: BLE001 - resolver errors may quote identities or SQL: type only
             log.error("workspace resolution failed (%s)", type(e).__name__)
             return await _reply(scope, receive, send, 503, WORKSPACE_UNAVAILABLE)
-        ws_scope = handoff.take()  # no await since the resolution returned: nothing can cancel us before this
-        if ws_scope is None:
+        resolved = handoff.take()  # no await since the resolution returned: nothing can cancel us before this
+        if resolved is None:
             log.error("workspace resolution returned no scope")
             return await _reply(scope, receive, send, 503, WORKSPACE_UNAVAILABLE)
-        token = _CURRENT.set(ws_scope)
+        if isinstance(resolved, PrincipalScope):
+            ws_scope, p_scope = None, resolved
+        else:
+            ws_scope = resolved
+            p_scope = PrincipalScope(ws_scope.principal) if isinstance(ws_scope.principal, Principal) else None
+        ws_token = _CURRENT.set(ws_scope) if ws_scope is not None else None
+        p_token = _PRINCIPAL.set(p_scope) if p_scope is not None else None
         try:
             await self.app(scope, receive, send)
         finally:
-            _CURRENT.reset(token)
-            ws_scope.close()
+            if p_token is not None:
+                _PRINCIPAL.reset(p_token)
+            if ws_token is not None:
+                _CURRENT.reset(ws_token)
+            if p_scope is not None:
+                p_scope.close()
+            if ws_scope is not None:
+                ws_scope.close()
 
 
 # ---------------------------------------------------------------- error responses (sanitized)
@@ -730,6 +1027,11 @@ def register_error_handlers(app) -> None:
     async def bad_mode(_request, exc):
         return JSONResponse({"detail": MISCONFIGURED}, status_code=500)
 
+    async def access_refused(_request, exc):
+        status, detail = _refusal(exc)
+        return JSONResponse({"detail": detail}, status_code=status, headers={"Cache-Control": "no-store"})
+
+    app.add_exception_handler(WorkspaceAccessRefused, access_refused)  # subclasses (5.4) included
     app.add_exception_handler(HostedOperationRefused, refused)
     for exc in (WorkspaceContextMissing, WorkspaceContextClosed, WorkspaceContextConflict, HostedModeUnavailable):
         app.add_exception_handler(exc, no_context)

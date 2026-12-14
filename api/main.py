@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 
 load_dotenv()
 
-from api import approvals, assisted, manual, whatsapp, workspace_context  # noqa: E402
+from api import approvals, assisted, auth_routes, manual, whatsapp, workspace_context  # noqa: E402
 from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
@@ -32,8 +32,9 @@ async def lifespan(_app: FastAPI):
     """Open (and seed) the store before the first request; a failure raises, so the server never starts serving or
     answers /health. Close it on shutdown (SqlStore releases its connections).
     STORAGE_MODE (api.workspace_context): unset/local = exactly the above. Malformed = refuse to start. hosted =
-    refuse to start (Batch 5.4 brings authentication; it will use workspace_context.hosted_lifespan here). Nothing is
-    opened before the mode is known, so a refused start leaves nothing behind."""
+    refuse to start until hosted activation is accepted (5.12; it will then use workspace_context.hosted_lifespan
+    with api.auth.build_hosted_runtime). Nothing is opened before the mode is known, so a refused start leaves
+    nothing behind."""
     if workspace_context.execution_mode() is workspace_context.ExecutionMode.HOSTED:
         workspace_context.refuse_hosted_startup()
     get_store()
@@ -74,16 +75,28 @@ def local_request_refusal(headers) -> str | None:
 
 
 class ModeCORS:
-    """By outbound mode, decided per request. Cloud: CORS for any origin, nothing else (unchanged). Otherwise: the
-    local request boundary first (403 before any route runs, so nothing is changed), then CORS for the local
-    dashboard (preflights included)."""
+    """By execution mode, then outbound mode, decided per request.
+    Hosted (Batch 5.4): NO CORS at all: the dashboard and the API share one origin behind the reverse proxy, so no
+    cross-origin read is ever granted (no wildcard, no credentialed CORS) and a cross-origin preflight reaches the
+    workspace middleware, which refuses it (OPTIONS is in no route policy). The local manual-mode boundary below does
+    not apply (it is for a server on 127.0.0.1); the outbound mode itself is NOT changed, and every delivery path stays
+    refused in hosted mode (refuse_in_hosted) until its later milestone.
+    Local, cloud outbound: CORS for any origin, nothing else (unchanged). Local otherwise: the local request boundary
+    first (403 before any route runs, so nothing is changed), then CORS for the local dashboard (preflights included)."""
 
     def __init__(self, app):
+        self.app = app
         self.open = CORSMiddleware(app, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
         self.local = CORSMiddleware(app, allow_origins=list(LOCAL_DASHBOARD_ORIGINS), allow_methods=["*"],
                                     allow_headers=["*"])
 
     async def __call__(self, scope, receive, send):
+        try:
+            hosted = workspace_context.execution_mode() is workspace_context.ExecutionMode.HOSTED
+        except workspace_context.InvalidExecutionMode:
+            hosted = False  # the workspace middleware answers 500 for a misconfigured mode
+        if hosted:
+            return await self.app(scope, receive, send)
         if whatsapp.outbound_mode() == "cloud":
             return await self.open(scope, receive, send)
         if scope["type"] in ("http", "websocket"):
@@ -105,6 +118,8 @@ app.include_router(whatsapp.router)
 app.include_router(approvals.router)
 app.include_router(assisted.router)  # POST /assisted/import (ASSISTED_ENABLED=1 and dry run only)
 app.include_router(manual.router)  # Click-to-Chat link and owner-confirmed sending (WHATSAPP_OUTBOUND_MODE=manual)
+app.include_router(auth_routes.router)  # /auth/login, /auth/logout, /auth/session, /auth/workspace: hosted only (404
+# locally); admitted in hosted mode only through workspace_context.ROUTE_POLICY
 
 
 @app.exception_handler(AgentUnavailable)

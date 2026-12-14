@@ -1207,7 +1207,7 @@ def test_a_hosted_runtime_release_distinguishes_outstanding_deferred_failed_and_
 
 def test_a_real_hosted_runtime_probe_is_kept_while_a_resolution_runs_and_released_after(probes, monkeypatch):
     import api.workspace_context as wc
-    from api.tests.test_workspace_context import DictDirectory, MemoryStores, record, SCHEMA_A
+    from api.tests.test_workspace_context import DictDirectory, MemoryStores, member_ref, record, SCHEMA_A
     monkeypatch.setenv(wc.MODE_ENV, "hosted")
     entered, release = threading.Event(), threading.Event()
 
@@ -1215,7 +1215,7 @@ def test_a_real_hosted_runtime_probe_is_kept_while_a_resolution_runs_and_release
         def resolve(self, request):
             entered.set()
             release.wait(GATE_S)
-            return wc.WorkspaceRef("wsA")
+            return member_ref("wsA")
     rt = wc.HostedRuntime(membership=Blocking(), directory=DictDirectory({"wsA": record("wsA", SCHEMA_A, "")}),
                           stores=MemoryStores({"wsA": FakeStore("a")}))
     token = probes("hosted-runtime", rt.drain)
