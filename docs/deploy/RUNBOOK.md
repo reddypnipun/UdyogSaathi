@@ -147,6 +147,24 @@ needs Pro** (no pausing, backups), plus `supabase db dump` exports before every 
 6. **Run the staging acceptance checklist** (section 8). Only then switch `USE_FAKE_LLM=0` with a key, as a
    separate, recorded change.
 
+## 5a. Free-tier staging with a keep-alive monitor (demo / staging only)
+
+The team may run staging on free plans, with an external uptime monitor (e.g. any HTTP uptime service) pinging the
+app so it does not sleep. What that fixes and what it does not:
+
+| Problem | Fixed by pinging? | What to do |
+|---|---|---|
+| Render free web service spins down after 15 min idle **[verified: render.com/docs/free]** | Yes, with a ping every 5-10 min | Ping the API |
+| Render free hours: 750 per workspace per month **[verified]**; one always-on service uses ~744 | **No: pinging two services exceeds it** and both get suspended until next month | Keep only the API awake (the dashboard may sleep, about 1 min to wake), or run both on one paid plan |
+| Supabase Free pauses a project after 1 week of inactivity **[verified: supabase.com/pricing]** | Only if the ping reaches the database. `/health` does **not** query it | Ping a route that reads the database (today `GET /rates`). Once 5.4 puts it behind login, the backend must provide a read-only, unauthenticated database health route **[pending]**, that returns no data |
+| 512 MB RAM / 0.1 CPU on Render Free **[verified]** | No | Expect slow agent runs; watch memory; move to `1c-2g` if it is restarted for memory |
+| Render may restart free services at any time **[verified]** | No | An agent run in progress is lost until 5.8 (durable execution) |
+| No automatic backups on Supabase Free **[verified]** | No | Scheduled `supabase db dump` (e.g. daily) to storage the team controls; test a restore once |
+
+**[assumption]** Neither provider's docs, as read on 2026-12-14, forbid keep-alive pings; re-check their terms
+before relying on it. Use this only for demo and staging data. **Production stays on paid plans** (Render paid
+instance for the API, Supabase Pro): no sleeping, no pausing, daily backups.
+
 ## 6. Startup and shutdown
 
 - API start: `uvicorn api.main:app --host 0.0.0.0 --port $PORT --workers 1 --timeout-graceful-shutdown 20`. The
