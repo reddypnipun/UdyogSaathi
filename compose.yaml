@@ -1,0 +1,72 @@
+# UdyogSaathi local/test stack: API + dashboard in containers. Usage and safety notes: docs/DOCKER.md.
+#   docker compose up --build -d        # http://localhost:3000 (dashboard), http://localhost:8000/health (API)
+#   docker compose down                 # stops and removes ONLY this project's containers and network
+#
+# Safe by construction:
+# - Ports are published on 127.0.0.1 only (never 0.0.0.0): nothing is reachable from your network.
+# - Offline mode: scripted FakeLLM, WhatsApp dry run, fake STT, no FX lookups. No provider key is passed in, and
+#   none is read: Compose's own .env interpolation is limited to the UDYOG_* knobs below.
+# - In-memory store seeded from engine/seed (DATABASE_URL empty). For PostgreSQL add docker/compose.postgres.yaml.
+# - Hosted execution is never enabled here.
+name: udyogsaathi-local
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+  labels:
+    com.udyogsaathi.stack: "local"
+
+services:
+  api:
+    <<: *hardening
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: udyogsaathi-api:local
+    environment:
+      USE_FAKE_LLM: "1"
+      WHATSAPP_DRY_RUN: "1"
+      WHATSAPP_OUTBOUND_MODE: "cloud"
+      # /simulate has no login: only ever on with the loopback-only port below. Off unless you set UDYOG_SIMULATE=1.
+      SIMULATE_ENABLED: "${UDYOG_SIMULATE:-0}"
+      ASSISTED_ENABLED: "0"
+      LOCAL_MEDIA_ENABLED: "0"
+      STT_PROVIDER: "fake"
+      MARKET_FX_SOURCE: "off"
+      # The fake demo owner and unit used by scripts/demo_server.py (not a real number).
+      OWNER_PHONE: "910000000099"
+      UNIT_NAME: "Shree Ganesh Fabricators"
+      DATABASE_URL: ""
+    ports:
+      - "127.0.0.1:${UDYOG_API_PORT:-8000}:8000"
+    stop_grace_period: 30s
+    networks: [app]
+
+  web:
+    <<: *hardening
+    build:
+      context: web
+      dockerfile: ../docker/web.Dockerfile
+      args:
+        # The browser calls the API directly, so this is the API address as seen FROM YOUR BROWSER (baked in at build).
+        NEXT_PUBLIC_API_URL: "http://localhost:${UDYOG_API_PORT:-8000}"
+        NEXT_PUBLIC_USE_MOCKS: "0"
+    image: udyogsaathi-web:local
+    # next start writes its image/fetch cache under .next/cache
+    tmpfs: ["/tmp", "/app/.next/cache:uid=1000,gid=1000"]
+    ports:
+      - "127.0.0.1:${UDYOG_WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    stop_grace_period: 15s
+    networks: [app]
+
+networks:
+  app:
+    # project-scoped name (<project>_app), so a second stack (-p) never shares it
+    labels:
+      com.udyogsaathi.stack: "local"
