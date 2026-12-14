@@ -25,12 +25,9 @@ export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "1";
 // Mocks only: NEXT_PUBLIC_MOCK_MODE=manual rehearses Assisted WhatsApp; anything else answers as the simulated demo.
 const MOCK_MANUAL = process.env.NEXT_PUBLIC_MOCK_MODE === "manual";
 
-// status 0 = the API could not be reached (the request may or may not have arrived); -1 = no answer in time.
-export class ApiError extends Error {
-  constructor(public status: number, message: string) {
-    super(message);
-  }
-}
+import { ApiError } from "./api-error";
+
+export { ApiError };
 
 // Long agent work (an imported message or an owner instruction: 11-41 s observed with live Gemini).
 export const AGENT_TIMEOUT_MS = 180_000;

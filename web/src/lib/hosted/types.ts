@@ -1,0 +1,14 @@
+export type Membership = { workspace_id: string; role: "owner" | "member"; kind: "business" | "trial"; state: string; unit_name: string; verification: string };
+export type Session = { user: { user_id: string; username: string }; memberships: Membership[]; selected_workspace_id: string | null; csrf_token: string };
+export type Registration = { enabled: boolean; kinds: ("business" | "trial")[]; business_verification: "mock" };
+export type Contact = { id: string; name: string; type: "buyer" | "supplier" | "transporter"; phone: string | null; city: string | null; fictional_trial: boolean; identity_verified: false; consent_recorded: false; revision: string };
+export type OwnerContact = { phone: string | null; fictional_trial: boolean; identity_verified: false; consent_recorded: false };
+export type Permission = { party_id: string; owner_attested: boolean; generation: number; invalidated_authorizations: number };
+export type JobState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted";
+export type Job = { created?: boolean; job_id: string; kind: string; state: JobState; attempts: number; cancel_requested: boolean; result_run_id: string | null; error: string | null; quota_used: number; created_at: string; finished_at: string | null };
+export type Review = { approval_id: string; action: string; status: string; preview_text: string; workspace_kind: string; can_approve: boolean; refusal: string | null; review_revision: string | null; recipient: { party_id: string; name: string; phone: string; contact_revision: string } | null; recipient_permission: unknown };
+export type Decision = { ok: boolean; status: string; delivery_status: string | null; sent_verified: false };
+export type Link = { approval_id: string; url: string; recipient: { party_id: string; name: string; phone_masked: string }; delivery_status: string; sent_verified: false; notice: string };
+export type ManualSent = { ok: boolean; approval_id: string; delivery_status: "owner_confirmed_sent"; sent_verified: false; repeated: boolean; after_invalidation: boolean };
+export type Audit = { at: string; actor: string; event: string; detail: string };
+export type Approval = { id: string; action: string; preview_text: string; to_party_id: string | null; status: string; delivery_status?: string | null; decided_at?: string | null };
