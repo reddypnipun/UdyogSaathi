@@ -4,7 +4,7 @@ NOT PRODUCTION CODE and not a test module (pytest does not collect it). Run from
 
     .venv\\Scripts\\python.exe -m api.tests.auth_pg_provision preflight   read-only checks; creates nothing
     .venv\\Scripts\\python.exe -m api.tests.auth_pg_provision up          provision (refuses if anything exists)
-    .venv\\Scripts\\python.exe -m api.tests.auth_pg_provision run [--pooled] [pytest args...]
+    .venv\\Scripts\\python.exe -m api.tests.auth_pg_provision run [--pooled] [--suite auth|lifecycle] [pytest args...]
     .venv\\Scripts\\python.exe -m api.tests.auth_pg_provision status      non-secret state
     .venv\\Scripts\\python.exe -m api.tests.auth_pg_provision teardown    gated removal + evidence preservation
 
@@ -46,7 +46,8 @@ REPO = Path(__file__).resolve().parents[2]
 LOCAL = Path(os.environ.get("LOCALAPPDATA", ""))
 DIR = LOCAL / ae.CREDENTIAL_DIR_NAME
 EVIDENCE = LOCAL / "udyog-auth-evidence"
-SECRET_FILES = ("admin.pw", "control.pw", "runtime.pw", *ae.PASSFILES.values(), "userlist.txt")
+SECRET_FILES = ("admin.pw", "control.pw", "runtime.pw", "owner.pw", *ae.PASSFILES.values(), "userlist.txt")
+SUITES = {"auth": "api/tests/test_auth_pg.py", "lifecycle": "api/tests/test_lifecycle_pg.py"}  # one per fresh run
 USERLIST_RE = re.compile(r'"(udyog_auth_control|udyog_auth_runtime)" "SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$'
                          r'[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+"')
 
@@ -189,8 +190,8 @@ def up() -> None:
         raise Stop("the credential directory ACL is not exactly: inheritance removed, one FullControl entry (you)")
     (DIR / "archive").mkdir()
     say("G1 credential directory secured")
-    pw = {k: secrets.token_hex(32) for k in ("admin", "control", "runtime")}
-    if len(set(pw.values())) != 3:
+    pw = {k: secrets.token_hex(32) for k in ("admin", "control", "runtime", "owner")}
+    if len(set(pw.values())) != 4:
         raise Stop("secrets not distinct")
     instance = secrets.token_hex(8)
     for k, v in pw.items():
@@ -198,11 +199,12 @@ def up() -> None:
     (DIR / ae.INSTANCE_FILE).write_text(instance + "\n", encoding="ascii")
     h, d = ae.HOST, ae.DATABASE
     (DIR / "admin.pgpass").write_text(f"{h}:{ae.DIRECT_PORT}:{d}:{ae.ADMIN}:{pw['admin']}\n", encoding="ascii")
+    (DIR / "owner.pgpass").write_text(f"{h}:{ae.DIRECT_PORT}:{d}:{ae.OWNER}:{pw['owner']}\n", encoding="ascii")
     for kind, role in (("control", ae.CONTROL), ("runtime", ae.RUNTIME)):
         lines = [f"{h}:{ae.DIRECT_PORT}:{d}:{role}:{pw[kind]}"] + \
                 [f"{h}:{ae.POOLED_PORT}:{alias}:{role}:{pw[kind]}" for alias in ae.POOL_ALIASES]
         (DIR / f"{kind}.pgpass").write_text("\n".join(lines) + "\n", encoding="ascii")
-    for f in ("admin.pw", "control.pw", "runtime.pw", ae.INSTANCE_FILE, *ae.PASSFILES.values()):
+    for f in ("admin.pw", "control.pw", "runtime.pw", "owner.pw", ae.INSTANCE_FILE, *ae.PASSFILES.values()):
         if not acl_ok(DIR / f, sid):
             raise Stop(f"{f}: ACL is not the directory's single entry")
     pw.clear()
@@ -255,11 +257,14 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE ROLE {ae.CONTROL} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 60;
 CREATE ROLE {ae.RUNTIME} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 60;
 CREATE ROLE {ae.LEAKY} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE {ae.OWNER} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 30;
 ALTER ROLE {ae.CONTROL} IN DATABASE {d} SET search_path = '';
 ALTER ROLE {ae.RUNTIME} IN DATABASE {d} SET search_path = '';
-GRANT CONNECT ON DATABASE {d} TO {ae.CONTROL}, {ae.RUNTIME};
+ALTER ROLE {ae.OWNER} IN DATABASE {d} SET search_path = '';
+GRANT CONNECT ON DATABASE {d} TO {ae.CONTROL}, {ae.RUNTIME}, {ae.OWNER};
+GRANT CREATE ON DATABASE {d} TO {ae.OWNER};
 COMMIT;""", what="roles and revocations (rolled back on error)", at=False)
-    for kind, role in (("control", ae.CONTROL), ("runtime", ae.RUNTIME)):
+    for kind, role in (("control", ae.CONTROL), ("runtime", ae.RUNTIME), ("owner", ae.OWNER)):
         password = rt_scram_tool.read_password_file(str(DIR / f"{kind}.pw"))
         v = rt_scram_tool.verifier(password)
         if not rt_scram_tool.VERIFIER_RE.fullmatch(v):
@@ -269,12 +274,15 @@ COMMIT;""", what="roles and revocations (rolled back on error)", at=False)
              what=f"setting the {kind} verifier", at=False)
         del password, v
     got = psql(f"SELECT string_agg(rolname || ':' || (rolpassword ~ '^SCRAM-SHA-256\\$4096:'), ',' ORDER BY rolname) "
-               f"FROM pg_authid WHERE rolname IN ('{ae.CONTROL}', '{ae.RUNTIME}');", what="verifier gate")
-    if got != f"{ae.CONTROL}:true,{ae.RUNTIME}:true":
+               f"FROM pg_authid WHERE rolname IN ('{ae.CONTROL}', '{ae.OWNER}', '{ae.RUNTIME}');",
+               what="verifier gate")
+    if got != f"{ae.CONTROL}:true,{ae.OWNER}:true,{ae.RUNTIME}:true":
         raise Stop("verifier gate")
     (DIR / "control.pw").unlink()
     (DIR / "runtime.pw").unlink()
-    say("G4 roles created; control/runtime verifiers set from client-side SCRAM (plaintext never sent)")
+    (DIR / "owner.pw").unlink()
+    say("G4 roles created; control/runtime/owner verifiers set from client-side SCRAM (plaintext never sent); "
+        "owner = NOSUPERUSER with CONNECT + CREATE on the database only, direct connection only")
 
     q = (f"SELECT format('\"%s\" \"%s\"', rolname, rolpassword) FROM pg_authid "
          f"WHERE rolname IN ('{ae.CONTROL}', '{ae.RUNTIME}') ORDER BY rolname;")
@@ -322,6 +330,11 @@ def run(argv: list[str]) -> int:
     CLEAN cleanup report (the environment is verifiably fresh again) - otherwise: recovery review, no new run."""
     pooled = "--pooled" in argv
     argv = [a for a in argv if a != "--pooled"]
+    suite = "auth"
+    if argv[:1] == ["--suite"] and len(argv) >= 2:
+        suite, argv = argv[1], argv[2:]
+    if suite not in SUITES:
+        raise Stop("unknown suite (auth or lifecycle)")
     instance = instance_id()
     if not (labels_ok("container", PG_CT, instance) and labels_ok("container", PGB_CT, instance)):
         raise Stop("containers are not this instance's")
@@ -348,10 +361,10 @@ def run(argv: list[str]) -> int:
     env.pop(ae.POOLED_VAR, None)
     if pooled:
         env[ae.POOLED_VAR] = "1"
-    say(f"RUN {run_id} pooled={int(pooled)} args={' '.join(argv) or '-'}")
+    say(f"RUN {run_id} suite={suite} pooled={int(pooled)} args={' '.join(argv) or '-'}")
     out_path = DIR / "archive" / f"pytest.{run_id}.txt"
     cmd = [sys.executable, "-X", "faulthandler", "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider",
-           "-o", "faulthandler_timeout=900", "api/tests/test_auth_pg.py", *argv]
+           "-o", "faulthandler_timeout=900", SUITES[suite], *argv]
     with open(out_path, "w", encoding="utf-8") as out:
         p = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              encoding="utf-8", errors="replace")
@@ -390,7 +403,7 @@ def teardown() -> None:
             raise Stop("the last run's cleanup is not clean: environment preserved for recovery review")
     procs = sh(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                 "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine "
-                "-match 'test_auth_pg' }).Count"], what="process inspection").strip()
+                "-match 'test_auth_pg|test_lifecycle_pg' }).Count"], what="process inspection").strip()
     if procs != "0":
         raise Stop("a test_auth_pg pytest process is still running")
     for kind, name in (("container", PG_CT), ("container", PGB_CT), ("network", NET)):

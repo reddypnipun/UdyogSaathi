@@ -229,15 +229,18 @@ class _ExtensionConnection:
 
 def provision_workspace_schema(admin: Engine, workspace: WorkspaceSchema, *, runtime_role: Optional[str] = None,
                                seed_path: Optional[str | Path] = SEED,
+                               before_create: Optional[Callable[[_ExtensionConnection], None]] = None,
                                in_transaction: Optional[Callable[[_ExtensionConnection], None]] = None) -> None:
     """Create and fill ONE workspace schema in ONE transaction on the ADMIN engine, or leave nothing at all:
 
-      CREATE SCHEMA -> map the connection ({None: schema}, checked) -> explicit check_schema(c, schema) -> create_all
+      before_create admission (optional) -> CREATE SCHEMA -> map the connection ({None: schema}, checked) ->
+      explicit check_schema(c, schema) -> create_all
       + counter row -> seed (seed_path) -> runtime grants -> in_transaction(extension) -> COMMIT
 
     seed_path: SEED (default) loads the demo seed file; another path loads that file; None loads nothing (tables and
     the counter row only). runtime_role: the existing shared runtime role to grant RUNTIME_*_PRIVILEGES to (it must
     exist, not be a superuser or BYPASSRLS, and is never made an owner); None grants nothing.
+    before_create: trusted admission code, called under the same transaction before any schema DDL.
     in_transaction: TRUSTED INTERNAL CODE ONLY (for example a later registry insert). It runs inside the same
     transaction, receives an execute-only proxy, and must not try to manage the transaction; never expose it to a
     client. Any exception anywhere rolls everything back. A concurrent provisioning of the same schema fails (the
@@ -248,10 +251,16 @@ def provision_workspace_schema(admin: Engine, workspace: WorkspaceSchema, *, run
     role = validated_role_name(runtime_role) if runtime_role is not None else None
     if in_transaction is not None and not callable(in_transaction):
         raise TypeError("in_transaction must be callable")
+    if before_create is not None and not callable(before_create):
+        raise TypeError("before_create must be callable")
     loaded = SqlStore._load_seed(seed_path) if seed_path is not None else None  # parse before the transaction
     helper = SqlStore._detached(workspace)
     with admin.connect() as c:
         with c.begin() as tx:
+            if before_create is not None:
+                before_create(_ExtensionConnection(c))
+                if c.get_transaction() is not tx or not tx.is_active:
+                    raise ProvisioningRefused("the pre-creation extension ended the provisioning transaction")
             q_schema = quote_identifier(c, workspace.name)
             c.execute(text(f"CREATE SCHEMA {q_schema}"))
             _after_phase("schema_created")

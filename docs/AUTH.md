@@ -101,8 +101,9 @@ Same-origin deployment behind one reverse proxy (dashboard and API on one origin
 ## Recovery
 
 Recovery is operator-only: `python -m api.auth_admin reset-password --username U` sets a final replacement password
-through a secure prompt and revokes all of that user's sessions. There is no self-service recovery, public
-registration, email or SMS.
+through a secure prompt and revokes all of that user's sessions. There is no self-service password recovery, email or
+SMS. Batch 5.5 adds optional public registration, disabled by default; see `docs/ONBOARDING.md` for its exact API
+contract and mock business verification. Registration creates no session; the client logs in afterward.
 
 ## Database roles
 

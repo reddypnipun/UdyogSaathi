@@ -32,6 +32,7 @@ application import time except api.auth / api.auth_routes / api.auth_admin.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -43,7 +44,8 @@ from sqlalchemy import (BigInteger, CheckConstraint, Column, DateTime, ForeignKe
                         insert, or_, select, text, update)
 from sqlalchemy.engine import URL, Connection, Engine
 
-from api.store_sql import (ADMIN_ENGINE, RUNTIME_ENGINE, InvalidWorkspaceSchema, WorkspaceSchema, engine_role,
+from api.store_sql import (ADMIN_ENGINE, RUNTIME_ENGINE, SCHEMA_VERSION_META_KEY, WORKSPACE_SCHEMA_VERSION,
+                           InvalidWorkspaceSchema, WorkspaceSchema, engine_role, meta as workspace_meta,
                            require_engine_role)
 from api.workspace_context import (ACTIVE, MEMBER, OWNER, WorkspaceConfig, WorkspaceRecord, is_valid_workspace_id)
 from api.workspace_storage import (POWERFUL_PREDEFINED_ROLES, SharedEngines, StorageConfigError, WrongEngineRole,
@@ -52,18 +54,26 @@ from api.workspace_storage import (POWERFUL_PREDEFINED_ROLES, SharedEngines, Sto
 log = logging.getLogger(__name__)
 
 CONTROL_SCHEMA = "udyog_control"
-CONTROL_SCHEMA_VERSION = "1"
+# "2" (Batch 5.5): workspace schema version, lifecycle generation, business profile and mock verification, workspace
+# activity, registration throttle kinds. Version "1" (the 5.4 checkpoint) was never released: it is refused, and no
+# upgrade path is manufactured for it.
+CONTROL_SCHEMA_VERSION = "2"
 CONTROL_ENGINE = "control"
 VERSION_KEY = "schema_version"
 # pg_advisory_xact_lock key for control-plane migrations ("udctl" + version family); transaction-scoped only.
 MIGRATION_LOCK_KEY = 0x7564_6374_6C00_0001
 
 WORKSPACE_KINDS = ("business", "trial")
-WORKSPACE_STATES = (ACTIVE, "suspended", "deleted")
+SUSPENDED, RETIRED = "suspended", "deleted"  # "deleted" = retired: LOGICAL only, the schema and data are kept
+WORKSPACE_STATES = (ACTIVE, SUSPENDED, RETIRED)
+# Mock business verification for the evaluation release. It is NOT a legal or governmental verification and is never
+# presented as one; trial workspaces have none.
+VERIFICATION_STATES = ("not_applicable", "pending", "mock_verified", "mock_rejected")
 USER_STATUSES = ("active", "suspended", "disabled")
 ROLES = (OWNER, MEMBER)
 REVOKE_REASONS = ("logout", "replaced", "password_reset", "status_change", "evicted")
-THROTTLE_KINDS = ("user", "addr")
+THROTTLE_KINDS = ("user", "addr", "reg_addr", "reg_all")
+GSTIN_PATTERN = r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$"  # format only; never verified against a registry
 USER_ID_PATTERN = r"^usr_[0-9a-f]{32}$"
 USERNAME_PATTERN = r"^[a-z0-9._-]{3,32}$"
 SESSION_KEY_PATTERN = r"^[0-9a-f]{64}$"
@@ -125,6 +135,16 @@ workspaces = Table(
     Column("owner_phone", String(32), nullable=False),
     Column("created_at", TS, nullable=False),
     Column("updated_at", TS, nullable=False),
+    # 5.5: the workspace schema version recorded with its DDL, and a generation incremented by every lifecycle change
+    # or migration (process-local schema verifications are trusted only for the generation they were made at).
+    Column("schema_version", Integer, nullable=False),
+    Column("generation", BigInteger, nullable=False),
+    # 5.5: basic business information (self-declared) and the MOCK verification outcome; none for trials.
+    Column("verification", String(16), nullable=False),
+    Column("city", String(80), nullable=True),
+    Column("gstin", String(15), nullable=True),
+    Column("declared_at", TS, nullable=True),
+    Column("retired_at", TS, nullable=True),
     PrimaryKeyConstraint("workspace_id", name="pk_workspaces"),
     UniqueConstraint("schema_name", name="uq_workspaces_schema_name"),
     CheckConstraint(_in("kind", WORKSPACE_KINDS), name="ck_workspaces_kind"),
@@ -133,6 +153,15 @@ workspaces = Table(
     CheckConstraint("length(schema_name) = 19", name="ck_workspaces_schema_length"),
     _pg(CheckConstraint("workspace_id ~ '^[A-Za-z0-9_-]{1,64}$'", name="ck_workspaces_id_form")),
     _pg(CheckConstraint("schema_name ~ '^ws_[0-9a-f]{16}$'", name="ck_workspaces_schema_form")),
+    CheckConstraint("schema_version >= 1", name="ck_workspaces_schema_version"),
+    CheckConstraint("generation >= 1", name="ck_workspaces_generation"),
+    CheckConstraint(_in("verification", VERIFICATION_STATES), name="ck_workspaces_verification"),
+    # Never NULL-valued (a NULL CHECK passes): each side is an explicit boolean.
+    CheckConstraint("(kind = 'trial') = (verification = 'not_applicable')", name="ck_workspaces_verification_kind"),
+    CheckConstraint("kind = 'business' OR (gstin IS NULL AND city IS NULL AND declared_at IS NULL)",
+                    name="ck_workspaces_trial_profile"),
+    CheckConstraint(f"(state = '{RETIRED}') = (retired_at IS NOT NULL)", name="ck_workspaces_retired"),
+    _pg(CheckConstraint(f"gstin IS NULL OR gstin ~ '{GSTIN_PATTERN}'", name="ck_workspaces_gstin_form")),
 )
 
 users = Table(
@@ -216,7 +245,18 @@ login_throttle = Table(
     CheckConstraint("length(bucket) = 64", name="ck_login_throttle_bucket_length"),
 )
 
-CONTROL_TABLES = ("control_meta", "workspaces", "users", "memberships", "sessions", "login_throttle")
+# 5.5: when a workspace was last used (trial retention: 30 days of inactivity). Written by the control role at most
+# once per ACTIVITY_TOUCH_INTERVAL per workspace; nothing is ever deleted automatically from it.
+workspace_activity = Table(
+    "workspace_activity", control_metadata,
+    Column("workspace_id", String(64), ForeignKey(f"{CONTROL_SCHEMA}.workspaces.workspace_id", ondelete="RESTRICT",
+                                                  name="fk_workspace_activity_workspace"), nullable=False),
+    Column("last_activity_at", TS, nullable=False),
+    PrimaryKeyConstraint("workspace_id", name="pk_workspace_activity"),
+)
+
+CONTROL_TABLES = ("control_meta", "workspaces", "users", "memberships", "sessions", "login_throttle",
+                  "workspace_activity")
 assert tuple(control_metadata.tables) == tuple(f"{CONTROL_SCHEMA}.{t}" for t in CONTROL_TABLES)
 
 # EXACT effective privileges of the control-plane runtime role (anything more or less is a problem). Table-level;
@@ -229,7 +269,9 @@ CONTROL_GRANTS = {
     "memberships": ("SELECT",),
     "sessions": ("SELECT", "INSERT", "UPDATE"),
     "login_throttle": ("SELECT", "INSERT", "UPDATE"),
+    "workspace_activity": ("SELECT", "UPDATE"),  # 5.5: the activity touch only (rows are inserted by provisioning)
 }
+ACTIVITY_TOUCH_INTERVAL = timedelta(hours=1)
 CONTROL_USER_UPDATE_COLUMNS = ("password_hash", "last_login_at", "updated_at")
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -295,6 +337,14 @@ class HostedEngines:
         if self._closed:
             raise ControlPlaneMisuse("the hosted engines are closed")
         return self._control
+
+    @property
+    def admin(self) -> Engine:
+        """5.5: the provisioning engine (DIRECT connection, never the pooler), used only by
+        api.workspace_lifecycle's fixed provisioning path after verify_provisioning_boundary accepted its role."""
+        if self._closed:
+            raise ControlPlaneMisuse("the hosted engines are closed")
+        return self._shared.admin
 
     def close(self) -> None:
         with self._lock:
@@ -362,6 +412,9 @@ def plan_control_migration(schema_exists: bool, tables: set, version: Optional[s
         raise ControlSchemaMismatch("refused: the control schema is partially initialised")
     if version is None:
         raise ControlSchemaMismatch("refused: the control schema has no version record")
+    if version == "1":
+        raise ControlSchemaMismatch("refused: control schema version 1 (the unreleased 5.4 checkpoint) has no upgrade "
+                                    "path; create a new control schema")
     if version != CONTROL_SCHEMA_VERSION:
         raise ControlSchemaMismatch("refused: the control schema version is unknown or newer than this code")
     return MigrationPlan("current")
@@ -495,6 +548,7 @@ class MembershipView:
     kind: str
     state: str
     unit_name: Optional[str]
+    verification: str = "not_applicable"  # 5.5: the MOCK business verification outcome (never a legal verification)
 
 
 @dataclass(frozen=True)
@@ -764,11 +818,23 @@ class ControlPlane:
     def memberships_for(self, user_id: str) -> list[MembershipView]:
         with _transaction(self._engine) as conn:
             rows = conn.execute(select(memberships.c.workspace_id, memberships.c.role, workspaces.c.kind,
-                                       workspaces.c.state, workspaces.c.unit_name)
+                                       workspaces.c.state, workspaces.c.unit_name, workspaces.c.verification)
                                 .join(workspaces, workspaces.c.workspace_id == memberships.c.workspace_id)
                                 .where(memberships.c.user_id == user_id)
                                 .order_by(memberships.c.workspace_id)).all()
-        return [MembershipView(r.workspace_id, r.role, r.kind, r.state, r.unit_name) for r in rows]
+        return [MembershipView(r.workspace_id, r.role, r.kind, r.state, r.unit_name, r.verification) for r in rows]
+
+    def touch_workspace(self, workspace_id: str, now: "datetime | Clock") -> bool:
+        """Record activity (trial retention), at most once per ACTIVITY_TOUCH_INTERVAL and never backwards. One short
+        statement on the workspace's own activity row; True when it moved."""
+        if not is_valid_workspace_id(workspace_id):
+            return False
+        with _transaction(self._engine) as conn:
+            t = _time(now)
+            return conn.execute(update(workspace_activity).where(and_(
+                workspace_activity.c.workspace_id == workspace_id,
+                workspace_activity.c.last_activity_at <= t - ACTIVITY_TOUCH_INTERVAL))
+                .values(last_activity_at=t)).rowcount == 1
 
     # -- directory
     def workspace_record(self, workspace_id: str) -> Optional[WorkspaceRecord]:
@@ -787,7 +853,8 @@ class ControlPlane:
             raise ControlIntegrityError("refused: a directory record violates its invariants") from None
         return WorkspaceRecord(row.workspace_id, schema,
                                WorkspaceConfig(owner_phone=row.owner_phone or "", unit_name=row.unit_name),
-                               row.state)
+                               row.state, schema_version=int(row.schema_version), generation=int(row.generation),
+                               kind=row.kind)
 
 
 class ControlPlaneDirectory:
@@ -800,6 +867,46 @@ class ControlPlaneDirectory:
 
     def lookup(self, workspace_id: str) -> Optional[WorkspaceRecord]:
         return self._control.workspace_record(workspace_id)
+
+
+# ---------------------------------------------------------------- 5.5 directory rows (shared by the bridge and provisioning)
+def directory_rows(workspace_id: str, schema: WorkspaceSchema, *, kind: str, now: datetime,
+                   unit_name: Optional[str] = None, owner_phone: str = "", city: Optional[str] = None,
+                   gstin: Optional[str] = None, verification: Optional[str] = None,
+                   schema_version: int = WORKSPACE_SCHEMA_VERSION) -> list:
+    """The INSERT statements for one new directory entry: the workspace row (generation 1) and its activity row.
+    Pure (builds statements only), so provisioning can run them on its in-transaction extension connection."""
+    if kind not in WORKSPACE_KINDS:
+        raise AdminRefused("unknown workspace kind")
+    if verification is None:
+        verification = "not_applicable" if kind == "trial" else "pending"
+    if verification not in VERIFICATION_STATES or (kind == "trial") != (verification == "not_applicable"):
+        raise AdminRefused("refused: the verification state does not match the workspace kind")
+    if kind == "trial" and (city or gstin):
+        raise AdminRefused("refused: a trial workspace carries no business profile")
+    if gstin is not None and not re.fullmatch(GSTIN_PATTERN, gstin):
+        raise AdminRefused("refused: the GSTIN is not in the expected format")
+    return [
+        insert(workspaces).values(
+            workspace_id=workspace_id, schema_name=schema.name, kind=kind, state=ACTIVE, unit_name=unit_name,
+            owner_phone=owner_phone or "", created_at=now, updated_at=now, schema_version=int(schema_version),
+            generation=1, verification=verification, city=city, gstin=gstin,
+            declared_at=now if kind == "business" and (city or gstin) else None, retired_at=None),
+        insert(workspace_activity).values(workspace_id=workspace_id, last_activity_at=now),
+    ]
+
+
+def stamp_workspace_version(conn, version: int, *, existing: str = "absent") -> None:
+    """Write the workspace's own version stamp on a connection ALREADY mapped to its schema (schema_translate_map).
+    existing="absent": the stamp must not exist yet (a fresh schema). existing="absent-or-equal": the bridge (an
+    equal stamp is kept; a different one is refused, never overwritten). Uses execute() only."""
+    found = conn.execute(select(workspace_meta.c.value)
+                         .where(workspace_meta.c.key == SCHEMA_VERSION_META_KEY)).scalar()
+    if found is not None:
+        if existing == "absent-or-equal" and found == str(version):
+            return
+        raise AdminRefused("refused: the workspace already carries a different version stamp")
+    conn.execute(insert(workspace_meta).values(key=SCHEMA_VERSION_META_KEY, value=str(int(version))))
 
 
 # ---------------------------------------------------------------- operator administration (admin engine)
@@ -826,7 +933,10 @@ class ControlAdmin:
 
     def register_workspace(self, workspace_id: str, schema: WorkspaceSchema, *, kind: str,
                            unit_name: Optional[str] = None, owner_phone: str = "") -> None:
-        """Record an ALREADY-provisioned workspace in the directory (operator bridge until 5.5 provisioning)."""
+        """Record an ALREADY-provisioned workspace in the directory (the 5.4 operator bridge). 5.5 provisioning
+        (api.workspace_lifecycle) creates the schema AND its directory row in one transaction instead. On PostgreSQL
+        the bridge also verifies the schema is complete and stamps its version in the SAME transaction, so a bridged
+        workspace is indistinguishable from a provisioned one; it never creates or repairs a table."""
         if not is_valid_workspace_id(workspace_id) or not isinstance(schema, WorkspaceSchema):
             raise AdminRefused("invalid workspace id or schema")
         if kind not in WORKSPACE_KINDS:
@@ -836,9 +946,82 @@ class ControlAdmin:
             if conn.execute(select(workspaces.c.workspace_id).where(or_(
                     workspaces.c.workspace_id == workspace_id, workspaces.c.schema_name == schema.name))).first():
                 raise AdminRefused("that workspace id or schema is already registered")
-            conn.execute(insert(workspaces).values(
-                workspace_id=workspace_id, schema_name=schema.name, kind=kind, state=ACTIVE, unit_name=unit_name,
-                owner_phone=owner_phone or "", created_at=now, updated_at=now))
+            if conn.dialect.name == "postgresql":
+                from api.workspace_context import verify_workspace_complete
+                try:
+                    verify_workspace_complete(conn, schema)  # explicit schema names; read-only
+                except Exception:  # noqa: BLE001 - absent, partial or incompatible: never adopted
+                    raise AdminRefused("refused: that schema is absent, partial or incompatible") from None
+                mapped = conn.execution_options(schema_translate_map=schema.translate_map())
+                stamp_workspace_version(mapped, WORKSPACE_SCHEMA_VERSION, existing="absent-or-equal")
+            for statement in directory_rows(workspace_id, schema, kind=kind, unit_name=unit_name,
+                                            owner_phone=owner_phone, now=now):
+                conn.execute(statement)
+
+    # -- 5.5 lifecycle (operator only). Every change increments the generation in the same statement, so every
+    # process's cached schema verification for the workspace stops being trusted at its next request.
+    def _transition(self, workspace_id: str, allowed_from: tuple, to: str) -> bool:
+        """Row-locked state change. True = changed; False = already in `to` (idempotent repeat). Refused otherwise."""
+        if not is_valid_workspace_id(workspace_id):
+            raise AdminRefused("no such workspace")
+        now = self._clock()
+        with _transaction(self._engine) as conn:
+            row = conn.execute(select(workspaces.c.state).where(workspaces.c.workspace_id == workspace_id)
+                               .with_for_update()).first()
+            if row is None:
+                raise AdminRefused("no such workspace")
+            if row.state == to:
+                return False
+            if row.state not in allowed_from:
+                raise AdminRefused(f"refused: a {row.state} workspace cannot become {to}")
+            values = dict(state=to, generation=workspaces.c.generation + 1, updated_at=now)
+            if to == RETIRED:
+                values["retired_at"] = now
+            conn.execute(update(workspaces).where(workspaces.c.workspace_id == workspace_id).values(**values))
+            return True
+
+    def suspend_workspace(self, workspace_id: str) -> bool:
+        """active -> suspended. Every member's next request is refused (the state is re-read per request)."""
+        return self._transition(workspace_id, (ACTIVE,), SUSPENDED)
+
+    def reactivate_workspace(self, workspace_id: str) -> bool:
+        """suspended -> active. Restores ONLY the workspace state: removed memberships, disabled accounts and revoked
+        sessions stay as they are. A retired workspace is never reactivated."""
+        return self._transition(workspace_id, (SUSPENDED,), ACTIVE)
+
+    def retire_workspace(self, workspace_id: str) -> bool:
+        """active/suspended -> deleted (terminal, LOGICAL). The schema and its data are kept: no DROP, no purge."""
+        return self._transition(workspace_id, (ACTIVE, SUSPENDED), RETIRED)
+
+    def workspace_status(self, workspace_id: str) -> dict:
+        """Operator inspection (non-secret): directory facts, member count, last activity."""
+        if not is_valid_workspace_id(workspace_id):
+            raise AdminRefused("no such workspace")
+        with _transaction(self._engine) as conn:
+            row = conn.execute(select(workspaces.c.workspace_id, workspaces.c.kind, workspaces.c.state,
+                                      workspaces.c.schema_version, workspaces.c.generation,
+                                      workspaces.c.verification, workspaces.c.unit_name, workspaces.c.created_at,
+                                      workspaces.c.retired_at, workspace_activity.c.last_activity_at)
+                               .select_from(workspaces.outerjoin(
+                                   workspace_activity, workspace_activity.c.workspace_id == workspaces.c.workspace_id))
+                               .where(workspaces.c.workspace_id == workspace_id)).first()
+            if row is None:
+                raise AdminRefused("no such workspace")
+            members = conn.execute(select(func.count()).select_from(memberships)
+                                   .where(memberships.c.workspace_id == workspace_id)).scalar_one()
+        return {**row._asdict(), "members": int(members)}
+
+    def inactive_trials(self, *, idle: timedelta = timedelta(days=30)) -> list[str]:
+        """REPORT ONLY (the retention foundation): active or suspended trial workspaces with no recorded activity for
+        `idle`. Nothing is suspended, retired or destroyed here; automatic cleanup is deliberately not implemented."""
+        cutoff = self._clock() - idle
+        with _transaction(self._engine) as conn:
+            return list(conn.execute(
+                select(workspaces.c.workspace_id).select_from(workspaces.join(
+                    workspace_activity, workspace_activity.c.workspace_id == workspaces.c.workspace_id))
+                .where(and_(workspaces.c.kind == "trial", workspaces.c.state != RETIRED,
+                            workspace_activity.c.last_activity_at < cutoff))
+                .order_by(workspaces.c.workspace_id)).scalars())
 
     def create_user(self, user_id: str, username: str, password_hash: str) -> None:
         now = self._clock()
@@ -879,9 +1062,12 @@ class ControlAdmin:
         now = self._clock()
         with _transaction(self._engine) as conn:
             u = self._user(conn, username)
-            if conn.execute(select(workspaces.c.workspace_id)
-                            .where(workspaces.c.workspace_id == workspace_id)).first() is None:
+            ws = conn.execute(select(workspaces.c.state).where(workspaces.c.workspace_id == workspace_id)
+                              .with_for_update()).first()  # serialises with a concurrent retirement
+            if ws is None:
                 raise AdminRefused("no such workspace")
+            if ws.state == RETIRED:
+                raise AdminRefused("refused: the workspace is retired")
             if conn.execute(select(memberships.c.role).where(and_(memberships.c.user_id == u.user_id,
                                                                   memberships.c.workspace_id == workspace_id))).first():
                 raise AdminRefused("that membership already exists")
@@ -1116,6 +1302,64 @@ def verify_control_privileges(control: Engine, runtime: Engine) -> None:
         raise InsufficientPrivileges("control-plane privileges are not as required: " + "; ".join(problems))
 
 
+# ---------------------------------------------------------------- 5.5: the provisioning (registration) boundary
+_PROVISIONER_FACTS_SQL = text("""
+SELECT current_user::text AS cu, session_user::text AS su,
+       r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb, r.rolreplication,
+       (SELECT coalesce(bool_or(m.rolsuper OR m.rolbypassrls OR m.rolcreaterole OR m.rolcreatedb OR m.rolreplication),
+                        false)
+          FROM pg_roles m WHERE m.oid <> r.oid AND pg_has_role(r.oid, m.oid, 'MEMBER')) AS member_of_privileged,
+       (SELECT coalesce(array_agg(m.rolname::text ORDER BY m.rolname), '{}') FROM pg_roles m
+         WHERE m.rolname = ANY (CAST(:powerful AS text[])) AND pg_has_role(r.oid, m.oid, 'MEMBER')) AS powerful,
+       (SELECT count(*) FROM pg_roles m WHERE m.oid <> r.oid AND pg_has_role(r.oid, m.oid, 'MEMBER')) AS memberships,
+       has_database_privilege(current_database(), 'CREATE') AS db_create,
+       has_database_privilege(current_database(), 'TEMPORARY') AS db_temp,
+       has_schema_privilege('public', 'CREATE') AS public_create,
+       (SELECT pg_get_userbyid(n.nspowner)::text FROM pg_namespace n WHERE n.nspname = :cs) AS control_owner
+  FROM pg_roles r WHERE r.rolname = current_user
+""")
+
+
+def evaluate_provisioning_role(f: dict) -> tuple:
+    """Pure: may this role run SELF-SERVICE provisioning (public registration)? It needs exactly what creating a
+    workspace needs (CREATE on the database, ownership of the control schema) and must hold NOTHING cluster-wide:
+    not a superuser, no CREATEROLE / CREATEDB / REPLICATION / BYPASSRLS, no membership in any other role (so no
+    powerful predefined role and nothing SET-able). Messages name checks, never values."""
+    p = []
+    if f["cu"] != f["su"]:
+        p.append("the provisioning role is not the login role (a SET ROLE is in effect)")
+    for key, what in (("rolsuper", "is a superuser"), ("rolbypassrls", "bypasses row security"),
+                      ("rolcreaterole", "can create roles"), ("rolcreatedb", "can create databases"),
+                      ("rolreplication", "is a replication role")):
+        if f[key]:
+            p.append(f"the provisioning role {what}")
+    if f["member_of_privileged"] or list(f["powerful"]) or f["memberships"]:
+        p.append("the provisioning role is a member of another role")
+    if not f["db_create"]:
+        p.append("the provisioning role cannot create schemas in the database")
+    if f["db_temp"]:
+        p.append("the provisioning role can create temporary tables")
+    if f["public_create"]:
+        p.append("the provisioning role can create in the public schema")
+    if f["control_owner"] != f["cu"]:
+        p.append("the provisioning role does not own the control schema")
+    return tuple(p)
+
+
+def verify_provisioning_boundary(admin: Engine) -> None:
+    """Required before public registration is enabled (api.workspace_lifecycle.Registration). A superuser
+    administrator is accepted for OPERATOR provisioning (the CLI) but never for self-service registration."""
+    require_engine_role(admin, ADMIN_ENGINE)
+    if admin.dialect.name != "postgresql":
+        raise InsufficientPrivileges("self-service provisioning is PostgreSQL only")
+    with _transaction(admin) as conn:
+        f = dict(conn.execute(_PROVISIONER_FACTS_SQL, {"powerful": list(POWERFUL_PREDEFINED_ROLES),
+                                                       "cs": CONTROL_SCHEMA}).mappings().one())
+    problems = evaluate_provisioning_role(f)
+    if problems:
+        raise InsufficientPrivileges("the provisioning role is not as required: " + "; ".join(problems))
+
+
 __all__ = [
     "CONTROL_SCHEMA", "CONTROL_SCHEMA_VERSION", "CONTROL_ENGINE", "CONTROL_TABLES", "CONTROL_GRANTS",
     "CONTROL_USER_UPDATE_COLUMNS", "control_metadata", "workspaces", "users", "memberships", "sessions",
@@ -1126,4 +1370,6 @@ __all__ = [
     "evaluate_control_role", "evaluate_runtime_exclusion", "check_control_role", "check_runtime_exclusion",
     "verify_control_privileges", "ControlPlaneError", "ControlPlaneMisuse", "ControlSchemaMismatch",
     "ControlIntegrityError", "AdminRefused", "InsufficientPrivileges", "utc_now", "aware", "engine_role",
+    "workspace_activity", "directory_rows", "stamp_workspace_version", "evaluate_provisioning_role",
+    "verify_provisioning_boundary", "SUSPENDED", "RETIRED", "VERIFICATION_STATES", "GSTIN_PATTERN",
 ]

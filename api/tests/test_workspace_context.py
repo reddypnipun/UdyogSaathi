@@ -1291,12 +1291,14 @@ def test_c9_every_real_route_not_on_the_allowlist_is_refused_before_it_runs(host
         elif template.startswith("/auth/"):
             # 5.4: this 5.3 runtime has no authenticator: login is unavailable (503), the authenticated routes
             # refuse (401). A bearer token stand-in never authenticates them.
-            assert r.status_code == (503 if template == "/auth/login" else 401), (method, template)
+            # 5.5: the onboarding routes answer 503 too (no authenticator) and never reach provisioning.
+            assert r.status_code == (503 if template in ("/auth/login", "/auth/registration", "/auth/register")
+                                     else 401), (method, template)
             allowed += 1
         else:
             assert r.status_code != 403, (method, template)
             allowed += 1
-    assert allowed == len(wc.ROUTE_POLICY) == len(wc.HOSTED_ROUTES) + len(wc.AUTH_ROUTES)
+    assert allowed == len(wc.ROUTE_POLICY) == len(wc.HOSTED_ROUTES) + len(wc.AUTH_ROUTES) + len(wc.ONBOARDING_ROUTES)
     assert refused == len(samples) - allowed and refused >= 20
     # /health and the four /auth routes resolve no workspace store
     assert set(hosted.stores.calls) <= {"wsA"} and len(hosted.stores.calls) == len(wc.HOSTED_ROUTES) - 1
@@ -1492,6 +1494,8 @@ AUDITED_AUTH = {  # 5.4: the ONLY routes authentication adds; none touches a wor
     ("POST", "/auth/logout"): wc.AUTHENTICATED,
     ("GET", "/auth/session"): wc.AUTHENTICATED,
     ("POST", "/auth/workspace"): wc.AUTHENTICATED,
+    ("GET", "/auth/registration"): wc.PUBLIC,  # 5.5 onboarding: creates only the registrant's OWN new workspace
+    ("POST", "/auth/register"): wc.PUBLIC,
 }
 
 

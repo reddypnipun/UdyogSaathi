@@ -465,6 +465,8 @@ class SessionAuth:
         self.hasher = hasher or CredentialHasher()
         self.hasher.warm()
         self._clock, self._throttle, self._max_sessions = clock, throttle, max_sessions
+        self._touched: dict = {}  # workspace id -> monotonic time of the last activity write (5.5)
+        self._touch_lock = threading.Lock()
 
     # -- login / logout
     def login(self, username: object, password: object, *, client: Optional[str] = None,
@@ -549,7 +551,25 @@ class SessionAuth:
         principal = Principal(user_id=state.user_id, username=state.username, workspace_id=intended,
                               role=state.role, selected_workspace_id=state.selected_workspace_id,
                               session_key=state.session_key, csrf_token=csrf_token_for(token))
+        self._note_activity(intended)
         return WorkspaceRef(intended, principal=principal)
+
+    def _note_activity(self, workspace_id: str) -> None:
+        """5.5 retention foundation: record workspace use at most once per ACTIVITY_TOUCH_INTERVAL per process (and
+        the database statement itself never moves it more often). Best effort: a failure never refuses the request."""
+        from api.control_plane import ACTIVITY_TOUCH_INTERVAL
+        now = time.monotonic()
+        with self._touch_lock:
+            last = self._touched.get(workspace_id)
+            if last is not None and now - last < ACTIVITY_TOUCH_INTERVAL.total_seconds():
+                return
+            if len(self._touched) >= 10_000:
+                self._touched.clear()  # bounded memory
+            self._touched[workspace_id] = now
+        try:
+            self.control.touch_workspace(workspace_id, self._clock)
+        except Exception as e:  # noqa: BLE001 - activity is advisory
+            log.warning("workspace activity could not be recorded (%s)", type(e).__name__)
 
 
 # ---------------------------------------------------------------- cookies
@@ -569,18 +589,26 @@ def new_user_id() -> str:
 
 # ---------------------------------------------------------------- hosted runtime assembly
 def build_hosted_runtime(open_engines: Callable[[], object], *, origins: OriginPolicy,
-                         hasher: Optional[CredentialHasher] = None, clock: Callable[[], datetime] = utc_now):
+                         hasher: Optional[CredentialHasher] = None, clock: Callable[[], datetime] = utc_now,
+                         registration=None):
     """open_engines() -> an api.control_plane.HostedEngines (the composite owner: runtime + admin + control). Then,
     before anything can serve: the control schema version is verified (read-only, no DDL), the control role's EXACT
     effective privileges and the workspace runtime role's exclusion from the control schema are verified, and an
     empty origin policy is refused. Builds SessionAuth (membership + principal resolver), the persistent directory and
     the production SqlStoreResolver into one HostedRuntime that owns the engines. Any failure closes the engines
-    before the error propagates. Still behind HOSTED_ACTIVATION_ENABLED (hosted_lifespan / activate_hosted)."""
+    before the error propagates. Still behind HOSTED_ACTIVATION_ENABLED (hosted_lifespan / activate_hosted).
+
+    5.5: the resolver is version-strict (directory version = this code's, schema stamp checked, cache keyed by the
+    directory generation). registration: an api.workspace_lifecycle.RegistrationPolicy, or None (= disabled, the
+    default). An enabled policy additionally requires verify_provisioning_boundary on the admin role."""
     from api.control_plane import (ControlPlaneDirectory, HostedEngines, verify_control_privileges,
                                    verify_control_schema)
     from api.workspace_context import HostedRuntime, SqlStoreResolver
+    from api.workspace_lifecycle import RegistrationPolicy, build_registration
     if not isinstance(origins, OriginPolicy) or not origins.origins:
         raise ValueError(f"hosted mode needs the exact public origin(s) in {OriginPolicy.ENV}")
+    if registration is not None and not isinstance(registration, RegistrationPolicy):
+        raise TypeError("registration must be a RegistrationPolicy (or None)")
     engines = open_engines()
     try:
         if not isinstance(engines, HostedEngines):
@@ -589,8 +617,11 @@ def build_hosted_runtime(open_engines: Callable[[], object], *, origins: OriginP
         verify_control_privileges(engines.control, engines.runtime)
         control = ControlPlane(engines.control)
         auth = SessionAuth(control, origins=origins, hasher=hasher, clock=clock)
+        onboarding = (build_registration(engines, policy=registration, hasher=auth.hasher, clock=clock)
+                      if registration is not None else None)
         return HostedRuntime(membership=auth, directory=ControlPlaneDirectory(control),
-                             stores=SqlStoreResolver(engines.runtime), owner=engines, authenticator=auth)
+                             stores=SqlStoreResolver(engines.runtime, require_version=True), owner=engines,
+                             authenticator=auth, onboarding=onboarding)
     except BaseException:
         engines.close()
         raise

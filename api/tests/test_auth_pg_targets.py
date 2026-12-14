@@ -113,14 +113,18 @@ def test_freshness_role_and_audit_rules():
                  settings='search_path=""' if name != ae.LEAKY else None)
         r.update(over)
         return r
-    rows = [role(ae.CONTROL), role(ae.LEAKY), role(ae.RUNTIME)]
+    rows = [role(ae.CONTROL), role(ae.LEAKY), role(ae.OWNER, db_create=True), role(ae.RUNTIME)]
     assert ae.role_problems(rows) == []
     for name, over in ((ae.CONTROL, dict(db_temp=True)), (ae.RUNTIME, dict(rolsuper=True)),
                        (ae.RUNTIME, dict(settings="search_path=public")), (ae.CONTROL, dict(postgres_connect=True)),
-                       (ae.LEAKY, dict(rolcanlogin=True)), (ae.RUNTIME, dict(public_create=True))):
-        changed = [role(r["name"], **(over if r["name"] == name else {})) for r in rows]
+                       (ae.LEAKY, dict(rolcanlogin=True)), (ae.RUNTIME, dict(public_create=True)),
+                       # 5.5: the provisioning role: schema creation only, nothing cluster-wide
+                       (ae.OWNER, dict(rolsuper=True)), (ae.OWNER, dict(rolcreaterole=True)),
+                       (ae.OWNER, dict(db_create=False)), (ae.OWNER, dict(db_temp=True))):
+        changed = [{**r, **(over if r["name"] == name else {})} for r in rows]
         assert ae.role_problems(changed), (name, over)
     assert ae.role_problems(rows[:2])  # a role missing
+    assert ae.role_problems([r for r in rows if r["name"] != ae.OWNER])  # the provisioning role missing
     clean = dict(schemas_left=0, busy_backends=0, open_xids=0, prepared=0, advisory_locks=0, memberships=0,
                  roles=",".join(ae.EXPECTED_ROLES), idle_by_role="udyog_auth_control=2")
     assert ae.audit_problems(clean) == []  # idle pooler server connections are reported, not a problem

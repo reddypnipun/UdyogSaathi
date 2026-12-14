@@ -9,6 +9,11 @@
                          server-side selected workspace and the session-bound CSRF token.
   POST /auth/workspace   authenticated (Origin + CSRF): select a workspace the account is an ACTIVE member of; stored on
                          the server-side session. JSON {"workspace_id": "..."}, bounded body.
+  GET  /auth/registration  public (5.5): {"enabled", "kinds", "business_verification": "mock"}.
+  POST /auth/register      public (5.5), exact Origin, JSON only, bounded body, durably throttled, bounded concurrency:
+                         creates an account and its OWN new workspace (owner). 201, NO session: log in next. 404 when
+                         registration is disabled or the kind is not offered; 422 policy; 409 username unavailable;
+                         429 throttled; 503 capacity / busy / failed (nothing kept).
 
 Frontend contract (5.9), same-origin deployment behind one reverse proxy:
   * fetch with credentials "same-origin" (the default); never read or store the session token (it is HttpOnly);
@@ -106,7 +111,8 @@ def _view(auth: SessionAuth, principal: wc.Principal, *, csrf_token: str,
     return {
         "user": {"user_id": principal.user_id, "username": principal.username},
         "memberships": [{"workspace_id": m.workspace_id, "role": m.role, "kind": m.kind, "state": m.state,
-                         "unit_name": m.unit_name} for m in auth.memberships(principal)],
+                         "unit_name": m.unit_name, "verification": m.verification}
+                        for m in auth.memberships(principal)],
         "selected_workspace_id": selected,
         "csrf_token": csrf_token,
     }
@@ -169,6 +175,58 @@ async def session(request: Request):
         return _reply(200, await run_in_threadpool(work))
     except Exception as e:  # noqa: BLE001
         return _refused(e)
+
+
+# ---------------------------------------------------------------- 5.5 onboarding (public; disabled unless configured)
+def _onboarding_refused(exc: BaseException) -> JSONResponse:
+    from api import workspace_lifecycle as wl
+    for kind, status in ((wl.RegistrationClosed, 404), (wl.InvalidRegistration, 422), (wl.UsernameUnavailable, 409),
+                         (wl.RegistrationThrottled, 429), (wl.CapacityReached, 503), (wl.RegistrationBusy, 503),
+                         (wl.ProvisioningFailed, 503)):
+        if isinstance(exc, kind):
+            return _reply(status, {"detail": str(exc)})
+    return _refused(exc)
+
+
+@router.get("/auth/registration")
+async def registration_info(request: Request):
+    """Which onboarding paths are open. {"enabled": false, "kinds": []} when registration is disabled."""
+    runtime, _auth = _runtime(request)
+    onboarding = runtime.onboarding
+    body = onboarding.available() if onboarding is not None else {"enabled": False, "kinds": [],
+                                                                  "business_verification": "mock"}
+    return _reply(200, body)
+
+
+@router.post("/auth/register")
+async def register(request: Request):
+    """Create an account AND its own new workspace (owner). No session is created: the client logs in next.
+    JSON {"kind": "business"|"trial", "username", "password", "business": {"unit_name", "city"?, "gstin"?}}
+    ("business" only for kind business)."""
+    from api import workspace_lifecycle as wl
+    runtime, auth = _runtime(request)
+    onboarding = runtime.onboarding
+    if onboarding is None:
+        return _onboarding_refused(wl.RegistrationClosed())
+    try:
+        auth.origins.check(request.scope.get("headers") or ())  # exact trusted Origin, before the body is read
+    except wc.WorkspaceAccessRefused as e:
+        return _refused(e)
+    data = await _json_body(request, wl.REGISTRATION_BODY_LIMIT)
+    if not {"kind", "username", "password"} <= set(data) <= {"kind", "username", "password", "business"}:
+        raise HTTPException(400, BAD_REQUEST, headers=NO_STORE)
+    client = (request.scope.get("client") or (None,))[0]
+
+    def work():
+        with runtime.operation():
+            return onboarding.register(kind=data["kind"], username=data["username"], password=data["password"],
+                                       business=data.get("business"), client=client)
+    try:
+        done = await run_in_threadpool(work)
+    except Exception as e:  # noqa: BLE001 - mapped to fixed answers
+        return _onboarding_refused(e)
+    return _reply(201, {"username": done.username, "workspace_id": done.workspace_id, "kind": done.kind,
+                        "verification": done.verification, "verification_is_mock": True, "next": "login"})
 
 
 @router.post("/auth/workspace")

@@ -247,7 +247,7 @@ def _gated_login(sa, username, password=PW, client="198.51.100.1"):
 
 # ================================================================ A: targets
 def test_a1_every_engine_is_the_verified_instance_and_its_own_login_role(env):
-    expected = {"admin": ae.ADMIN, "control_direct": ae.CONTROL, "runtime_direct": ae.RUNTIME}
+    expected = {"admin": ae.ADMIN, "control_direct": ae.CONTROL, "runtime_direct": ae.RUNTIME, "owner": ae.OWNER}
     if env.pooled:
         expected |= {"control_pooled": ae.CONTROL, "runtime_pooled": ae.RUNTIME}
     assert {k: v.session_user for k, v in env.identities.items()} == expected
@@ -294,7 +294,8 @@ def test_m1_concurrent_first_migrations_serialise_under_the_advisory_lock(env):
     for mode in env.modes():
         cp.verify_control_schema(env.engine("control", mode))
     with env.admin.connect() as c:
-        assert c.execute(text("SELECT value FROM udyog_control.control_meta")).scalars().all() == ["1"]
+        assert c.execute(text("SELECT value FROM udyog_control.control_meta")).scalars().all() == \
+            [cp.CONTROL_SCHEMA_VERSION]
 
 
 @pytest.mark.parametrize("damage", ["empty_schema", "partial", "newer", "foreign_table"])
@@ -307,7 +308,7 @@ def test_m2_unexpected_schemas_are_refused_never_repaired_and_left_untouched(env
     elif damage == "partial":
         _admin_exec(env, "DROP TABLE udyog_control.login_throttle")
     elif damage == "newer":
-        _admin_exec(env, "UPDATE udyog_control.control_meta SET value = '2'")
+        _admin_exec(env, "UPDATE udyog_control.control_meta SET value = '99'")
     else:
         _admin_exec(env, "CREATE TABLE udyog_control.extra (x int)")
 
@@ -341,7 +342,7 @@ def test_m3_postgresql_enforces_the_constraints(env):
         ("users", f"INSERT INTO udyog_control.users VALUES ('usr_X', 'okname', 'x', 1, 'active', now(), now(), now(), "
                   "NULL)", "23514"),
         ("workspaces", "INSERT INTO udyog_control.workspaces VALUES ('wsX', 'ws_ZZZZZZZZZZZZZZZZ', 'business', "
-                       "'active', NULL, '', now(), now())", "23514"),
+                       "'active', NULL, '', now(), now(), 1, 1, 'pending', NULL, NULL, NULL, NULL)", "23514"),
         ("sessions", "INSERT INTO udyog_control.sessions VALUES ('" + "a" * 64 + f"', '{uid}', 1, NULL, now(), now(), "
                      "now() + interval '1h', now() + interval '1d', NULL, NULL)", "23503"),
     ]
@@ -936,8 +937,8 @@ def test_e5_runtime_construction_fails_closed_and_closes_its_engines(env, monkey
     for grant, revoke, error in (
             (f"GRANT USAGE ON SCHEMA udyog_control TO {ae.RUNTIME}",
              f"REVOKE USAGE ON SCHEMA udyog_control FROM {ae.RUNTIME}", cp.InsufficientPrivileges),
-            ("UPDATE udyog_control.control_meta SET value = '2'",
-             "UPDATE udyog_control.control_meta SET value = '1'", cp.ControlSchemaMismatch)):
+            ("UPDATE udyog_control.control_meta SET value = '99'",  # newer than this code
+             f"UPDATE udyog_control.control_meta SET value = '{cp.CONTROL_SCHEMA_VERSION}'", cp.ControlSchemaMismatch)):
         _admin_exec(env, grant)
         try:
             with pytest.raises(error):

@@ -59,12 +59,12 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Optional, Protocol, runtime_checkable
 
-from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import inspect as sa_inspect, select
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
-from api.store_sql import (RUNTIME_ENGINE, SchemaMismatchError, SqlStore, WorkspaceSchema, check_schema, metadata,
-                           require_engine_role)
+from api.store_sql import (RUNTIME_ENGINE, SCHEMA_VERSION_META_KEY, WORKSPACE_SCHEMA_VERSION, SchemaMismatchError,
+                           SqlStore, WorkspaceSchema, check_schema, meta, metadata, require_engine_role)
 
 log = logging.getLogger(__name__)
 
@@ -94,8 +94,23 @@ HOSTED_ACTIVATION_REQUIREMENTS = (
     "(api.control_plane.ControlPlaneDirectory); provisioning inserts and the workspace lifecycle are 5.5",
     "5.4 (deployment prerequisite): Argon2id parameters benchmarked on the hosted instance class, the exact public "
     "origin(s) configured, and the reverse proxy's trusted forwarded-address configuration",
-    "5.5: versioned migrations for workspace schemas (create_all is not a migration mechanism), the workspace "
-    "lifecycle, and invalidation of SqlStoreResolver's per-process verified-schema cache",
+    "5.5: workspace provisioning, lifecycle, onboarding and versioned workspace-schema migrations. Implemented "
+    "(api.workspace_lifecycle, control schema version 2) and accepted LOCALLY on the disposable PostgreSQL 16 + "
+    "PgBouncer environment (api/tests/test_lifecycle_pg.py); not accepted for any hosted environment",
+    "5.5 (deployment prerequisite): self-service registration stays disabled (REGISTRATION_KINDS unset) unless the "
+    "admin engine's role passes verify_provisioning_boundary (a NON-superuser owner of the control and workspace "
+    "schemas: CONNECT + CREATE on the database only, no TEMP or public-schema CREATE, no role attributes or "
+    "memberships, DIRECT connection) and every "
+    "registration cap is set explicitly; the caps are an operator decision, not derived from the 5.2 PoC",
+    "5.5 (known limitation): a workspace schema altered OUTSIDE the lifecycle operations keeps its cached verification "
+    "until the directory generation changes; such damage is caught by the failing statement",
+    "5.5 (deferred): trial retention is a REPORT (inactive-trials); automatic suspension, retirement or physical "
+    "deletion of trial data does not exist and needs its own reviewed design",
+    "5.8/5.10 (mandatory before an incompatible migration): worker fencing and request draining; directory row locks "
+    "and generation changes do not drain work already running in a workspace",
+    "5.7 (mandatory): trial workspaces never send outbound messages. Today every outbound entry point refuses in "
+    "hosted mode for every workspace; when 5.7 opens approvals and delivery, a trial workspace must still be refused "
+    "(the directory kind is on the WorkspaceRecord)",
     "5.7: atomic approvals, recipient binding and delivery safeguards, approval settlement and concurrency",
     "5.7 (mandatory): an independent hosted guard in api.approvals.decide. It is unreachable in hosted mode today (not "
     "on HOSTED_ROUTES, the WhatsApp button path refuses, no scope means WorkspaceContextMissing), but if it were "
@@ -288,6 +303,12 @@ class WorkspaceRecord:
     schema: WorkspaceSchema
     config: WorkspaceConfig = WorkspaceConfig()
     state: str = ACTIVE
+    # Batch 5.5 (the persistent directory fills them; 5.3-style in-memory directories leave them None):
+    # schema_version = the workspace schema version recorded with its DDL; generation = a counter the directory
+    # increments on EVERY lifecycle change or migration, so a cached verification is never trusted across one.
+    schema_version: Optional[int] = None
+    generation: Optional[int] = None
+    kind: Optional[str] = None
 
     def __post_init__(self):
         if not isinstance(self.workspace_id, str) or not _WORKSPACE_ID_RE.fullmatch(self.workspace_id):
@@ -296,6 +317,9 @@ class WorkspaceRecord:
             raise TypeError("a directory record needs a WorkspaceSchema, not a string")
         if not isinstance(self.config, WorkspaceConfig):
             raise TypeError("a directory record needs a WorkspaceConfig")
+        for value in (self.schema_version, self.generation):
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
+                raise TypeError("a directory record's schema version and generation are positive integers")
 
 
 @dataclass(frozen=True)
@@ -360,29 +384,49 @@ class SqlStoreResolver:
     Before first use each schema must pass verify_workspace_complete (exists, every store table present, compatible);
     otherwise WorkspaceUnavailable, and nothing is ever created or repaired. No connection is held between requests.
 
-    KNOWN LIMITATION (until versioned migrations, D3): a schema that passed is remembered for the life of this
-    resolver (per process) and not re-checked, so a schema changed or dropped later is only caught by the failing
-    statement itself. A migration mechanism must invalidate this cache (or version-stamp workspaces)."""
+    A verification is remembered per schema TOGETHER with the record's (schema_version, generation) and is trusted
+    only while the directory still reports exactly that pair (Batch 5.5): every migration and lifecycle change
+    increments the directory's generation, so every process re-verifies on its next request after one. Records from
+    5.3-style in-memory directories carry (None, None): unchanged behaviour (verified once per resolver).
 
-    def __init__(self, runtime_engine, *, verify: Optional[Callable[[Any, WorkspaceSchema], None]] = None):
+    require_version=True (hosted production, api.auth.build_hosted_runtime): the record must carry this code's
+    WORKSPACE_SCHEMA_VERSION and a generation, and the schema's own version stamp (its meta row, written in the same
+    transaction as its DDL) must equal it. KNOWN LIMITATION: a schema altered OUTSIDE the lifecycle operations (no
+    generation change) is only caught by the failing statement itself."""
+
+    def __init__(self, runtime_engine, *, verify: Optional[Callable[[Any, WorkspaceSchema], None]] = None,
+                 require_version: bool = False):
         require_engine_role(runtime_engine, RUNTIME_ENGINE)
         self._engine = runtime_engine
         self._verify = verify or verify_workspace_complete
-        self._verified: set = set()
+        self._require_version = bool(require_version)
+        self._verified: dict = {}  # WorkspaceSchema -> (schema_version, generation) it was verified at
         self._lock = threading.Lock()
 
+    def _stamp(self, ws: WorkspaceSchema) -> Optional[str]:
+        """The schema's own version stamp, read through the runtime role on a workspace-mapped connection."""
+        with SqlStore.for_workspace(self._engine, ws)._read() as c:  # noqa: SLF001 - the store's own mapped read
+            return c.execute(select(meta.c.value).where(meta.c.key == SCHEMA_VERSION_META_KEY)).scalar()
+
     def store_for(self, record: WorkspaceRecord):
-        ws = record.schema
+        ws, key = record.schema, (record.schema_version, record.generation)
+        if self._require_version and (record.schema_version != WORKSPACE_SCHEMA_VERSION or record.generation is None):
+            log.error("workspace %s refused: its schema version is not this code's", record.workspace_id)
+            raise WorkspaceUnavailable("workspace unavailable")
         with self._lock:
-            known = ws in self._verified
+            known = self._verified.get(ws) == key
         if not known:
             try:
                 self._verify(self._engine, ws)
+                if self._require_version and self._stamp(ws) != str(record.schema_version):
+                    log.error("workspace %s refused: its schema stamp differs from the directory",
+                              record.workspace_id)
+                    raise WorkspaceUnavailable("workspace unavailable")
             except SchemaMismatchError:
                 log.error("workspace %s refused: its schema does not match this version", record.workspace_id)
                 raise WorkspaceUnavailable("workspace unavailable") from None
             with self._lock:
-                self._verified.add(ws)
+                self._verified[ws] = key
         return SqlStore.for_workspace(self._engine, ws, owner_phone=record.config.owner_phone)
 
 
@@ -563,7 +607,7 @@ class HostedRuntime:
     is reported as failed (the exception propagates once; later close() calls return False) and never as closed."""
 
     def __init__(self, *, membership: MembershipResolver, directory: WorkspaceDirectory, stores: StoreResolver,
-                 owner=None, authenticator: Optional[PrincipalResolver] = None):
+                 owner=None, authenticator: Optional[PrincipalResolver] = None, onboarding: Any = None):
         for obj, proto, what in ((membership, MembershipResolver, "membership resolver"),
                                  (directory, WorkspaceDirectory, "workspace directory"),
                                  (stores, StoreResolver, "store resolver")):
@@ -573,6 +617,7 @@ class HostedRuntime:
             raise TypeError("HostedRuntime needs a principal resolver (or none)")
         self._membership, self._directory, self._stores, self._owner = membership, directory, stores, owner
         self._authenticator = authenticator
+        self._onboarding = onboarding  # 5.5: api.workspace_lifecycle.Registration, or None (registration refused)
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._closed = False  # closed to new resolutions (set by the first close())
@@ -601,6 +646,12 @@ class HostedRuntime:
     def authenticator(self) -> Optional[PrincipalResolver]:
         """The 5.4 authenticator (production: api.auth.SessionAuth), or None: authenticated routes are then refused."""
         return self._authenticator
+
+    @property
+    def onboarding(self):
+        """5.5: the self-service registration service (api.workspace_lifecycle.Registration), or None: the
+        onboarding routes then answer "registration closed"."""
+        return self._onboarding
 
     @property
     def owner_closed(self) -> bool:
@@ -866,7 +917,14 @@ AUTH_ROUTES: tuple = compile_routes([
     ("GET", r"/auth/session", AUTHENTICATED_ACCESS),
     ("POST", r"/auth/workspace", AUTHENTICATED_ACCESS),
 ])
-ROUTE_POLICY: tuple = HOSTED_ROUTES + AUTH_ROUTES  # what the production middleware admits
+# Batch 5.5 onboarding (api.auth_routes): public, exact-Origin, throttled, bounded, and disabled unless the operator
+# configured registration. Registration creates an account and its OWN new workspace; it opens no business route, no
+# workspace of anybody else and no lifecycle operation (those are operator-only, api.auth_admin).
+ONBOARDING_ROUTES: tuple = compile_routes([
+    ("GET", r"/auth/registration", PUBLIC_ACCESS),
+    ("POST", r"/auth/register", PUBLIC_ACCESS),
+])
+ROUTE_POLICY: tuple = HOSTED_ROUTES + AUTH_ROUTES + ONBOARDING_ROUTES  # what the production middleware admits
 
 
 def route_access(method: str, path: str, routes: tuple = ROUTE_POLICY) -> Optional[RouteAccess]:

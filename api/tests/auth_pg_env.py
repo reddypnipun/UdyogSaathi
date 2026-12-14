@@ -57,13 +57,15 @@ DIRECT_PORT, POOLED_PORT, SERVER_PORT = 55434, 56434, 5432
 DATABASE = "udyog_auth"
 POOL_ALIASES = {"udyog_auth": 4, "udyog_auth_single": 1}
 ADMIN, CONTROL, RUNTIME, LEAKY = "udyog_auth_admin", "udyog_auth_control", "udyog_auth_runtime", "udyog_auth_leaky"
-EXPECTED_ROLES = (ADMIN, CONTROL, LEAKY, RUNTIME)  # sorted, pg_* excluded
+OWNER = "udyog_auth_owner"  # 5.5: the NON-superuser provisioning role (owns the control and workspace schemas)
+EXPECTED_ROLES = (ADMIN, CONTROL, LEAKY, OWNER, RUNTIME)  # sorted, pg_* excluded
 EXPERIMENT = "batch-5.4f"
 MARKER_PREFIX = "udyogsaathi-auth " + EXPERIMENT + " instance="
 SCHEMA_MARK_PREFIX = "udyogsaathi-auth " + EXPERIMENT + " run="
 HEX16 = re.compile(r"[0-9a-f]{16}")
 CREDENTIAL_DIR_NAME = "udyog-auth"
-PASSFILES = {"admin": "admin.pgpass", "control": "control.pgpass", "runtime": "runtime.pgpass"}
+PASSFILES = {"admin": "admin.pgpass", "control": "control.pgpass", "runtime": "runtime.pgpass",
+             "owner": "owner.pgpass"}
 INSTANCE_FILE, RUN_FILE, CLEANUP_REPORT_FILE = rt.INSTANCE_FILE, rt.RUN_FILE, rt.CLEANUP_REPORT_FILE
 REQUIRE_AUTH = "scram-sha-256"
 CONNECT_TIMEOUT_S = 10
@@ -174,12 +176,14 @@ def load_config(env: Mapping[str, str] = os.environ) -> Optional[AuthConfig]:
 # purpose -> (user, ports, databases, passfile kind). Administrator: DIRECT only (never through the pooler).
 PURPOSES: dict[str, tuple[str, frozenset, frozenset, str]] = {
     "admin": (ADMIN, frozenset({DIRECT_PORT}), frozenset({DATABASE}), "admin"),
+    "owner": (OWNER, frozenset({DIRECT_PORT}), frozenset({DATABASE}), "owner"),  # 5.5: DIRECT only, like admin
     "control-direct": (CONTROL, frozenset({DIRECT_PORT}), frozenset({DATABASE}), "control"),
     "control-pooled": (CONTROL, frozenset({POOLED_PORT}), frozenset(POOL_ALIASES), "control"),
     "runtime-direct": (RUNTIME, frozenset({DIRECT_PORT}), frozenset({DATABASE}), "runtime"),
     "runtime-pooled": (RUNTIME, frozenset({POOLED_PORT}), frozenset(POOL_ALIASES), "runtime"),
 }
-FACTORIES = {"admin": wsg.make_admin_engine, "control": cp.make_control_engine, "runtime": wsg.make_runtime_engine}
+FACTORIES = {"admin": wsg.make_admin_engine, "owner": wsg.make_admin_engine, "control": cp.make_control_engine,
+             "runtime": wsg.make_runtime_engine}
 
 
 def validate_url(u: URL, purpose: str, cfg: Optional[AuthConfig] = None) -> None:
@@ -287,7 +291,7 @@ SELECT (SELECT count(*) FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NO
        (SELECT string_agg(datname::text, ',' ORDER BY datname) FROM pg_database) AS databases,
        (SELECT count(*) FROM pg_prepared_xacts) AS prepared,
        (SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
-         WHERE r.rolname IN (:control, :runtime)) AS memberships
+         WHERE r.rolname IN (:control, :runtime, :owner)) AS memberships
 """)
 
 ROLE_SQL = text("""
@@ -300,7 +304,7 @@ SELECT r.rolname::text AS name, r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolc
        has_schema_privilege(r.oid, 'public', 'CREATE') AS public_create,
        (SELECT array_to_string(s.setconfig, ',') FROM pg_db_role_setting s
          WHERE s.setrole = r.oid AND s.setdatabase = (SELECT oid FROM pg_database WHERE datname = :db)) AS settings
-  FROM pg_roles r WHERE r.rolname IN (:control, :runtime, :leaky) ORDER BY r.rolname
+  FROM pg_roles r WHERE r.rolname IN (:control, :runtime, :leaky, :owner) ORDER BY r.rolname
 """)
 
 
@@ -342,14 +346,24 @@ def role_problems(rows: list[Mapping]) -> list[str]:
             p.append(f"{name}: must log in and connect to the experiment database")
         if r["settings"] != 'search_path=""':
             p.append(f"{name}: the database-level search_path is not exactly empty")
+    o = by.get(OWNER)  # 5.5: the provisioning role: CREATE on the database and nothing cluster-wide
+    if o is None:
+        p.append(f"{OWNER}: missing")
+    else:
+        for key in ("rolsuper", "rolcreatedb", "rolcreaterole", "rolreplication", "rolbypassrls", "db_temp",
+                    "postgres_connect", "public_create"):
+            if o[key]:
+                p.append(f"{OWNER}: {key} must be false")
+        if not (o["rolcanlogin"] and o["db_connect"] and o["db_create"]):
+            p.append(f"{OWNER}: must log in, connect and create schemas in the experiment database")
     return p
 
 
 def check_fresh_and_roles(admin: Engine) -> None:
     with admin.connect() as c, c.begin():
-        f = dict(c.execute(FRESH_SQL, {"control": CONTROL, "runtime": RUNTIME}).mappings().one())
+        f = dict(c.execute(FRESH_SQL, {"control": CONTROL, "runtime": RUNTIME, "owner": OWNER}).mappings().one())
         rows = [dict(r) for r in c.execute(ROLE_SQL, {"db": DATABASE, "control": CONTROL, "runtime": RUNTIME,
-                                                     "leaky": LEAKY}).mappings()]
+                                                     "leaky": LEAKY, "owner": OWNER}).mappings()]
     problems = fresh_problems(f) + role_problems(rows)
     if problems:
         raise UnsafeTarget("environment refused before any write: " + "; ".join(problems))
@@ -374,6 +388,7 @@ class SchemaRecord:
     kind: str  # "control" | "workspace"
     state: str = "reserved"  # reserved -> marked -> dropped | absent | deferred
     reason: str = ""
+    owner: str = ADMIN  # 5.5: the role that must own it (the administrator, or the provisioning role)
 
 
 class SchemaTracker:
@@ -386,25 +401,33 @@ class SchemaTracker:
         self.records: dict[str, SchemaRecord] = {}
 
     # -- creation
-    def control_created(self) -> None:
+    def control_created(self, owner: str = ADMIN) -> None:
         """Called right after apply_control_migrations returned "created" (or a test created the schema itself)."""
-        self._mark(cp.CONTROL_SCHEMA, "control")
+        self._mark(cp.CONTROL_SCHEMA, "control", owner)
 
     def new_workspace(self) -> WorkspaceSchema:
         ws = WorkspaceSchema.generate()
         self.records[ws.name] = SchemaRecord(ws.name, "workspace")  # reserved BEFORE it can exist
         return ws
 
-    def workspace_created(self, ws: WorkspaceSchema) -> None:
-        self._mark(ws.name, "workspace")
+    def workspace_created(self, ws: WorkspaceSchema, owner: str = ADMIN) -> None:
+        self._mark(ws.name, "workspace", owner)
 
-    def _mark(self, name: str, kind: str) -> None:
+    def adopt_provisioned(self, name: str) -> None:
+        """5.5: a workspace schema whose name the PRODUCTION provisioner generated (so it could not be reserved
+        first). Accepted only because the environment was proven fresh before this run wrote anything and only this
+        run writes; it must be owned by the provisioning role and carry no other run's marker."""
+        WorkspaceSchema(name)  # the generated form only
+        self._mark(name, "workspace", OWNER)
+
+    def _mark(self, name: str, kind: str, owner: str = ADMIN) -> None:
         rec = self.records.get(name)
         if rec is None:
-            rec = self.records[name] = SchemaRecord(name, kind)
+            rec = self.records[name] = SchemaRecord(name, kind, owner=owner)
+        rec.owner = owner
         with self.admin.connect() as c, c.begin():
             f = c.execute(SCHEMA_FACTS_SQL, {"s": name}).mappings().first()
-            if f is None or f["owner"] != ADMIN or f["marker"] not in (None, self.marker):
+            if f is None or f["owner"] != owner or f["marker"] not in (None, self.marker):
                 rec.state, rec.reason = "deferred", "refused to mark: absent, foreign owner or another marker"
                 raise UnsafeTarget(f"refused: schema {name} cannot be marked as this run's")
             q = wsg.quote_identifier(c, name)
@@ -442,7 +465,7 @@ class SchemaTracker:
                 if f is None:
                     rec.state = "absent"
                     return True
-                if rec.state != "marked" or f["owner"] != ADMIN or f["marker"] != self.marker:
+                if rec.state != "marked" or f["owner"] != rec.owner or f["marker"] != self.marker:
                     rec.state, rec.reason = "deferred", "not verifiably this run's (state, owner or marker)"
                     return False
                 if set(f["relations"]) - allowed or f["functions"] or f["types"]:
@@ -484,13 +507,13 @@ SELECT (SELECT count(*) FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NO
            WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' GROUP BY usename) s) AS idle_by_role,
        (SELECT string_agg(rolname::text, ',' ORDER BY rolname) FROM pg_roles WHERE rolname !~ '^pg_') AS roles,
        (SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member
-         WHERE r.rolname IN (:control, :runtime)) AS memberships
+         WHERE r.rolname IN (:control, :runtime, :owner)) AS memberships
 """)
 
 
 def audit(admin: Engine) -> dict:
     with admin.connect() as c, c.begin():
-        return dict(c.execute(AUDIT_SQL, {"control": CONTROL, "runtime": RUNTIME}).mappings().one())
+        return dict(c.execute(AUDIT_SQL, {"control": CONTROL, "runtime": RUNTIME, "owner": OWNER}).mappings().one())
 
 
 def audit_problems(a: Mapping) -> list[str]:
@@ -532,7 +555,7 @@ ENGINE_SPECS = {  # name -> (purpose, alias, pool kwargs); every positive engine
     "runtime_pooled": ("runtime-pooled", "udyog_auth", {"pool_size": 4, "max_overflow": 2, "pool_timeout": 30}),
 }
 EXPECTED_USERS = {"admin": ADMIN, "control_direct": CONTROL, "runtime_direct": RUNTIME, "control_pooled": CONTROL,
-                  "runtime_pooled": RUNTIME}
+                  "runtime_pooled": RUNTIME, "owner": OWNER}
 
 
 @dataclass
@@ -548,6 +571,11 @@ class AuthEnv:
     @property
     def pooled(self) -> bool:
         return self.cfg.pooled
+
+    @property
+    def owner(self) -> Engine:
+        """5.5: the NON-superuser provisioning role's engine (production make_admin_engine, DIRECT)."""
+        return self.engines["owner"]
 
     def modes(self) -> list[str]:
         return ["direct"] + (["pooled"] if self.pooled else [])
@@ -626,8 +654,9 @@ def open_environment(cfg: AuthConfig, *, quiesce_s: float = QUIESCE_S) -> Iterat
         for n in names:
             purpose, alias, pool = ENGINE_SPECS[n]
             parts["engines"][n] = make_engine(cfg, purpose, alias, **pool)
+        parts["engines"]["owner"] = make_engine(cfg, "owner", pool_size=4, max_overflow=4, pool_timeout=30)
         identities = verify_identities(cfg.instance, {"admin": admin, **parts["engines"]},
-                                       {k: EXPECTED_USERS[k] for k in ("admin", *names)})
+                                       {k: EXPECTED_USERS[k] for k in ("admin", *names, "owner")})
         check_fresh_and_roles(admin)
         poc.guard_engine_disposal(parts["engines"])
         parts["tracker"] = tracker = SchemaTracker(admin, cfg.run_id, quiesce_s=quiesce_s)

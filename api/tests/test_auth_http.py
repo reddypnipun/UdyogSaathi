@@ -145,7 +145,7 @@ def test_login_sets_a_host_prefixed_secure_httponly_lax_cookie_and_returns_no_to
     assert token not in r.text and set(body) == {"user", "memberships", "selected_workspace_id", "csrf_token"}
     assert body["user"]["username"] == "asha" and body["selected_workspace_id"] == "wsA"
     assert body["memberships"] == [{"workspace_id": "wsA", "role": "owner", "kind": "business", "state": "active",
-                                    "unit_name": "Alpha Fab"}]
+                                    "unit_name": "Alpha Fab", "verification": "pending"}]  # 5.5: mock verification
     assert body["csrf_token"] == auth.csrf_token_for(token)
     assert "access-control-allow-origin" not in r.headers
 

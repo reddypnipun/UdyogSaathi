@@ -448,6 +448,11 @@ WORKSPACE_SCHEMA_PATTERN = re.compile(r"ws_[0-9a-f]{16}")
 SQLALCHEMY_NONE_ALIAS = "_none"  # SQLAlchemy 2.x writes this key into the map it renders with (compiler.py)
 ENGINE_ROLE_OPTION = "udyog_engine_role"  # engine-level execution option set by the api.workspace_storage factories
 RUNTIME_ENGINE, ADMIN_ENGINE = "runtime", "admin"
+# Batch 5.5: the HOSTED workspace schema version (the layout of `metadata` above, as provisioned by
+# api.workspace_lifecycle). The authoritative version is the control-plane directory row; this key in the workspace's
+# own `meta` table is a cross-check written in the same transaction. Legacy single-database stores never write it.
+WORKSPACE_SCHEMA_VERSION = 1
+SCHEMA_VERSION_META_KEY = "udyog.workspace_schema_version"
 
 
 class InvalidWorkspaceSchema(ValueError):

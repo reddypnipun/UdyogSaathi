@@ -15,6 +15,16 @@
   add-membership --username U --workspace-id ID --role owner|member
   remove-membership --username U --workspace-id ID
   prune                                        delete long-ended sessions and idle throttle rows
+  5.5 workspace lifecycle (admin engine, DIRECT connection):
+  provision-workspace --kind business|trial --runtime-role R [--unit-name N] [--city C] [--gstin G] [--owner U]
+                                               create a workspace atomically (schema, tables, grants, directory row,
+                                               version stamp[, owner membership]); a team workspace = no --owner, then
+                                               add-membership for each member (no names are built in)
+  suspend-workspace / reactivate-workspace --workspace-id ID     (idempotent; reactivation restores the state only)
+  retire-workspace --workspace-id ID --confirm ID                logical deletion: terminal, schema and data KEPT
+  workspace-status --workspace-id ID                             non-secret directory facts
+  migrate-workspace --workspace-id ID                            apply released workspace-schema migrations
+  inactive-trials [--days 30]                                    REPORT only (no automatic cleanup exists)
 
 The admin connection comes from CONTROL_ADMIN_DATABASE_URL (the role that owns udyog_control); it is never printed.
 Passwords: NEVER a command-line argument (no such option exists), never printed, never written to a file. Interactive
@@ -31,6 +41,7 @@ import argparse
 import getpass
 import os
 import sys
+from datetime import timedelta
 from typing import Callable, Optional, TextIO
 
 from api.auth import CredentialHasher, PolicyViolation, canonical_username, check_new_password, new_user_id
@@ -110,6 +121,22 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--username", required=True)
     d.add_argument("--workspace-id", required=True)
     sub.add_parser("prune")
+    # 5.5 lifecycle
+    v = sub.add_parser("provision-workspace")
+    v.add_argument("--kind", required=True, choices=WORKSPACE_KINDS)
+    v.add_argument("--runtime-role", required=True, help="the existing workspace runtime role to grant")
+    v.add_argument("--unit-name")
+    v.add_argument("--city")
+    v.add_argument("--gstin")
+    v.add_argument("--owner", dest="owner_username", help="an EXISTING active account to make owner")
+    for name in ("suspend-workspace", "reactivate-workspace", "retire-workspace", "workspace-status",
+                 "migrate-workspace"):
+        w = sub.add_parser(name)
+        w.add_argument("--workspace-id", required=True)
+        if name == "retire-workspace":
+            w.add_argument("--confirm", required=True, help="repeat the workspace id")
+    i = sub.add_parser("inactive-trials")
+    i.add_argument("--days", type=int, default=30)
     return p
 
 
@@ -191,9 +218,68 @@ def _dispatch(args, admin_engine_factory, read_password, stdin, out, hasher) -> 
         elif args.command == "prune":
             s, t = admin.prune()
             print(f"pruned: {s} session(s), {t} throttle row(s)", file=out)
+        elif args.command in LIFECYCLE_COMMANDS:
+            return _lifecycle(args, engine, admin, out)
         return 0
     finally:
         engine.dispose()
+
+
+LIFECYCLE_COMMANDS = ("provision-workspace", "suspend-workspace", "reactivate-workspace", "retire-workspace",
+                      "workspace-status", "migrate-workspace", "inactive-trials")
+
+
+def _lifecycle(args, engine, admin: ControlAdmin, out: TextIO) -> int:
+    """5.5 operator lifecycle. Output: ids, kinds, states and counts only."""
+    from api import workspace_lifecycle as wl
+    if args.command == "inactive-trials":
+        ids = admin.inactive_trials(idle=timedelta(days=max(1, args.days)))
+        for wid in ids:
+            print(f"inactive trial: {wid}", file=out)
+        print(f"inactive trials: {len(ids)} (report only; nothing was changed)", file=out)
+        return 0
+    if args.command == "provision-workspace":
+        if engine.dialect.name != "postgresql":
+            raise CommandRefused("workspace provisioning is PostgreSQL only")
+        try:
+            profile = None
+            if args.kind == "business" and (args.city or args.gstin or args.unit_name):
+                profile = wl.BusinessProfile.parse({"unit_name": args.unit_name, "city": args.city,
+                                                    "gstin": args.gstin})
+            elif args.kind == "trial" and (args.city or args.gstin or args.unit_name):
+                raise CommandRefused("a trial workspace takes no business information")
+            owner = canonical_username(args.owner_username) if args.owner_username else None
+            done = wl.WorkspaceProvisioner(engine, runtime_role=args.runtime_role).provision(
+                kind=args.kind, profile=profile, owner_username=owner)
+        except wl.LifecycleError as e:
+            raise CommandRefused(str(e)) from None
+        print(f"workspace {done.workspace_id}: provisioned ({done.kind}, schema version {done.schema_version}, "
+              f"verification {done.verification}{', owner ' + owner if owner else ', no members yet'})", file=out)
+        return 0
+    if not is_valid_workspace_id(args.workspace_id):
+        raise CommandRefused("invalid workspace id")
+    wid = args.workspace_id
+    if args.command == "workspace-status":
+        s = admin.workspace_status(wid)
+        print(f"workspace {wid}: {s['kind']} {s['state']} schema_version={s['schema_version']} "
+              f"generation={s['generation']} verification={s['verification']} members={s['members']} "
+              f"last_activity={s['last_activity_at']}", file=out)
+    elif args.command == "migrate-workspace":
+        try:
+            n = wl.migrate_workspace(engine, wid)
+        except wl.MigrationRefused as e:
+            raise CommandRefused(str(e)) from None
+        print(f"workspace {wid}: {n} migration step(s) applied" if n else f"workspace {wid}: already current",
+              file=out)
+    else:
+        if args.command == "retire-workspace" and args.confirm != wid:
+            raise CommandRefused("--confirm must repeat the workspace id")
+        op = {"suspend-workspace": (admin.suspend_workspace, "suspended"),
+              "reactivate-workspace": (admin.reactivate_workspace, "active"),
+              "retire-workspace": (admin.retire_workspace, "retired (logical; schema and data kept)")}[args.command]
+        changed = op[0](wid)
+        print(f"workspace {wid}: {op[1]}" + ("" if changed else " (already)"), file=out)
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover
