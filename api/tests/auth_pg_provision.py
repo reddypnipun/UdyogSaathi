@@ -47,7 +47,8 @@ LOCAL = Path(os.environ.get("LOCALAPPDATA", ""))
 DIR = LOCAL / ae.CREDENTIAL_DIR_NAME
 EVIDENCE = LOCAL / "udyog-auth-evidence"
 SECRET_FILES = ("admin.pw", "control.pw", "runtime.pw", "owner.pw", *ae.PASSFILES.values(), "userlist.txt")
-SUITES = {"auth": "api/tests/test_auth_pg.py", "lifecycle": "api/tests/test_lifecycle_pg.py"}  # one per fresh run
+SUITES = {"auth": "api/tests/test_auth_pg.py", "lifecycle": "api/tests/test_lifecycle_pg.py",
+          "contacts": "api/tests/test_contacts_pg.py"}  # one per fresh run
 USERLIST_RE = re.compile(r'"(udyog_auth_control|udyog_auth_runtime)" "SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$'
                          r'[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+"')
 

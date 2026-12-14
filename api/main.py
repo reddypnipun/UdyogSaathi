@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 
 load_dotenv()
 
-from api import approvals, assisted, auth_routes, manual, whatsapp, workspace_context  # noqa: E402
+from api import approvals, assisted, auth_routes, contact_routes, manual, whatsapp, workspace_context  # noqa: E402
 from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
 
@@ -120,6 +120,7 @@ app.include_router(assisted.router)  # POST /assisted/import (ASSISTED_ENABLED=1
 app.include_router(manual.router)  # Click-to-Chat link and owner-confirmed sending (WHATSAPP_OUTBOUND_MODE=manual)
 app.include_router(auth_routes.router)  # /auth/login, /auth/logout, /auth/session, /auth/workspace: hosted only (404
 # locally); admitted in hosted mode only through workspace_context.ROUTE_POLICY
+app.include_router(contact_routes.router)  # owner-only hosted workspace contact management
 
 
 @app.exception_handler(AgentUnavailable)

@@ -1243,7 +1243,7 @@ def test_c8_shared_engines_are_owned_centrally_and_a_store_close_never_disposes_
 def test_c8_a_request_scope_holds_no_connection_or_engine_reference_of_its_own(probe):
     probe.client.get("/probe/sync", headers=A)
     s = probe.seen[0]
-    assert set(wc.WorkspaceScope.__slots__) == {"workspace_id", "schema", "store", "config", "principal", "_open"}
+    assert set(wc.WorkspaceScope.__slots__) == {"workspace_id", "schema", "store", "config", "principal", "kind", "_open"}
     assert "ws_" not in repr(s) and OWNER_A not in repr(s)
     # 5.4: the principal is plain request-scoped data (strings), never an engine, connection or store
     from dataclasses import fields
@@ -1255,10 +1255,11 @@ def test_c8_a_request_scope_holds_no_connection_or_engine_reference_of_its_own(p
 def _route_samples():
     """Every HTTP route the real app serves: its own routes, the docs routes, and the four included routers (FastAPI
     0.165 keeps included routers as _IncludedRouter entries, so they are walked explicitly)."""
-    from api import approvals, auth_routes
+    from api import approvals, auth_routes, contact_routes
     from starlette.routing import Route
     routes = list(main.app.routes)
-    for router in (whatsapp.router, approvals.router, assisted.router, manual.router, auth_routes.router):
+    for router in (whatsapp.router, approvals.router, assisted.router, manual.router, auth_routes.router,
+                   contact_routes.router):
         routes += list(router.routes)
     for r in routes:
         if not isinstance(r, Route):
@@ -1296,7 +1297,7 @@ def test_c9_every_real_route_not_on_the_allowlist_is_refused_before_it_runs(host
                                      else 401), (method, template)
             allowed += 1
         else:
-            assert r.status_code != 403, (method, template)
+            assert r.status_code != 403 or r.json() != {"detail": wc.NOT_IN_HOSTED}, (method, template)
             allowed += 1
     assert allowed == len(wc.ROUTE_POLICY) == len(wc.HOSTED_ROUTES) + len(wc.AUTH_ROUTES) + len(wc.ONBOARDING_ROUTES)
     assert refused == len(samples) - allowed and refused >= 20
@@ -1489,7 +1490,7 @@ def _hosted_with(monkeypatch, store_a):
     return h
 
 
-AUDITED_AUTH = {  # 5.4: the ONLY routes authentication adds; none touches a workspace store or business data
+AUDITED_AUTH = {  # 5.4/5.5 authentication and onboarding
     ("POST", "/auth/login"): wc.PUBLIC,
     ("POST", "/auth/logout"): wc.AUTHENTICATED,
     ("GET", "/auth/session"): wc.AUTHENTICATED,
@@ -1498,15 +1499,22 @@ AUDITED_AUTH = {  # 5.4: the ONLY routes authentication adds; none touches a wor
     ("POST", "/auth/register"): wc.PUBLIC,
 }
 
+AUDITED_CONTACTS = {  # 5.6: owner CONFIGURE, no provider or send path
+    ("GET", "/contacts"), ("GET", "/contacts/owner"), ("GET", "/contacts/{party_id}"),
+    ("POST", "/contacts"), ("PATCH", "/contacts/owner"), ("PATCH", "/contacts/{party_id}"),
+}
+
 
 def test_c9_allowlist_is_exactly_the_audited_read_only_set():
     samples = list(_route_samples())
     allowed = {(m, t) for m, _s, t in samples if wc.hosted_route(m, _s) is not None}
-    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH)
+    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH) | AUDITED_CONTACTS
     for m, s, t in samples:  # every audited read route needs READ in a workspace; /health is public
         access = wc.route_access(m, s)
         if (m, t) in AUDITED_AUTH:
             assert access.kind == AUDITED_AUTH[(m, t)] and access.capability is None, (m, t)
+        elif (m, t) in AUDITED_CONTACTS:
+            assert access == wc.WORKSPACE_CONFIGURE, (m, t)
         elif (m, t) == ("GET", "/health"):
             assert access == wc.PUBLIC_ACCESS
         elif (m, t) in AUDITED_READ_ONLY:

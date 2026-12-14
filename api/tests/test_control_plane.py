@@ -666,8 +666,10 @@ def _facts(**over):
              db_temp=False, public_create=False, owned_schemas=0, owned_relations=0, workspace_usage=0, control_exists=True,
              schema_usage=True, schema_create=False,
              tables={t: set(p) for t, p in cp.CONTROL_GRANTS.items()},
-             any_column={t: set(p) | ({"UPDATE"} if t == "users" else set()) for t, p in cp.CONTROL_GRANTS.items()},
-             users_update_columns=set(cp.CONTROL_USER_UPDATE_COLUMNS))
+             any_column={t: set(p) | ({"UPDATE"} if t in ("users", "workspaces") else set())
+                         for t, p in cp.CONTROL_GRANTS.items()},
+             users_update_columns=set(cp.CONTROL_USER_UPDATE_COLUMNS),
+             workspaces_update_columns=set(cp.CONTROL_WORKSPACE_UPDATE_COLUMNS))
     f.update(over)
     return f
 
@@ -685,6 +687,7 @@ def test_the_exact_control_role_has_no_problems_and_every_deviation_is_one():
         dict(any_column=_facts()["any_column"] | {"memberships": {"SELECT", "INSERT"}}),
         dict(users_update_columns=set(cp.CONTROL_USER_UPDATE_COLUMNS) | {"status"}),
         dict(users_update_columns={"password_hash"}),
+        dict(workspaces_update_columns={"owner_phone"}),
     ]
     for d in deviations:
         assert cp.evaluate_control_role(_facts(**d)), d
@@ -692,7 +695,8 @@ def test_the_exact_control_role_has_no_problems_and_every_deviation_is_one():
 
 def test_the_workspace_runtime_role_must_have_nothing_on_the_control_schema():
     nothing = _facts(schema_usage=False, tables={t: set() for t in cp.CONTROL_TABLES},
-                     any_column={t: set() for t in cp.CONTROL_TABLES}, users_update_columns=set())
+                     any_column={t: set() for t in cp.CONTROL_TABLES}, users_update_columns=set(),
+                     workspaces_update_columns=set())
     assert cp.evaluate_runtime_exclusion(nothing) == ()
     assert cp.evaluate_runtime_exclusion(_facts(control_exists=False)) == ()
     for d in (dict(schema_usage=True), dict(tables=nothing["tables"] | {"users": {"SELECT"}}),
@@ -706,10 +710,11 @@ def test_privileges_reachable_only_through_set_role_are_problems_too():
     membership granted WITH INHERIT FALSE, can still SET ROLE to a group holding control-table privileges: the
     evaluators also judge the privileges reachable through any membership (reach_* facts)."""
     nothing = _facts(schema_usage=False, tables={t: set() for t in cp.CONTROL_TABLES},
-                     any_column={t: set() for t in cp.CONTROL_TABLES}, users_update_columns=set())
+                     any_column={t: set() for t in cp.CONTROL_TABLES}, users_update_columns=set(),
+                     workspaces_update_columns=set())
     reach_nothing = dict(reach_schema_usage=False, reach_schema_create=False, reach_workspace_usage=0,
                          reach_tables=nothing["tables"], reach_any_column=nothing["any_column"],
-                         reach_users_update_columns=set())
+                         reach_users_update_columns=set(), reach_workspaces_update_columns=set())
     assert cp.evaluate_runtime_exclusion({**nothing, **reach_nothing}) == ()
     for d in (dict(reach_schema_usage=True), dict(reach_tables=nothing["tables"] | {"sessions": {"SELECT"}}),
               dict(reach_any_column=nothing["any_column"] | {"users": {"SELECT"}}),
@@ -718,7 +723,8 @@ def test_privileges_reachable_only_through_set_role_are_problems_too():
     exact = _facts()
     reach_exact = dict(reach_schema_usage=True, reach_schema_create=False, reach_workspace_usage=0,
                        reach_tables=exact["tables"], reach_any_column=exact["any_column"],
-                       reach_users_update_columns=set(cp.CONTROL_USER_UPDATE_COLUMNS))
+                       reach_users_update_columns=set(cp.CONTROL_USER_UPDATE_COLUMNS),
+                       reach_workspaces_update_columns=set(cp.CONTROL_WORKSPACE_UPDATE_COLUMNS))
     assert cp.evaluate_control_role({**exact, **reach_exact}) == ()
     for d in (dict(reach_tables=exact["tables"] | {"sessions": {"SELECT", "INSERT", "UPDATE", "DELETE"}}),
               dict(reach_users_update_columns=set(cp.CONTROL_USER_UPDATE_COLUMNS) | {"status"}),

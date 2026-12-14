@@ -434,12 +434,13 @@ class SqlStoreResolver:
 class WorkspaceScope:
     """One request's workspace: fixed identity, one store, its config, and (5.4) the authenticated principal that is a
     verified member of it. Closed when the request ends."""
-    __slots__ = ("workspace_id", "schema", "store", "config", "principal", "_open")
+    __slots__ = ("workspace_id", "schema", "store", "config", "principal", "kind", "_open")
 
     def __init__(self, workspace_id: str, schema: WorkspaceSchema, store, config: WorkspaceConfig,
-                 principal: Optional[Principal] = None):
+                 principal: Optional[Principal] = None, kind: Optional[str] = None):
         self.workspace_id, self.schema, self.store, self.config = workspace_id, schema, store, config
         self.principal = principal
+        self.kind = kind
         self._open = True
 
     @property
@@ -767,7 +768,7 @@ class HostedRuntime:
                 raise WorkspaceUnavailable("workspace unavailable")
             if self._closed:  # closing began meanwhile: its engines are about to close, so no store is handed out
                 raise HostedModeUnavailable("hosted mode is not active")
-            return WorkspaceScope(record.workspace_id, record.schema, store, record.config, principal)
+            return WorkspaceScope(record.workspace_id, record.schema, store, record.config, principal, record.kind)
         finally:
             self._end_resolution()
 
@@ -872,6 +873,7 @@ class RouteAccess:
 
 PUBLIC_ACCESS, AUTHENTICATED_ACCESS = RouteAccess(PUBLIC), RouteAccess(AUTHENTICATED)
 WORKSPACE_READ = RouteAccess(WORKSPACE, READ)
+WORKSPACE_CONFIGURE = RouteAccess(WORKSPACE, CONFIGURE)
 
 
 def _access(value) -> RouteAccess:
@@ -896,6 +898,12 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("GET", r"/health", PUBLIC_ACCESS),
     ("GET", r"/rates", WORKSPACE_READ),
     ("GET", r"/parties", WORKSPACE_READ),
+    ("GET", r"/contacts", WORKSPACE_CONFIGURE),
+    ("GET", r"/contacts/owner", WORKSPACE_CONFIGURE),
+    ("GET", rf"/contacts/{_SEG}", WORKSPACE_CONFIGURE),
+    ("POST", r"/contacts", WORKSPACE_CONFIGURE),
+    ("PATCH", r"/contacts/owner", WORKSPACE_CONFIGURE),
+    ("PATCH", rf"/contacts/{_SEG}", WORKSPACE_CONFIGURE),
     ("GET", r"/enquiries", WORKSPACE_READ),
     ("GET", rf"/enquiries/{_SEG}/result", WORKSPACE_READ),
     ("GET", rf"/enquiries/{_SEG}/price", WORKSPACE_READ),

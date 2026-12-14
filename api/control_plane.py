@@ -273,6 +273,7 @@ CONTROL_GRANTS = {
 }
 ACTIVITY_TOUCH_INTERVAL = timedelta(hours=1)
 CONTROL_USER_UPDATE_COLUMNS = ("password_hash", "last_login_at", "updated_at")
+CONTROL_WORKSPACE_UPDATE_COLUMNS = ("owner_phone", "updated_at")  # 5.6: owner contact configuration only
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
 
@@ -824,6 +825,17 @@ class ControlPlane:
                                 .order_by(memberships.c.workspace_id)).all()
         return [MembershipView(r.workspace_id, r.role, r.kind, r.state, r.unit_name, r.verification) for r in rows]
 
+    def set_owner_phone(self, workspace_id: str, phone: str, now: "datetime | Clock") -> bool:
+        """5.6 owner contact field only. Caller has a request-scoped owner principal; this statement also refuses a
+        workspace that was suspended or retired before it obtained the row lock. Membership removal after request
+        resolution is not commit-time fenced (5.7/5.8 prerequisite for stronger guarantees)."""
+        if not is_valid_workspace_id(workspace_id) or not isinstance(phone, str) or len(phone) > 32:
+            return False
+        with _transaction(self._engine) as conn:
+            return bool(conn.execute(update(workspaces).where(and_(
+                workspaces.c.workspace_id == workspace_id, workspaces.c.state == ACTIVE,
+                workspaces.c.kind == "business")).values(owner_phone=phone, updated_at=_time(now))).rowcount)
+
     def touch_workspace(self, workspace_id: str, now: "datetime | Clock") -> bool:
         """Record activity (trial retention), at most once per ACTIVITY_TOUCH_INTERVAL and never backwards. One short
         statement on the workspace's own activity row; True when it moved."""
@@ -1099,7 +1111,7 @@ class ControlAdmin:
 
 # ---------------------------------------------------------------- grants and effective privileges (PostgreSQL)
 def grant_control_runtime(admin: Engine, role: str) -> None:
-    """Grant the control-plane runtime role EXACTLY CONTROL_GRANTS (+ column UPDATE on users). Refuses a superuser
+    """Grant the control-plane runtime role EXACTLY CONTROL_GRANTS (+ narrowly scoped column UPDATE grants). Refuses a superuser
     or BYPASSRLS role. Idempotent. Never grants anything to the workspace runtime role."""
     require_engine_role(admin, ADMIN_ENGINE)
     if admin.dialect.name != "postgresql":
@@ -1117,6 +1129,8 @@ def grant_control_runtime(admin: Engine, role: str) -> None:
             conn.execute(text(f"GRANT {', '.join(privs)} ON {q_schema}.{quote_identifier(conn, table)} TO {q_role}"))
         cols = ", ".join(quote_identifier(conn, c) for c in CONTROL_USER_UPDATE_COLUMNS)
         conn.execute(text(f"GRANT UPDATE ({cols}) ON {q_schema}.{quote_identifier(conn, 'users')} TO {q_role}"))
+        cols = ", ".join(quote_identifier(conn, c) for c in CONTROL_WORKSPACE_UPDATE_COLUMNS)
+        conn.execute(text(f"GRANT UPDATE ({cols}) ON {q_schema}.{quote_identifier(conn, 'workspaces')} TO {q_role}"))
 
 
 _ROLE_FACTS_SQL = text("""
@@ -1155,8 +1169,8 @@ def _control_privilege_facts(conn: Connection) -> dict:
     f = dict(conn.execute(_ROLE_FACTS_SQL, {"powerful": list(POWERFUL_PREDEFINED_ROLES),
                                             "cs": CONTROL_SCHEMA}).mappings().one())
     f["schema_usage"] = f["schema_create"] = f["reach_schema_usage"] = f["reach_schema_create"] = False
-    f["tables"], f["any_column"], f["users_update_columns"] = {}, {}, set()
-    f["reach_tables"], f["reach_any_column"], f["reach_users_update_columns"] = {}, {}, set()
+    f["tables"], f["any_column"], f["users_update_columns"], f["workspaces_update_columns"] = {}, {}, set(), set()
+    f["reach_tables"], f["reach_any_column"], f["reach_users_update_columns"], f["reach_workspaces_update_columns"] = {}, {}, set(), set()
     f["reach_workspace_usage"] = conn.execute(text(
         f"SELECT count(*) FROM pg_namespace n WHERE n.nspname ~ '^ws_[0-9a-f]{{16}}$' AND EXISTS "
         f"(SELECT 1 {_REACHABLE} AND has_schema_privilege(m.oid, n.oid, 'USAGE'))")).scalar()
@@ -1198,6 +1212,12 @@ def _control_privilege_facts(conn: Connection) -> dict:
             f["users_update_columns"].add(col)
         if reach("has_column_privilege(m.oid, CAST(:t AS oid), :c, 'UPDATE')", **q):
             f["reach_users_update_columns"].add(col)
+    for col in workspaces.columns.keys():
+        q = {"t": oids["workspaces"], "c": col}
+        if own("has_column_privilege(CAST(:t AS oid), :c, 'UPDATE')", **q):
+            f["workspaces_update_columns"].add(col)
+        if reach("has_column_privilege(m.oid, CAST(:t AS oid), :c, 'UPDATE')", **q):
+            f["reach_workspaces_update_columns"].add(col)
     return f
 
 
@@ -1256,12 +1276,17 @@ def evaluate_control_role(f: dict) -> tuple:
         col_want = set(want) & {"SELECT", "INSERT", "UPDATE", "REFERENCES"}
         if t == "users":
             col_want |= {"UPDATE"}
+        if t == "workspaces":
+            col_want |= {"UPDATE"}
         extra_cols = _reach(f, "any_column").get(t, set()) - col_want
         if extra_cols:
             p.append(f"the control role has extra column privileges on {t}: " + ", ".join(sorted(extra_cols)))
     if (f["users_update_columns"] != set(CONTROL_USER_UPDATE_COLUMNS)
             or _reach(f, "users_update_columns") != set(CONTROL_USER_UPDATE_COLUMNS)):
         p.append("the control role's column UPDATE privileges on users are not exactly the expected columns")
+    if (f["workspaces_update_columns"] != set(CONTROL_WORKSPACE_UPDATE_COLUMNS)
+            or _reach(f, "workspaces_update_columns") != set(CONTROL_WORKSPACE_UPDATE_COLUMNS)):
+        p.append("the control role's column UPDATE privileges on workspaces are not exactly the expected columns")
     return tuple(p)
 
 
@@ -1277,8 +1302,9 @@ def evaluate_runtime_exclusion(f: dict) -> tuple:
         if (f["tables"].get(t) or f["any_column"].get(t) or _reach(f, "tables").get(t)
                 or _reach(f, "any_column").get(t)):
             p.append(f"the workspace runtime role has privileges on control table {t}")
-    if f["users_update_columns"] or _reach(f, "users_update_columns"):
-        p.append("the workspace runtime role can update control users columns")
+    if (f["users_update_columns"] or _reach(f, "users_update_columns") or f["workspaces_update_columns"]
+            or _reach(f, "workspaces_update_columns")):
+        p.append("the workspace runtime role can update control columns")
     return tuple(p)
 
 
