@@ -240,6 +240,9 @@ def _settle_quietly(s, run_id: str) -> None:
 
 
 def decide(approval_id: str, approved: bool, by: str, note: str | None = None):
+    from api import workspace_context as wc
+    if wc.is_hosted():
+        raise HTTPException(403, "hosted approval requires the durable owner decision route")
     from api.deps import AgentUnavailable, get_store, process_event
     from api.whatsapp import OutboundError, send_text
     from shared.models import DeliveryStatus

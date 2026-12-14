@@ -42,13 +42,14 @@ from typing import Callable, Iterator, Optional
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.schema import CreateTable
 
 from agent.store import seed_price_history
 from api import auth
 from api import control_plane as cp
 from api import workspace_storage as wsg
 from api.store_sql import (ADMIN_ENGINE, SCHEMA_VERSION_META_KEY, WORKSPACE_SCHEMA_VERSION, SqlStore, WorkspaceSchema,
-                           meta as workspace_meta, require_engine_role)
+                           hosted_metadata, meta as workspace_meta, require_engine_role)
 from api.workspace_context import verify_workspace_complete
 from shared.models import FreightRate, Party, Rate, Recipe, Settings
 
@@ -503,10 +504,19 @@ class WorkspaceMigration:
     apply: Callable
     online: bool = False
     description: str = ""
+    creates_tables: bool = False  # True: the runtime role must be granted on the new tables in the same transaction
 
 
-# Released workspace layouts: 1 only. No historical step is manufactured for a version that was never released.
-WORKSPACE_MIGRATIONS: tuple = ()
+def _workspace_v1_to_v2(conn) -> None:
+    """5.7: ONLY the new hosted tables (permissions, manual-delivery bindings, audit). No existing table, row or
+    constraint is altered; legacy local databases never see this (hosted_metadata is not the legacy metadata)."""
+    for table in hosted_metadata.sorted_tables:
+        conn.execute(CreateTable(table))
+
+
+WORKSPACE_MIGRATIONS: tuple = (WorkspaceMigration(
+    1, _workspace_v1_to_v2, online=False, creates_tables=True,
+    description="5.7 hosted recipient permission, manual-delivery binding and audit tables"),)
 
 
 def plan_workspace_migration(found: Optional[int], target: int, registry: tuple) -> tuple:
@@ -530,7 +540,7 @@ def plan_workspace_migration(found: Optional[int], target: int, registry: tuple)
 
 def migrate_workspace(admin: Engine, workspace_id: str, *, registry: tuple = WORKSPACE_MIGRATIONS,
                       target: int = WORKSPACE_SCHEMA_VERSION, clock=cp.utc_now,
-                      verify: Optional[Callable] = None) -> int:
+                      verify: Optional[Callable] = None, runtime_role: Optional[str] = None) -> int:
     """Migrate ONE workspace in ONE transaction (admin engine, direct): directory row locked FOR UPDATE (so concurrent
     migrations and lifecycle changes serialise), the schema's own stamp must equal the directory's, each step is
     applied in order, the result is verified with `verify` (production: check_schema against this code's layout), and
@@ -549,6 +559,8 @@ def migrate_workspace(admin: Engine, workspace_id: str, *, registry: tuple = WOR
         steps = plan_workspace_migration(int(row.schema_version), target, registry)
         if not steps:
             return 0
+        if any(s.creates_tables for s in steps) and runtime_role is None:
+            raise MigrationRefused("refused: this migration creates tables; name the workspace runtime role")
         if any(not s.online for s in steps) and row.state != cp.SUSPENDED:
             raise MigrationRefused("refused: suspend the workspace before an offline migration")
         ws = WorkspaceSchema(row.schema_name)
@@ -560,6 +572,9 @@ def migrate_workspace(admin: Engine, workspace_id: str, *, registry: tuple = WOR
         ext = wsg._ExtensionConnection(mapped)  # noqa: SLF001 - the same execute-only proxy as provisioning
         for step in steps:
             step.apply(ext)
+        if runtime_role is not None:
+            role = wsg.validated_role_name(runtime_role)
+            wsg._grant_runtime(conn, wsg.quote_identifier(conn, ws.name), role)  # noqa: SLF001 - exact existing grant verifier
         (verify or verify_workspace_complete)(conn, ws)  # complete and compatible with THIS code's layout
         mapped.execute(update(workspace_meta).where(workspace_meta.c.key == SCHEMA_VERSION_META_KEY)
                        .values(value=str(target)))

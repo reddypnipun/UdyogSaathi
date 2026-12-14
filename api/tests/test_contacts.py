@@ -8,7 +8,7 @@ import pytest
 
 from api import contact_management as cm
 from api import workspace_context as wc
-from api.store_sql import SqlStore
+from api.store_sql import SqlStore, hosted_metadata
 from api.tests.test_auth_http import call, hosted, login  # noqa: F401 - hosted is a fixture
 from api.tests.test_workspace_context import SCHEMA_A, SCHEMA_B
 from shared.models import Enquiry
@@ -20,6 +20,8 @@ def contacts(hosted, tmp_path, monkeypatch):
     the genuine restricted-role PostgreSQL suite covers the mapped workspace store."""
     a = SqlStore(f"sqlite:///{tmp_path / 'a.db'}")
     b = SqlStore(f"sqlite:///{tmp_path / 'b.db'}")
+    for s in (a, b):  # 5.7: a hosted workspace always has the hosted-only tables too (workspace schema version 2)
+        hosted_metadata.create_all(s.engine)
     hosted.stores.stores.update(wsA=a, wsB=b)
     monkeypatch.setattr(cm, "_hosted_store", lambda store: store)
     try:

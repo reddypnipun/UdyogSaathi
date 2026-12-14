@@ -77,8 +77,13 @@ def test_schema_contract_columns_are_frozen():
                      "last_seen_at", "idle_expires_at", "absolute_expires_at", "revoked_at", "revoke_reason"),
         "login_throttle": ("bucket", "kind", "attempts", "window_start", "blocked_until", "updated_at"),
         "workspace_activity": ("workspace_id", "last_activity_at"),  # 5.5
+        "agent_jobs": ("job_id", "workspace_id", "initiated_by", "idempotency_key", "request_digest", "kind", "payload",
+                       "state", "attempts", "max_attempts", "fencing_token", "lease_owner", "lease_expires_at",
+                       "cancel_requested", "effects_started", "quota_period", "quota_reserved", "quota_used",
+                       "result_run_id", "error", "created_at", "updated_at", "finished_at"),  # 5.8 (version 3)
+        "quota_budgets": ("scope", "period", "limit_units", "reserved_units", "used_units", "updated_at"),  # 5.8
     }
-    assert cp.CONTROL_SCHEMA_VERSION == "2"
+    assert cp.CONTROL_SCHEMA_VERSION == "3"
 
 
 def test_postgresql_ddl_carries_the_regex_checks_and_foreign_keys():
@@ -100,15 +105,37 @@ def test_migration_plan_creates_only_from_nothing_and_accepts_only_the_current_v
     assert cp.plan_control_migration(False, set(), None).action == "create"
     assert cp.plan_control_migration(True, every, cp.CONTROL_SCHEMA_VERSION).action == "current"
     for exists, tables, version in ((True, set(), None),                     # unexpected empty schema: not adopted
-                                    (True, every - {"sessions"}, "2"),        # partial
-                                    (True, every - {"workspace_activity"}, "2"),  # a 5.4-shaped table set
-                                    (True, every | {"extra"}, "2"),           # unexpected table
+                                    (True, every - {"sessions"}, "3"),        # partial
+                                    (True, every - {"workspace_activity"}, "3"),  # a 5.4-shaped table set
+                                    (True, every | {"extra"}, "3"),           # unexpected table
+                                    (True, every, "2"),                       # v2 label on v3 tables: damaged
+                                    (True, set(cp.CONTROL_V2_TABLES) - {"sessions"}, "2"),  # partial v2
                                     (True, every, None),                      # no version record
                                     (True, every, "1"),                       # the unreleased 5.4 version: refused
-                                    (True, every, "3"),                       # newer
+                                    (True, every, "4"),                       # newer
                                     (True, every, "0"), (True, every, "2.0")):  # unknown
         with pytest.raises(cp.ControlSchemaMismatch):
             cp.plan_control_migration(exists, tables, version)
+
+
+def test_a_released_version_2_schema_is_upgraded_by_adding_only_the_5_8_tables(db):
+    """5.8: exactly the v2 table set at version "2" -> "upgrade": agent_jobs and quota_budgets are added, the version
+    becomes "3", and every existing row is untouched. Anything else at "2" is refused (see the plan test)."""
+    assert cp.plan_control_migration(True, set(cp.CONTROL_V2_TABLES), "2").action == "upgrade"
+    with db.admin.connect() as c, c.begin():
+        c.exec_driver_sql("DROP TABLE udyog_control.quota_budgets")
+        c.exec_driver_sql("DROP TABLE udyog_control.agent_jobs")
+        c.execute(update(cp.control_meta).values(value="2"))
+        before = c.execute(select(cp.control_meta)).all()
+    with pytest.raises(cp.ControlSchemaMismatch):
+        cp.verify_control_schema(db.control)  # never served before the operator upgrade
+    with cp._transaction(db.admin) as c:
+        assert cp._migrate_in(c, db.clock()) == "upgraded"
+    with cp._transaction(db.admin) as c:
+        assert cp._migrate_in(c, db.clock()) == "current"
+    cp.verify_control_schema(db.control)
+    with db.admin.connect() as c:
+        assert c.execute(select(cp.control_meta.c.value)).scalar() == "3" and len(before) == 1
 
 
 def test_migration_creates_then_reports_current_and_never_recreates(tmp_path):
@@ -130,7 +157,7 @@ def test_migration_refuses_damaged_or_unknown_schemas_without_repairing(db, dama
         if damage == "drop_table":
             c.exec_driver_sql("DROP TABLE udyog_control.login_throttle")
         elif damage == "newer_version":
-            c.execute(update(cp.control_meta).values(value="3"))
+            c.execute(update(cp.control_meta).values(value="4"))
         elif damage == "no_version":
             c.execute(cp.control_meta.delete())
         else:
@@ -143,7 +170,7 @@ def test_migration_refuses_damaged_or_unknown_schemas_without_repairing(db, dama
         version = c.execute(select(cp.control_meta.c.value)).scalar()
         users_cols = {r[1] for r in c.exec_driver_sql("PRAGMA udyog_control.table_info(users)")}
     assert ("login_throttle" in tables) is (damage != "drop_table")
-    assert version == {"newer_version": "3", "no_version": None}.get(damage, cp.CONTROL_SCHEMA_VERSION)
+    assert version == {"newer_version": "4", "no_version": None}.get(damage, cp.CONTROL_SCHEMA_VERSION)
     assert ("surprise" in users_cols) is (damage == "extra_column")
     # 5.4f: the read-only startup check makes the SAME decision as the migration for every kind of damage (a dropped
     # table or an extra column used to pass because only the version record was compared), and repairs nothing.
@@ -295,7 +322,8 @@ def test_directory_lookup_builds_the_trusted_record(db):
     db.adm.register_workspace("wsA", WS_A, kind="business", unit_name="Alpha Fab", owner_phone="910000001111")
     rec = cp.ControlPlaneDirectory(db.cp).lookup("wsA")
     assert rec == wc.WorkspaceRecord("wsA", WS_A, wc.WorkspaceConfig("910000001111", "Alpha Fab"), wc.ACTIVE,
-                                     schema_version=1, generation=1, kind="business")  # 5.5
+                                     schema_version=cp.WORKSPACE_SCHEMA_VERSION, generation=1,
+                                     kind="business")  # 5.5; 5.7: workspace schema version 2
     assert cp.ControlPlaneDirectory(db.cp).lookup("wsZ") is None
     for hostile in ("", "ws A", "x" * 65, "../wsA", None, 7, WS_A.name + ";"):
         assert cp.ControlPlaneDirectory(db.cp).lookup(hostile) is None

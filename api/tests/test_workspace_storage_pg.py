@@ -45,7 +45,7 @@ pytestmark = pytest.mark.skipif(not (os.environ.get(poc.ENV_VAR) or "").strip(),
                                 reason="opt-in: needs TEST_POSTGRES_URL (and TEST_PGBOUNCER_ENABLED=1 for pooled)")
 
 SEED_PARTIES = [p["id"] for p in contract.SEED_DATA["parties"]]
-STORE_TABLES = sorted(sq.metadata.tables)
+STORE_TABLES = sorted(sq.workspace_tables())  # 5.7: production provisioning creates the hosted tables too
 
 
 # ================================================================ audit helpers
@@ -446,8 +446,9 @@ def test_ws_s6_successful_provisioning_is_complete_and_runtime_privileges_are_mi
                 got = {p: c.execute(text("SELECT has_table_privilege(:r, :t, :p)"),
                                     {"r": pg.role, "t": f"{q}.{t}", "p": p}).scalar()
                        for p in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")}
-                assert got == {"SELECT": True, "INSERT": True, "UPDATE": True, "DELETE": False, "TRUNCATE": False,
-                               "REFERENCES": False, "TRIGGER": False}, t
+                append_only = t in wsg.APPEND_ONLY_TABLES  # 5.7: hosted_audit holds no UPDATE for the runtime role
+                assert got == {"SELECT": True, "INSERT": True, "UPDATE": not append_only, "DELETE": False,
+                               "TRUNCATE": False, "REFERENCES": False, "TRIGGER": False}, t
             assert c.execute(text("SELECT has_schema_privilege(:r, :n, 'USAGE'), has_schema_privilege(:r, :n, "
                                   "'CREATE')"), {"r": pg.role, "n": ws.name}).one() == (True, False)
             seqs = c.execute(text("SELECT bool_and(has_sequence_privilege(:r, k.oid, 'USAGE')), count(*) FROM pg_class"

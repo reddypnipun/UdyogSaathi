@@ -23,7 +23,7 @@
   suspend-workspace / reactivate-workspace --workspace-id ID     (idempotent; reactivation restores the state only)
   retire-workspace --workspace-id ID --confirm ID                logical deletion: terminal, schema and data KEPT
   workspace-status --workspace-id ID                             non-secret directory facts
-  migrate-workspace --workspace-id ID                            apply released workspace-schema migrations
+  migrate-workspace --workspace-id ID [--runtime-role R]         apply released workspace-schema migrations
   inactive-trials [--days 30]                                    REPORT only (no automatic cleanup exists)
 
 The admin connection comes from CONTROL_ADMIN_DATABASE_URL (the role that owns udyog_control); it is never printed.
@@ -135,6 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
         w.add_argument("--workspace-id", required=True)
         if name == "retire-workspace":
             w.add_argument("--confirm", required=True, help="repeat the workspace id")
+        if name == "migrate-workspace":
+            w.add_argument("--runtime-role", help="the workspace runtime role (required by steps that add tables)")
     i = sub.add_parser("inactive-trials")
     i.add_argument("--days", type=int, default=30)
     return p
@@ -266,7 +268,7 @@ def _lifecycle(args, engine, admin: ControlAdmin, out: TextIO) -> int:
               f"last_activity={s['last_activity_at']}", file=out)
     elif args.command == "migrate-workspace":
         try:
-            n = wl.migrate_workspace(engine, wid)
+            n = wl.migrate_workspace(engine, wid, runtime_role=args.runtime_role)
         except wl.MigrationRefused as e:
             raise CommandRefused(str(e)) from None
         print(f"workspace {wid}: {n} migration step(s) applied" if n else f"workspace {wid}: already current",

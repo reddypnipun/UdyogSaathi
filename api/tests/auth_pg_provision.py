@@ -48,7 +48,7 @@ DIR = LOCAL / ae.CREDENTIAL_DIR_NAME
 EVIDENCE = LOCAL / "udyog-auth-evidence"
 SECRET_FILES = ("admin.pw", "control.pw", "runtime.pw", "owner.pw", *ae.PASSFILES.values(), "userlist.txt")
 SUITES = {"auth": "api/tests/test_auth_pg.py", "lifecycle": "api/tests/test_lifecycle_pg.py",
-          "contacts": "api/tests/test_contacts_pg.py"}  # one per fresh run
+          "contacts": "api/tests/test_contacts_pg.py", "hosted": "api/tests/test_hosted_pg.py"}  # one per fresh run
 USERLIST_RE = re.compile(r'"(udyog_auth_control|udyog_auth_runtime)" "SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$'
                          r'[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+"')
 
@@ -335,7 +335,7 @@ def run(argv: list[str]) -> int:
     if argv[:1] == ["--suite"] and len(argv) >= 2:
         suite, argv = argv[1], argv[2:]
     if suite not in SUITES:
-        raise Stop("unknown suite (auth or lifecycle)")
+        raise Stop("unknown suite (auth, lifecycle, contacts or hosted)")
     instance = instance_id()
     if not (labels_ok("container", PG_CT, instance) and labels_ok("container", PGB_CT, instance)):
         raise Stop("containers are not this instance's")
@@ -404,7 +404,7 @@ def teardown() -> None:
             raise Stop("the last run's cleanup is not clean: environment preserved for recovery review")
     procs = sh(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                 "@(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine "
-                "-match 'test_auth_pg|test_lifecycle_pg' }).Count"], what="process inspection").strip()
+                "-match 'test_auth_pg|test_lifecycle_pg|test_contacts_pg|test_hosted_pg' }).Count"], what="process inspection").strip()
     if procs != "0":
         raise Stop("a test_auth_pg pytest process is still running")
     for kind, name in (("container", PG_CT), ("container", PGB_CT), ("network", NET)):

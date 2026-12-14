@@ -110,7 +110,7 @@ def test_directory_rows_enforce_kind_verification_and_profile_rules(db):
         for s in rows:
             c.execute(s)
     r = _row(db, "wsX")
-    assert (r.schema_version, r.generation, r.verification, r.state, r.retired_at) == (1, 1, "mock_verified",
+    assert (r.schema_version, r.generation, r.verification, r.state, r.retired_at) == (2, 1, "mock_verified",
                                                                                        "active", None)
 
 
@@ -343,9 +343,11 @@ def _step(source, online=False):
     return wl.WorkspaceMigration(source, lambda c: None, online=online)
 
 
-def test_the_registry_holds_no_speculative_migration_and_version_one_is_current():
-    assert wl.WORKSPACE_MIGRATIONS == () and wl.WORKSPACE_SCHEMA_VERSION == 1
-    assert wl.plan_workspace_migration(1, 1, ()) == ()
+def test_the_registry_has_one_data_preserving_step_and_version_two_is_current():
+    assert [step.source for step in wl.WORKSPACE_MIGRATIONS] == [1]
+    assert wl.WORKSPACE_SCHEMA_VERSION == 2
+    assert [step.source for step in wl.plan_workspace_migration(1, 2, wl.WORKSPACE_MIGRATIONS)] == [1]
+    assert wl.plan_workspace_migration(2, 2, wl.WORKSPACE_MIGRATIONS) == ()
 
 
 def test_migration_plans_are_ordered_and_refuse_unknown_newer_or_gapped_paths():
@@ -359,7 +361,7 @@ def test_migration_plans_are_ordered_and_refuse_unknown_newer_or_gapped_paths():
 
 
 # ================================================================ the version- and generation-aware resolver
-def _rec(version=1, generation=1, state="active"):
+def _rec(version=2, generation=1, state="active"):
     return wc.WorkspaceRecord("wsA", WS_A, wc.WorkspaceConfig("910000001111"), state, schema_version=version,
                               generation=generation)
 
@@ -382,12 +384,12 @@ def test_the_strict_resolver_requires_this_codes_version_and_the_schemas_own_sta
     rt, _ = placeholder_engines
     checked = []
     res = wc.SqlStoreResolver(rt, verify=lambda e, ws: checked.append(ws), require_version=True)
-    for rec in (_rec(version=2), _rec(version=None), _rec(generation=None),
+    for rec in (_rec(version=1), _rec(version=None), _rec(generation=None),
                 wc.WorkspaceRecord("wsA", WS_A, wc.WorkspaceConfig())):
         with pytest.raises(wc.WorkspaceUnavailable):
             res.store_for(rec)
     assert checked == []  # refused before anything is read
-    stamps = iter(["2", None, "1"])
+    stamps = iter(["1", None, "2"])
     monkeypatch.setattr(res, "_stamp", lambda ws: next(stamps))
     for _ in range(2):  # a different or missing stamp: damaged, never served
         with pytest.raises(wc.WorkspaceUnavailable):

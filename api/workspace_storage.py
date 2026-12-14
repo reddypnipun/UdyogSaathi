@@ -200,6 +200,10 @@ class ProvisioningRefused(RuntimeError):
 # schema CREATE, no ownership. Sequences: USAGE (nextval for the seq columns).
 RUNTIME_TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE")
 RUNTIME_SEQUENCE_PRIVILEGES = ("USAGE",)
+# 5.7: append-only BY DATABASE PRIVILEGE (not only by code): the runtime role keeps SELECT + INSERT (and the sequence
+# USAGE its seq column needs) but holds no UPDATE, DELETE or TRUNCATE on these tables.
+APPEND_ONLY_TABLES = ("hosted_audit",)
+APPEND_ONLY_PRIVILEGES = ("SELECT", "INSERT")
 PROVISIONING_PHASES = ("schema_created", "schema_mapped", "tables_created", "seeded", "grants_applied",
                        "extension_done")
 
@@ -295,6 +299,10 @@ def _grant_runtime(c: Connection, q_schema: str, role: str) -> None:
     c.execute(text(f"GRANT {', '.join(RUNTIME_TABLE_PRIVILEGES)} ON ALL TABLES IN SCHEMA {q_schema} TO {q_role}"))
     c.execute(text(f"GRANT {', '.join(RUNTIME_SEQUENCE_PRIVILEGES)} ON ALL SEQUENCES IN SCHEMA {q_schema} "
                    f"TO {q_role}"))
+    for table in APPEND_ONLY_TABLES:  # used by provisioning AND by the workspace migrations: one definition
+        if c.execute(text("SELECT to_regclass(:t)"), {"t": f"{q_schema}.{table}"}).scalar() is not None:
+            c.execute(text(f"REVOKE UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON {q_schema}.{table} "
+                           f"FROM {q_role}"))
 
 
 # ---------------------------------------------------------------- runtime restrictions

@@ -64,7 +64,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 from api.store_sql import (RUNTIME_ENGINE, SCHEMA_VERSION_META_KEY, WORKSPACE_SCHEMA_VERSION, SchemaMismatchError,
-                           SqlStore, WorkspaceSchema, check_schema, meta, metadata, require_engine_role)
+                           SqlStore, WorkspaceSchema, check_schema, meta, metadata, require_engine_role,
+                           workspace_tables)
 
 log = logging.getLogger(__name__)
 
@@ -106,24 +107,44 @@ HOSTED_ACTIVATION_REQUIREMENTS = (
     "until the directory generation changes; such damage is caught by the failing statement",
     "5.5 (deferred): trial retention is a REPORT (inactive-trials); automatic suspension, retirement or physical "
     "deletion of trial data does not exist and needs its own reviewed design",
-    "5.8/5.10 (mandatory before an incompatible migration): worker fencing and request draining; directory row locks "
-    "and generation changes do not drain work already running in a workspace",
-    "5.7 (mandatory): trial workspaces never send outbound messages. Today every outbound entry point refuses in "
-    "hosted mode for every workspace; when 5.7 opens approvals and delivery, a trial workspace must still be refused "
-    "(the directory kind is on the WorkspaceRecord)",
-    "5.7: atomic approvals, recipient binding and delivery safeguards, approval settlement and concurrency",
-    "5.7 (mandatory): an independent hosted guard in api.approvals.decide. It is unreachable in hosted mode today (not "
-    "on HOSTED_ROUTES, the WhatsApp button path refuses, no scope means WorkspaceContextMissing), but if it were "
-    "reached inside a hosted scope in cloud mode it would commit the decision and a 'sending' delivery claim before "
-    "the send itself is refused",
-    "5.8: trusted production agent identity binding (workspace-scoped business identity for agent runs and owner "
-    "notifications) before agent routes open",
-    "5.8: single-flight cold workspace-schema verification",
-    "5.8: bounded statement execution, end-to-end request deadlines, driver/network interruption handling",
-    "5.8: request-worker shutdown safety beyond workspace resolution: HostedRuntime.close() drains resolutions only; "
-    "route code that already holds a store can keep using it after a native cancellation",
-    "5.8: durable execution and restart recovery",
-    "5.10: deployment-level graceful shutdown (stop accepting and drain requests before HostedRuntime.close())",
+    "5.8/5.10 (mandatory before an incompatible migration): request draining; agent jobs are fenced (5.8) but directory "
+    "row locks and generation changes do not drain ordinary requests already running in a workspace",
+    "5.7: owner approvals and the MANUAL WhatsApp Click-to-Chat flow (api.hosted_approvals; owner-attested recipient "
+    "permission, recipient/message/contact-revision binding, durable hosted_audit; trial workspaces never send "
+    "outbound messages and never get an attestation or an authorization; api.approvals.decide refuses in hosted "
+    "mode). Implemented and accepted LOCALLY on the disposable PostgreSQL 16 + PgBouncer environment "
+    "(api/tests/test_hosted_pg.py); not accepted for any hosted environment. Opening a link is not proof of sending "
+    "and the owner's confirmation is not provider-verified; there is no automatic outbound",
+    "5.7 (known limitation, application level): authorization and workspace write are TWO transactions (control role "
+    "and runtime role; neither may touch the other's tables). Each fenced write verifies the same control "
+    "transaction, and so its row locks, is alive before AND after the workspace COMMIT; a control connection lost "
+    "before the commit rolls the write back, one lost in the short pre-/post-commit window is reported "
+    "(AuthorizationUnconfirmed) and compensated restrictively, never hidden. Closing that window entirely needs the "
+    "authority and the write in ONE transaction: an architectural decision, escalated (agent admission and "
+    "cancellation already are one control transaction)",
+    "5.7 (known limitation): a Click-to-Chat link already disclosed to the owner cannot be retracted, and nothing "
+    "after WhatsApp opens is controlled or observed by the application; a later invalidation stops new links only, "
+    "and an owner's report of a send after it is recorded and flagged (after_invalidation)",
+    "5.7 (deployment prerequisite): every existing workspace is migrated to workspace schema version 2 "
+    "(auth_admin migrate-workspace --runtime-role, offline: suspend first). hosted_audit is append-only BY DATABASE "
+    "PRIVILEGE (runtime role: SELECT, INSERT and sequence USAGE only) for schemas provisioned or migrated by this "
+    "code; grants changed outside those operations must be re-applied by the same migration path",    "5.8: durable agent execution (api.hosted_execution: agent_jobs with leases, fencing tokens, effects marker, "
+    "restart recovery without blind replay; atomic per-workspace and global LLM-call quota with a reserve) and "
+    "single-flight cold verification. Implemented and accepted LOCALLY with FakeLLM only; no real provider call has "
+    "been made. Execution stays OFF unless AGENT_EXECUTION_ENABLED=1 and every budget is configured explicitly (no "
+    "production value is derived here); the budgets are an operator decision",
+    "5.8 (deployment prerequisite): control schema version 3 (operator: auth_admin migrate upgrades 2 -> 3, then "
+    "grant_control_runtime again for agent_jobs and quota_budgets); one application instance with NTP-synchronised UTC "
+    "(leases and quota periods use the application clock)",
+    "5.8 (mandatory before activation): agent tools that call external services themselves (market price, FX) are "
+    "NOT metered by the LLM-call quota (bounded only indirectly by the metered LLM turns); meter or disable them for "
+    "hosted jobs before any real provider is configured",
+    "5.8 (known limitation): a provider call that was in flight when its lease was lost is charged in full and the job "
+    "is marked interrupted (never replayed); bounded statement execution covers the fences (lock_timeout and "
+    "statement_timeout), not every route; HTTP request deadlines and driver/network interruption remain 5.10/5.11",
+    "5.8: request-worker shutdown safety beyond workspace resolution and agent workers: HostedRuntime.close() stops "
+    "and joins agent workers and drains resolutions; ordinary route code that already holds a store can keep using it "
+    "after a native cancellation",    "5.10: deployment-level graceful shutdown (stop accepting and drain requests before HostedRuntime.close())",
     "5.11: managed PostgreSQL and production pooler compatibility, including restricted-role authentication through "
     "the production pooler (the local PgBouncer experiments are not proof)",
     "5.11: effective hosted runtime privileges: the runtime role has NO effective TEMPORARY privilege on the database "
@@ -373,10 +394,13 @@ def verify_workspace_complete(engine, workspace: WorkspaceSchema) -> None:
     insp = sa_inspect(engine)
     if not insp.has_schema(workspace.name):
         raise WorkspaceUnavailable("workspace unavailable")
-    missing = set(metadata.tables) - set(insp.get_table_names(schema=workspace.name))
+    missing = set(workspace_tables()) - set(insp.get_table_names(schema=workspace.name))
     if missing:
         raise WorkspaceUnavailable("workspace unavailable")
     check_schema(engine, workspace.name)  # every table now exists: columns and CHECK constraints, explicit schema
+
+
+VERIFY_WAIT_S = 30.0  # bound on waiting for another request's cold verification of the same schema
 
 
 class SqlStoreResolver:
@@ -401,7 +425,9 @@ class SqlStoreResolver:
         self._verify = verify or verify_workspace_complete
         self._require_version = bool(require_version)
         self._verified: dict = {}  # WorkspaceSchema -> (schema_version, generation) it was verified at
+        self._flights: dict = {}  # WorkspaceSchema -> the lock its cold verification runs under (single flight)
         self._lock = threading.Lock()
+        self.verifications = 0  # how many verifications actually ran (observability and tests)
 
     def _stamp(self, ws: WorkspaceSchema) -> Optional[str]:
         """The schema's own version stamp, read through the runtime role on a workspace-mapped connection."""
@@ -415,19 +441,33 @@ class SqlStoreResolver:
             raise WorkspaceUnavailable("workspace unavailable")
         with self._lock:
             known = self._verified.get(ws) == key
+            gate = None if known else self._flights.setdefault(ws, threading.Lock())
         if not known:
+            # 5.8 single flight: concurrent cold requests for ONE schema verify it once; the others wait (bounded) and
+            # then reuse the result. A failed verification records nothing, so the next request verifies again.
+            if not gate.acquire(timeout=VERIFY_WAIT_S):
+                raise WorkspaceUnavailable("workspace unavailable")
             try:
-                self._verify(self._engine, ws)
-                if self._require_version and self._stamp(ws) != str(record.schema_version):
-                    log.error("workspace %s refused: its schema stamp differs from the directory",
-                              record.workspace_id)
-                    raise WorkspaceUnavailable("workspace unavailable")
-            except SchemaMismatchError:
-                log.error("workspace %s refused: its schema does not match this version", record.workspace_id)
-                raise WorkspaceUnavailable("workspace unavailable") from None
-            with self._lock:
-                self._verified[ws] = key
+                with self._lock:
+                    known = self._verified.get(ws) == key
+                if not known:
+                    self._verify_once(record, ws)
+                    with self._lock:
+                        self._verified[ws] = key
+            finally:
+                gate.release()
         return SqlStore.for_workspace(self._engine, ws, owner_phone=record.config.owner_phone)
+
+    def _verify_once(self, record: WorkspaceRecord, ws: WorkspaceSchema) -> None:
+        self.verifications += 1
+        try:
+            self._verify(self._engine, ws)
+            if self._require_version and self._stamp(ws) != str(record.schema_version):
+                log.error("workspace %s refused: its schema stamp differs from the directory", record.workspace_id)
+                raise WorkspaceUnavailable("workspace unavailable")
+        except SchemaMismatchError:
+            log.error("workspace %s refused: its schema does not match this version", record.workspace_id)
+            raise WorkspaceUnavailable("workspace unavailable") from None
 
 
 # ---------------------------------------------------------------- the request-scoped context
@@ -608,7 +648,8 @@ class HostedRuntime:
     is reported as failed (the exception propagates once; later close() calls return False) and never as closed."""
 
     def __init__(self, *, membership: MembershipResolver, directory: WorkspaceDirectory, stores: StoreResolver,
-                 owner=None, authenticator: Optional[PrincipalResolver] = None, onboarding: Any = None):
+                 owner=None, authenticator: Optional[PrincipalResolver] = None, onboarding: Any = None,
+                 execution: Any = None):
         for obj, proto, what in ((membership, MembershipResolver, "membership resolver"),
                                  (directory, WorkspaceDirectory, "workspace directory"),
                                  (stores, StoreResolver, "store resolver")):
@@ -619,6 +660,9 @@ class HostedRuntime:
         self._membership, self._directory, self._stores, self._owner = membership, directory, stores, owner
         self._authenticator = authenticator
         self._onboarding = onboarding  # 5.5: api.workspace_lifecycle.Registration, or None (registration refused)
+        self._execution = execution  # 5.8: api.hosted_execution.HostedExecution, or None (agent routes refused)
+        if execution is not None and hasattr(execution, "attach"):
+            execution.attach(self)  # every claim and run is counted as an operation of THIS runtime
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._closed = False  # closed to new resolutions (set by the first close())
@@ -655,6 +699,11 @@ class HostedRuntime:
         return self._onboarding
 
     @property
+    def execution(self):
+        """5.8: the durable agent execution service, or None (agent job routes answer "unavailable")."""
+        return self._execution
+
+    @property
     def owner_closed(self) -> bool:
         """True only once the owner's close() has returned normally (always True without an owner)."""
         with self._lock:
@@ -688,6 +737,10 @@ class HostedRuntime:
         none); False = not yet (resolutions still running at the deadline, another close() still disposing within
         it, or an earlier owner close failed). Never holds the lock while the owner is closed."""
         deadline = time.monotonic() + max(0.0, DRAIN_TIMEOUT_S if timeout is None else timeout)
+        if self._execution is not None:
+            # 5.8: no new claims; running attempts stop before their next LLM call. Their database work is counted
+            # as operations, so the drain below waits for it and the engines are never disposed under a worker.
+            self._execution.request_stop()
         with self._changed:
             self._closed = True
             while True:
@@ -874,6 +927,8 @@ class RouteAccess:
 PUBLIC_ACCESS, AUTHENTICATED_ACCESS = RouteAccess(PUBLIC), RouteAccess(AUTHENTICATED)
 WORKSPACE_READ = RouteAccess(WORKSPACE, READ)
 WORKSPACE_CONFIGURE = RouteAccess(WORKSPACE, CONFIGURE)
+WORKSPACE_DECIDE = RouteAccess(WORKSPACE, DECIDE)  # 5.7
+WORKSPACE_OPERATE = RouteAccess(WORKSPACE, OPERATE)  # 5.8
 
 
 def _access(value) -> RouteAccess:
@@ -904,6 +959,7 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("POST", r"/contacts", WORKSPACE_CONFIGURE),
     ("PATCH", r"/contacts/owner", WORKSPACE_CONFIGURE),
     ("PATCH", rf"/contacts/{_SEG}", WORKSPACE_CONFIGURE),
+    ("PUT", rf"/contacts/{_SEG}/permission", WORKSPACE_CONFIGURE),
     ("GET", r"/enquiries", WORKSPACE_READ),
     ("GET", rf"/enquiries/{_SEG}/result", WORKSPACE_READ),
     ("GET", rf"/enquiries/{_SEG}/price", WORKSPACE_READ),
@@ -913,6 +969,16 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("GET", r"/settings", WORKSPACE_READ),
     ("GET", r"/alerts", WORKSPACE_READ),
     ("GET", r"/approvals", WORKSPACE_READ),
+    # 5.7 hosted approvals and manual delivery: owner-only (DECIDE), re-validated inside each committing transaction
+    ("GET", rf"/hosted/approvals/{_SEG}/review", WORKSPACE_DECIDE),
+    ("GET", rf"/hosted/approvals/{_SEG}/audit", WORKSPACE_DECIDE),
+    ("POST", rf"/hosted/approvals/{_SEG}/decide", WORKSPACE_DECIDE),
+    ("POST", rf"/hosted/approvals/{_SEG}/whatsapp-link", WORKSPACE_DECIDE),
+    ("POST", rf"/hosted/approvals/{_SEG}/manual-sent", WORKSPACE_DECIDE),
+    # 5.8 durable agent execution: members may run the agent (OPERATE); status reads are pure reads
+    ("POST", r"/hosted/agent/jobs", WORKSPACE_OPERATE),
+    ("GET", rf"/hosted/agent/jobs/{_SEG}", WORKSPACE_READ),
+    ("POST", rf"/hosted/agent/jobs/{_SEG}/cancel", WORKSPACE_OPERATE),
     ("GET", r"/quotes", WORKSPACE_READ),
 ])
 

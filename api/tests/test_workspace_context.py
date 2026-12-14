@@ -1255,11 +1255,11 @@ def test_c8_a_request_scope_holds_no_connection_or_engine_reference_of_its_own(p
 def _route_samples():
     """Every HTTP route the real app serves: its own routes, the docs routes, and the four included routers (FastAPI
     0.165 keeps included routers as _IncludedRouter entries, so they are walked explicitly)."""
-    from api import approvals, auth_routes, contact_routes
+    from api import approvals, auth_routes, contact_routes, hosted_agent_routes, hosted_approval_routes
     from starlette.routing import Route
     routes = list(main.app.routes)
     for router in (whatsapp.router, approvals.router, assisted.router, manual.router, auth_routes.router,
-                   contact_routes.router):
+                   contact_routes.router, hosted_approval_routes.router, hosted_agent_routes.router):
         routes += list(router.routes)
     for r in routes:
         if not isinstance(r, Route):
@@ -1502,16 +1502,30 @@ AUDITED_AUTH = {  # 5.4/5.5 authentication and onboarding
 AUDITED_CONTACTS = {  # 5.6: owner CONFIGURE, no provider or send path
     ("GET", "/contacts"), ("GET", "/contacts/owner"), ("GET", "/contacts/{party_id}"),
     ("POST", "/contacts"), ("PATCH", "/contacts/owner"), ("PATCH", "/contacts/{party_id}"),
+    ("PUT", "/contacts/{party_id}/permission"),  # 5.7: explicit owner-attested recipient permission
+}
+AUDITED_DECIDE = {  # 5.7: owner-only (DECIDE), every write fenced; never sends
+    ("GET", "/hosted/approvals/{approval_id}/review"), ("GET", "/hosted/approvals/{approval_id}/audit"),
+    ("POST", "/hosted/approvals/{approval_id}/decide"), ("POST", "/hosted/approvals/{approval_id}/whatsapp-link"),
+    ("POST", "/hosted/approvals/{approval_id}/manual-sent"),
+}
+AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ for the pure status read)
+    ("POST", "/hosted/agent/jobs"): "operate", ("GET", "/hosted/agent/jobs/{job_id}"): "read",
+    ("POST", "/hosted/agent/jobs/{job_id}/cancel"): "operate",
 }
 
 
 def test_c9_allowlist_is_exactly_the_audited_read_only_set():
     samples = list(_route_samples())
     allowed = {(m, t) for m, _s, t in samples if wc.hosted_route(m, _s) is not None}
-    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH) | AUDITED_CONTACTS
+    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH) | AUDITED_CONTACTS | AUDITED_DECIDE | set(AUDITED_JOBS)
     for m, s, t in samples:  # every audited read route needs READ in a workspace; /health is public
         access = wc.route_access(m, s)
-        if (m, t) in AUDITED_AUTH:
+        if (m, t) in AUDITED_DECIDE:
+            assert access == wc.WORKSPACE_DECIDE, (m, t)
+        elif (m, t) in AUDITED_JOBS:
+            assert access == wc.RouteAccess(wc.WORKSPACE, AUDITED_JOBS[(m, t)]), (m, t)
+        elif (m, t) in AUDITED_AUTH:
             assert access.kind == AUDITED_AUTH[(m, t)] and access.capability is None, (m, t)
         elif (m, t) in AUDITED_CONTACTS:
             assert access == wc.WORKSPACE_CONFIGURE, (m, t)
@@ -1614,9 +1628,9 @@ class FakeInspector:
 
 def _complete_tables():
     from sqlalchemy import CheckConstraint
-    from api.store_sql import metadata
+    from api.store_sql import workspace_tables  # 5.7: a complete HOSTED workspace includes the hosted tables
     return {name: ([c.name for c in t.columns], [c.name for c in t.constraints if isinstance(c, CheckConstraint)])
-            for name, t in metadata.tables.items()}
+            for name, t in workspace_tables().items()}
 
 
 def _layout(case):

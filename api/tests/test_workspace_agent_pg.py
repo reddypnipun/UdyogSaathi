@@ -520,8 +520,10 @@ def test_ag_production_agent_and_approval_entry_points_stay_disabled_in_hosted_m
                          ("POST", "/approvals/appr_1/manual-sent"), ("POST", "/simulate/message"),
                          ("POST", "/enquiries"), ("POST", "/webhook/whatsapp")):
         assert wc.hosted_route(method, path) is None, path  # 403 before any route code runs
-    with pytest.raises(wc.WorkspaceContextMissing):  # no hosted scope: never the local store
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as refused:  # 5.7: the legacy decision refuses in hosted mode before any store
         approvals.decide("appr_1", True, "owner")
+    assert refused.value.status_code == 403
     with pytest.raises(wc.HostedModeUnavailable):
         wc.refuse_hosted_startup()
     with pytest.raises(wc.HostedModeUnavailable):

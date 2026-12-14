@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from pydantic import BaseModel
-from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Column, Date, Integer, MetaData, Table, Text,
+from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, Column, Date, Integer, MetaData, String, Table, Text,
                         UniqueConstraint, create_engine, event, inspect, not_, select, update)
 from sqlalchemy.dialects import postgresql as pg
 from sqlalchemy.dialects import sqlite as sqlite_d
@@ -297,6 +297,61 @@ approval_deliveries = Table(  # T3.4. A new table (create_all adds it); approval
     Column("delivery_updated_at", TS, nullable=False),
 )
 
+# Batch 5.7: HOSTED-ONLY workspace tables (workspace schema version 2). They live in their own MetaData so a legacy
+# single-database SqlStore (local mode) never creates, inspects or depends on them: its create_all, check_schema and
+# table set are exactly as before. Workspace provisioning, verification and the v1 -> v2 migration use
+# WORKSPACE_TABLES (both sets). Existing party, approval and run rows are never altered by them.
+hosted_metadata = MetaData()
+MANUAL_STATES = ("awaiting_manual_send", "owner_confirmed_sent", "invalidated")
+hosted_contact_permissions = Table(
+    "hosted_contact_permissions", hosted_metadata,
+    Column("party_id", Text, primary_key=True),
+    Column("phone", Text, nullable=False),  # the canonical WhatsApp id the owner attested (or "" when withdrawn)
+    Column("contact_revision", String(64), nullable=False),  # the contact revision the attestation was made for
+    Column("attested_by", Text, nullable=False),
+    Column("attested_at", TS, nullable=False),
+    Column("active", Boolean, nullable=False),
+    Column("generation", INT, nullable=False),  # +1 on every attestation or withdrawal
+    CheckConstraint("generation >= 1", name="ck_hosted_permissions_generation"),
+    CheckConstraint("active = false OR length(phone) > 0", name="ck_hosted_permissions_phone"),
+)
+hosted_approval_bindings = Table(
+    "hosted_approval_bindings", hosted_metadata,
+    Column("approval_id", Text, primary_key=True),  # ONE authorization per approval, ever (no duplicate)
+    Column("review_revision", String(64), nullable=False),
+    Column("action", Text, nullable=False),
+    Column("party_id", Text, nullable=False),
+    Column("phone", Text, nullable=False),
+    Column("contact_revision", String(64), nullable=False),
+    Column("permission_generation", INT, nullable=False),
+    Column("preview_text", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("decided_by", Text, nullable=False),
+    Column("decided_at", TS, nullable=False),
+    Column("opened_at", TS),
+    Column("confirmed_at", TS),
+    CheckConstraint("status IN ('awaiting_manual_send', 'owner_confirmed_sent', 'invalidated')",
+                    name="ck_hosted_bindings_status"),
+    CheckConstraint("(status = 'owner_confirmed_sent') = (confirmed_at IS NOT NULL)",
+                    name="ck_hosted_bindings_confirmed"),
+    CheckConstraint("confirmed_at IS NULL OR opened_at IS NOT NULL", name="ck_hosted_bindings_opened"),
+)
+hosted_audit = Table(  # append-only by the application (never updated or deleted by any code path)
+    "hosted_audit", hosted_metadata,
+    Column("seq", SEQ_TYPE, primary_key=True, autoincrement=True),
+    Column("at", TS, nullable=False),
+    Column("actor", Text, nullable=False),  # the user id that performed it (never a name or phone)
+    Column("event", Text, nullable=False),
+    Column("subject", Text, nullable=False),  # approval or party id
+    Column("detail", JSON, nullable=False),  # non-secret facts: revisions, generations, masked phone suffix
+)
+HOSTED_TABLES = tuple(hosted_metadata.tables)
+
+
+def workspace_tables() -> dict:
+    """Every table of a HOSTED workspace schema (legacy store tables + hosted-only tables)."""
+    return {**metadata.tables, **hosted_metadata.tables}
+
 memory_notes = Table(
     "memory_notes", metadata, _seq(),
     Column("id", Text, nullable=False, index=True),  # not unique: InMemoryStore appends notes as given
@@ -451,7 +506,7 @@ RUNTIME_ENGINE, ADMIN_ENGINE = "runtime", "admin"
 # Batch 5.5: the HOSTED workspace schema version (the layout of `metadata` above, as provisioned by
 # api.workspace_lifecycle). The authoritative version is the control-plane directory row; this key in the workspace's
 # own `meta` table is a cross-check written in the same transaction. Legacy single-database stores never write it.
-WORKSPACE_SCHEMA_VERSION = 1
+WORKSPACE_SCHEMA_VERSION = 2
 SCHEMA_VERSION_META_KEY = "udyog.workspace_schema_version"
 
 
@@ -532,7 +587,9 @@ def check_schema(engine, schema: Optional[str] = None) -> None:
     insp = inspect(engine)
     existing = set(insp.get_table_names(schema=schema))
     problems = []
-    for name, table in metadata.tables.items():
+    # Legacy (schema=None): exactly the legacy tables, as before. A workspace schema: also the 5.7 hosted tables.
+    tables = metadata.tables if schema is None else workspace_tables()
+    for name, table in tables.items():
         if name not in existing:
             continue
         have = {c["name"] for c in insp.get_columns(name, schema=schema)}
@@ -644,8 +701,11 @@ class SqlStore:
 
     def _initialise_in(self, c: Connection) -> None:
         """create_all + the counter row, on the caller's (workspace-mapped) connection. create_all adds only missing
-        tables; an incompatible existing layout must already have been refused with check_schema."""
+        tables; an incompatible existing layout must already have been refused with check_schema. A workspace store
+        (provisioning) also creates the hosted-only tables; a legacy store never does."""
         metadata.create_all(c)
+        if self.workspace is not None:
+            hosted_metadata.create_all(c)
         self._init_counter_in(c)
 
     def _upsert(self, c: Connection, table: Table, values: dict[str, Any], key: str) -> None:

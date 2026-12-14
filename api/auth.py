@@ -590,7 +590,7 @@ def new_user_id() -> str:
 # ---------------------------------------------------------------- hosted runtime assembly
 def build_hosted_runtime(open_engines: Callable[[], object], *, origins: OriginPolicy,
                          hasher: Optional[CredentialHasher] = None, clock: Callable[[], datetime] = utc_now,
-                         registration=None):
+                         registration=None, execution=None, llm_factory=None):
     """open_engines() -> an api.control_plane.HostedEngines (the composite owner: runtime + admin + control). Then,
     before anything can serve: the control schema version is verified (read-only, no DDL), the control role's EXACT
     effective privileges and the workspace runtime role's exclusion from the control schema are verified, and an
@@ -600,7 +600,11 @@ def build_hosted_runtime(open_engines: Callable[[], object], *, origins: OriginP
 
     5.5: the resolver is version-strict (directory version = this code's, schema stamp checked, cache keyed by the
     directory generation). registration: an api.workspace_lifecycle.RegistrationPolicy, or None (= disabled, the
-    default). An enabled policy additionally requires verify_provisioning_boundary on the admin role."""
+    default). An enabled policy additionally requires verify_provisioning_boundary on the admin role.
+
+    5.8: execution: an api.hosted_execution.ExecutionPolicy, or None (= hosted agent execution disabled, the default);
+    llm_factory: the provider factory the workers call (required with a policy). Workers are NOT started here
+    (HostedExecution.start, by the deployment); HostedRuntime.close() stops them before disposing anything."""
     from api.control_plane import (ControlPlaneDirectory, HostedEngines, verify_control_privileges,
                                    verify_control_schema)
     from api.workspace_context import HostedRuntime, SqlStoreResolver
@@ -609,6 +613,9 @@ def build_hosted_runtime(open_engines: Callable[[], object], *, origins: OriginP
         raise ValueError(f"hosted mode needs the exact public origin(s) in {OriginPolicy.ENV}")
     if registration is not None and not isinstance(registration, RegistrationPolicy):
         raise TypeError("registration must be a RegistrationPolicy (or None)")
+    from api.hosted_execution import ExecutionPolicy, build_execution
+    if execution is not None and (not isinstance(execution, ExecutionPolicy) or not callable(llm_factory)):
+        raise TypeError("execution must be an ExecutionPolicy with an llm_factory (or None)")
     engines = open_engines()
     try:
         if not isinstance(engines, HostedEngines):
@@ -619,9 +626,12 @@ def build_hosted_runtime(open_engines: Callable[[], object], *, origins: OriginP
         auth = SessionAuth(control, origins=origins, hasher=hasher, clock=clock)
         onboarding = (build_registration(engines, policy=registration, hasher=auth.hasher, clock=clock)
                       if registration is not None else None)
-        return HostedRuntime(membership=auth, directory=ControlPlaneDirectory(control),
-                             stores=SqlStoreResolver(engines.runtime, require_version=True), owner=engines,
-                             authenticator=auth, onboarding=onboarding)
+        directory = ControlPlaneDirectory(control)
+        stores = SqlStoreResolver(engines.runtime, require_version=True)
+        jobs = (build_execution(engines, execution, directory=directory, stores=stores, llm_factory=llm_factory,
+                                clock=clock) if execution is not None else None)
+        return HostedRuntime(membership=auth, directory=directory, stores=stores, owner=engines,
+                             authenticator=auth, onboarding=onboarding, execution=jobs)
     except BaseException:
         engines.close()
         raise

@@ -31,7 +31,8 @@ import api.control_plane as cp
 import api.workspace_context as wc
 import api.workspace_lifecycle as wl
 import api.workspace_storage as wsg
-from api.store_sql import SCHEMA_VERSION_META_KEY, SqlStore, WorkspaceSchema, meta, metadata as store_metadata
+from api.store_sql import (SCHEMA_VERSION_META_KEY, SqlStore, WorkspaceSchema, meta, metadata as store_metadata,
+                           workspace_tables)
 from api.tests import auth_pg_env as ae
 from api.tests import legacy_pg_env as lg
 from api.tests import rt_env as rt
@@ -42,7 +43,8 @@ pytestmark = pytest.mark.skipif(not ae.requested(), reason="opt-in: needs TEST_A
 ORIGIN = "https://app.example.test"
 PW = "correct horse battery staple"
 _N = count(1)
-STORE_TABLES = sorted(t.split(".")[-1] for t in store_metadata.tables)
+V = wl.WORKSPACE_SCHEMA_VERSION  # the current workspace layout (5.7: 2); fixture steps start here
+STORE_TABLES = sorted(t.split(".")[-1] for t in workspace_tables())  # 5.7: a provisioned workspace has both sets
 POLICY = wl.RegistrationPolicy(kinds=frozenset({"business", "trial"}), capacity=wl.Capacity(500, 500, 500),
                                throttle=wl.RegistrationThrottle(reg_addr_limit=500, reg_all_limit=5000),
                                max_concurrent=8)
@@ -185,7 +187,7 @@ def test_l1_a_business_workspace_is_complete_clean_stamped_granted_and_owned(env
     adopt_all(env)
     row = directory(env, done.workspace_id)
     assert (row.kind, row.state, row.schema_version, row.generation, row.verification, row.owner_phone) == \
-        ("business", "active", 1, 1, "mock_verified", "")
+        ("business", "active", V, 1, "mock_verified", "")
     assert wl.WORKSPACE_ID_RE.fullmatch(done.workspace_id) and WorkspaceSchema(row.schema_name)
     with env.admin.connect() as c:
         owner = c.execute(text("SELECT pg_get_userbyid(nspowner)::text FROM pg_namespace WHERE nspname = :s"),
@@ -200,7 +202,7 @@ def test_l1_a_business_workspace_is_complete_clean_stamped_granted_and_owned(env
     assert owner == ae.OWNER and tables == STORE_TABLES and privs == [True, True, True, False, False]
     assert [m.role for m in member] == ["owner"]
     assert in_workspace(env, row.schema_name, "SELECT value FROM {s}.meta WHERE key = 'udyog.workspace_schema_version'") \
-        == [("1",)]
+        == [(str(V),)]
     for t in ("parties", "rates", "freight_rates", "enquiries", "approvals", "price_history"):
         assert in_workspace(env, row.schema_name, "SELECT count(*) FROM {s}." + t) == [(0,)], t  # clean
 
@@ -497,26 +499,28 @@ def test_v1_a_fixture_migration_is_ordered_transactional_and_preserves_data(env)
     wid, schema = done.workspace_id, directory(env, done.workspace_id).schema_name
     parties_before = in_workspace(env, schema, "SELECT id, name FROM {s}.parties ORDER BY id")
     with pytest.raises(wl.MigrationRefused):  # an offline step needs a suspended workspace
-        wl.migrate_workspace(env.owner, wid, registry=(_fixture_step(1),), target=2)
+        wl.migrate_workspace(env.owner, wid, registry=(_fixture_step(V),), target=V + 1)
     adm.suspend_workspace(wid)
     gen = directory(env, wid).generation
     with pytest.raises(RuntimeError):  # a failing step: nothing changed at all
-        wl.migrate_workspace(env.owner, wid, registry=(_fixture_step(1), _fixture_step(2, fail=True)), target=3)
+        wl.migrate_workspace(env.owner, wid, registry=(_fixture_step(V), _fixture_step(V + 1, fail=True)),
+                             target=V + 2)
     row = directory(env, wid)
-    assert (row.schema_version, row.generation) == (1, gen) and _stamp(env, schema) == [("1",)]
+    assert (row.schema_version, row.generation) == (V, gen) and _stamp(env, schema) == [(str(V),)]
     assert in_workspace(env, schema, "SELECT count(*) FROM {s}.meta WHERE key LIKE 'fixture.%'") == [(0,)]
-    reg = (_fixture_step(2), _fixture_step(1))
-    out = poc.bounded_race(2, lambda i: wl.migrate_workspace(env.owner, wid, registry=reg, target=3), timeout=120)
+    reg = (_fixture_step(V + 1), _fixture_step(V))
+    out = poc.bounded_race(2, lambda i: wl.migrate_workspace(env.owner, wid, registry=reg, target=V + 2),
+                           timeout=120)
     assert sorted(out) == [0, 2]  # concurrent migrations serialise on the directory row: one applies, one is current
     row = directory(env, wid)
-    assert (row.schema_version, row.generation) == (3, gen + 1) and _stamp(env, schema) == [("3",)]
+    assert (row.schema_version, row.generation) == (V + 2, gen + 1) and _stamp(env, schema) == [(str(V + 2),)]
     assert in_workspace(env, schema, "SELECT key FROM {s}.meta WHERE key LIKE 'fixture.%' ORDER BY key") == \
-        [("fixture.step.1",), ("fixture.step.2",)]
+        [(f"fixture.step.{V}",), (f"fixture.step.{V + 1}",)]
     assert in_workspace(env, schema, "SELECT id, name FROM {s}.parties ORDER BY id") == parties_before
     with pytest.raises(wl.MigrationRefused):  # newer than this code: refused, never "downgraded"
         wl.migrate_workspace(env.owner, wid)
     resolver = wc.SqlStoreResolver(env.engine("runtime"), require_version=True)
-    with pytest.raises(wc.WorkspaceUnavailable):  # this code (version 1) never serves a version-3 workspace
+    with pytest.raises(wc.WorkspaceUnavailable):  # this code (version V) never serves a version V+2 workspace
         resolver.store_for(cp.ControlPlane(env.engine("control")).workspace_record(wid))
     adm.retire_workspace(wid)  # keep later tests' trial counts honest
 
@@ -530,7 +534,7 @@ def test_v2_a_damaged_stamp_is_refused_by_migration_and_by_the_resolver(env):
     with env.admin.connect() as c, c.begin():
         c.execute(text(f"UPDATE {q}.meta SET value = '7' WHERE key = :k"), {"k": SCHEMA_VERSION_META_KEY})
     with pytest.raises(wl.MigrationRefused):
-        wl.migrate_workspace(env.owner, done.workspace_id, registry=(_fixture_step(1, online=True),), target=2)
+        wl.migrate_workspace(env.owner, done.workspace_id, registry=(_fixture_step(V, online=True),), target=V + 1)
     resolver = wc.SqlStoreResolver(env.engine("runtime"), require_version=True)
     with pytest.raises(wc.WorkspaceUnavailable):
         resolver.store_for(cp.ControlPlane(env.engine("control")).workspace_record(done.workspace_id))
@@ -579,7 +583,7 @@ def test_v4_the_bridge_adopts_only_complete_schemas_and_stamps_them_in_the_same_
         c.execute(text(f"ALTER TABLE {q}.rates_moved RENAME TO rates"))
     wid = "wsBridge" + str(next(_N))
     adm.register_workspace(wid, ws, kind="business")
-    assert _stamp(env, ws.name) == [("1",)] and directory(env, wid).schema_version == 1
+    assert _stamp(env, ws.name) == [("2",)] and directory(env, wid).schema_version == 2
 
 
 # ================================================================ ZZ

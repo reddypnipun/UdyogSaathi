@@ -47,7 +47,7 @@ from sqlalchemy.engine import URL, Engine
 
 import api.control_plane as cp
 import api.workspace_storage as wsg
-from api.store_sql import WorkspaceSchema, metadata as store_metadata
+from api.store_sql import WorkspaceSchema, workspace_tables
 from api.tests import rt_env as rt
 from api.tests import workspace_poc as poc
 
@@ -371,7 +371,7 @@ def check_fresh_and_roles(admin: Engine) -> None:
 
 # ---------------------------------------------------------------- tracked schemas
 CONTROL_RELATIONS = frozenset(cp.CONTROL_TABLES)
-WORKSPACE_RELATIONS = frozenset(t.split(".")[-1] for t in store_metadata.tables)
+WORKSPACE_RELATIONS = frozenset(t.split(".")[-1] for t in workspace_tables())  # 5.7: + hosted-only tables
 SCHEMA_FACTS_SQL = text("""
 SELECT pg_get_userbyid(n.nspowner)::text AS owner, obj_description(n.oid, 'pg_namespace') AS marker,
        coalesce((SELECT array_agg(c.relname::text ORDER BY c.relname) FROM pg_class c

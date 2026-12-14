@@ -130,7 +130,9 @@ def list_page(store, *, offset: int, limit: int) -> list[Party]:
     return [Party.model_validate({k: row._mapping[k] for k in Party.model_fields}) for row in rows]
 
 
-def replace(store, party_id: str, expected_revision: str, changes: dict) -> Party:
+def replace(store, party_id: str, expected_revision: str, changes: dict, *, actor: str = "contact_edit") -> Party:
+    """Compare-and-swap edit. 5.7: in the SAME transaction, a real change ends the contact's recipient permission and
+    every awaiting manual-delivery authorization to it (api.hosted_approvals.contact_changed)."""
     s = _hosted_store(store)
     if not isinstance(party_id, str) or not PARTY_ID_RE.fullmatch(party_id):
         raise ContactMissing("contact not found")
@@ -142,7 +144,10 @@ def replace(store, party_id: str, expected_revision: str, changes: dict) -> Part
         if revision(current) != expected_revision:
             raise ContactConflict("contact changed; reload before updating")
         conn.execute(update(parties).where(parties.c.id == party_id).values(**changes))
-    return current.model_copy(update=changes)
+        after = current.model_copy(update=changes)
+        from api import hosted_approvals  # late: hosted_approvals imports this module
+        hosted_approvals.contact_changed(conn, party_id, expected_revision, revision(after), actor)
+    return after
 
 
 @dataclass(frozen=True)
@@ -163,12 +168,19 @@ def resolve_contact_address(scope: wc.WorkspaceScope, party_id: str) -> ContactA
     if not isinstance(party_id, str) or not PARTY_ID_RE.fullmatch(party_id):
         raise ContactMissing("contact not available")
     party = scope.store.get_party(party_id)
-    if party is None or party.type not in CONTACT_TYPES or not party.phone:
+    if party is None:
+        raise ContactMissing("contact not available")
+    return validated_address(scope.workspace_id, scope.kind, scope.config.owner_phone, party)
+
+
+def validated_address(workspace_id: str, kind: str, owner_phone: str, party: Party) -> ContactAddress:
+    """Shared 5.6 syntax and trial boundary; 5.7 additionally requires durable owner attestation."""
+    if kind != "business" or party.type not in CONTACT_TYPES or not party.phone:
         raise ContactMissing("contact not available")
     try:
         number = parse_whatsapp_id(party.phone)
     except PhoneError:
         raise ContactMissing("contact not available") from None
-    if party.phone == scope.config.owner_phone:
+    if party.phone == owner_phone:
         raise ContactMissing("contact not available")
-    return ContactAddress(scope.workspace_id, party.id, number.whatsapp_id)
+    return ContactAddress(workspace_id, party.id, number.whatsapp_id)

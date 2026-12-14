@@ -39,9 +39,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterator, Optional
 
-from sqlalchemy import (BigInteger, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, MetaData,
+from sqlalchemy import (BigInteger, Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, MetaData,
                         PrimaryKeyConstraint, String, Table, UniqueConstraint, and_, delete, func, inspect as sa_inspect,
-                        insert, or_, select, text, update)
+                        Text, insert, or_, select, text, update)
 from sqlalchemy.engine import URL, Connection, Engine
 
 from api.store_sql import (ADMIN_ENGINE, RUNTIME_ENGINE, SCHEMA_VERSION_META_KEY, WORKSPACE_SCHEMA_VERSION,
@@ -57,7 +57,7 @@ CONTROL_SCHEMA = "udyog_control"
 # "2" (Batch 5.5): workspace schema version, lifecycle generation, business profile and mock verification, workspace
 # activity, registration throttle kinds. Version "1" (the 5.4 checkpoint) was never released: it is refused, and no
 # upgrade path is manufactured for it.
-CONTROL_SCHEMA_VERSION = "2"
+CONTROL_SCHEMA_VERSION = "3"  # 5.8: + agent_jobs, quota_budgets (upgraded from "2" by apply_control_migrations)
 CONTROL_ENGINE = "control"
 VERSION_KEY = "schema_version"
 # pg_advisory_xact_lock key for control-plane migrations ("udctl" + version family); transaction-scoped only.
@@ -255,8 +255,72 @@ workspace_activity = Table(
     PrimaryKeyConstraint("workspace_id", name="pk_workspace_activity"),
 )
 
+# 5.8: durable hosted agent execution. One row per admitted job; a claim increments fencing_token, and every workspace
+# write of the job's worker is fenced on (token, running, unexpired lease, not cancelled) under a share lock of this row
+# (api.hosted_execution). Terminal rows hold no reservation (settled) and no lease.
+JOB_STATES = ("queued", "running", "succeeded", "failed", "cancelled", "interrupted")
+JOB_TERMINAL = ("succeeded", "failed", "cancelled", "interrupted")
+agent_jobs = Table(
+    "agent_jobs", control_metadata,
+    Column("job_id", String(28), nullable=False),
+    Column("workspace_id", String(64), ForeignKey(f"{CONTROL_SCHEMA}.workspaces.workspace_id", ondelete="RESTRICT",
+                                                  name="fk_agent_jobs_workspace"), nullable=False),
+    Column("initiated_by", String(36), ForeignKey(f"{CONTROL_SCHEMA}.users.user_id", ondelete="RESTRICT",
+                                                  name="fk_agent_jobs_user"), nullable=False),
+    Column("idempotency_key", String(64), nullable=False),
+    Column("request_digest", String(64), nullable=False),
+    Column("kind", String(32), nullable=False),
+    Column("payload", Text, nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("max_attempts", Integer, nullable=False),
+    Column("fencing_token", BigInteger, nullable=False),
+    Column("lease_owner", String(64), nullable=True),
+    Column("lease_expires_at", TS, nullable=True),
+    Column("cancel_requested", Boolean, nullable=False),
+    Column("effects_started", Boolean, nullable=False),
+    Column("quota_period", String(10), nullable=False),
+    Column("quota_reserved", Integer, nullable=False),
+    Column("quota_used", Integer, nullable=False),
+    Column("result_run_id", String(64), nullable=True),
+    Column("error", String(64), nullable=True),
+    Column("created_at", TS, nullable=False),
+    Column("updated_at", TS, nullable=False),
+    Column("finished_at", TS, nullable=True),
+    PrimaryKeyConstraint("job_id", name="pk_agent_jobs"),
+    UniqueConstraint("workspace_id", "idempotency_key", name="uq_agent_jobs_idempotency"),
+    CheckConstraint(_in("state", JOB_STATES), name="ck_agent_jobs_state"),
+    CheckConstraint("attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts", name="ck_agent_jobs_attempts"),
+    CheckConstraint("fencing_token >= 0 AND quota_reserved >= 0 AND quota_used >= 0", name="ck_agent_jobs_counters"),
+    CheckConstraint("(state = 'running') = (lease_owner IS NOT NULL AND lease_expires_at IS NOT NULL)",
+                    name="ck_agent_jobs_lease"),
+    CheckConstraint(f"({_in('state', JOB_TERMINAL)}) = (finished_at IS NOT NULL)", name="ck_agent_jobs_finished"),
+    CheckConstraint(f"NOT ({_in('state', JOB_TERMINAL)}) OR quota_reserved = 0", name="ck_agent_jobs_settled"),
+    CheckConstraint("length(payload) <= 8000", name="ck_agent_jobs_payload_length"),
+    Index("ix_agent_jobs_state", "state", "created_at"),
+    Index("ix_agent_jobs_workspace", "workspace_id", "state"),
+)
+
+# 5.8: durable quota accounting, one row per (scope, UTC day): scope = a workspace id, or GLOBAL_QUOTA_SCOPE for the
+# provider budget (admission limit = budget minus the configured reserve). The CHECK is the hard limit: no code path,
+# however concurrent, can commit reserved + used above the limit.
+quota_budgets = Table(
+    "quota_budgets", control_metadata,
+    Column("scope", String(64), nullable=False),
+    Column("period", String(10), nullable=False),
+    Column("limit_units", BigInteger, nullable=False),
+    Column("reserved_units", BigInteger, nullable=False),
+    Column("used_units", BigInteger, nullable=False),
+    Column("updated_at", TS, nullable=False),
+    PrimaryKeyConstraint("scope", "period", name="pk_quota_budgets"),
+    CheckConstraint("limit_units >= 0 AND reserved_units >= 0 AND used_units >= 0", name="ck_quota_budgets_counters"),
+    CheckConstraint("reserved_units + used_units <= limit_units", name="ck_quota_budgets_limit"),
+)
+GLOBAL_QUOTA_SCOPE = "*global*"  # never a workspace id (they are [A-Za-z0-9_-] only)
+
 CONTROL_TABLES = ("control_meta", "workspaces", "users", "memberships", "sessions", "login_throttle",
-                  "workspace_activity")
+                  "workspace_activity", "agent_jobs", "quota_budgets")
+CONTROL_V2_TABLES = CONTROL_TABLES[:7]  # the 5.5/5.6 layout (control schema version 2)
 assert tuple(control_metadata.tables) == tuple(f"{CONTROL_SCHEMA}.{t}" for t in CONTROL_TABLES)
 
 # EXACT effective privileges of the control-plane runtime role (anything more or less is a problem). Table-level;
@@ -270,6 +334,8 @@ CONTROL_GRANTS = {
     "sessions": ("SELECT", "INSERT", "UPDATE"),
     "login_throttle": ("SELECT", "INSERT", "UPDATE"),
     "workspace_activity": ("SELECT", "UPDATE"),  # 5.5: the activity touch only (rows are inserted by provisioning)
+    "agent_jobs": ("SELECT", "INSERT", "UPDATE"),  # 5.8: admission, claims, leases, settlement (never DELETE)
+    "quota_budgets": ("SELECT", "INSERT", "UPDATE"),  # 5.8: reservation and settlement (never DELETE)
 }
 ACTIVITY_TOUCH_INTERVAL = timedelta(hours=1)
 CONTROL_USER_UPDATE_COLUMNS = ("password_hash", "last_login_at", "updated_at")
@@ -395,13 +461,18 @@ def _upsert_absent(conn: Connection, table: Table, values: dict, key: tuple):
 # ---------------------------------------------------------------- migrations
 @dataclass(frozen=True)
 class MigrationPlan:
-    action: str  # "create" | "current"
+    action: str  # "create" | "current" | "upgrade"
     reason: str = ""
 
 
+# Released control layouts with an upgrade step to the next version: the tables each step ADDS (nothing is altered).
+CONTROL_UPGRADES = {"2": ("3", ("agent_jobs", "quota_budgets"))}
+
+
 def plan_control_migration(schema_exists: bool, tables: set, version: Optional[str]) -> MigrationPlan:
-    """Pure decision. Only two outcomes proceed: no schema at all (create version CONTROL_SCHEMA_VERSION) or exactly
-    the current version with every table present. Everything else is refused, never repaired or adopted."""
+    """Pure decision. Three outcomes proceed: no schema at all (create version CONTROL_SCHEMA_VERSION), exactly the
+    current version with every table present, or exactly a released earlier version with exactly ITS tables
+    ("upgrade": add the next version's tables). Everything else is refused, never repaired or adopted."""
     expected = set(CONTROL_TABLES)
     if not schema_exists:
         return MigrationPlan("create")
@@ -409,15 +480,19 @@ def plan_control_migration(schema_exists: bool, tables: set, version: Optional[s
         raise ControlSchemaMismatch("refused: an unexpected existing control schema (no tables) is never adopted")
     if tables - expected:
         raise ControlSchemaMismatch("refused: the control schema contains unexpected tables")
-    if tables != expected:
-        raise ControlSchemaMismatch("refused: the control schema is partially initialised")
     if version is None:
         raise ControlSchemaMismatch("refused: the control schema has no version record")
     if version == "1":
         raise ControlSchemaMismatch("refused: control schema version 1 (the unreleased 5.4 checkpoint) has no upgrade "
                                     "path; create a new control schema")
+    if version in CONTROL_UPGRADES:
+        if tables != set(CONTROL_V2_TABLES):
+            raise ControlSchemaMismatch("refused: the control schema's tables do not match its recorded version")
+        return MigrationPlan("upgrade", f"{version} -> {CONTROL_UPGRADES[version][0]}")
     if version != CONTROL_SCHEMA_VERSION:
         raise ControlSchemaMismatch("refused: the control schema version is unknown or newer than this code")
+    if tables != expected:
+        raise ControlSchemaMismatch("refused: the control schema is partially initialised")
     return MigrationPlan("current")
 
 
@@ -435,10 +510,10 @@ def _inspect_control(conn: Connection) -> tuple[bool, set, Optional[str]]:
     return exists, tables, version
 
 
-def _check_columns(conn: Connection) -> None:
+def _check_columns(conn: Connection, names: tuple = CONTROL_TABLES) -> None:
     """Every table has exactly the expected column names (types and constraints are this version's own DDL)."""
     insp = sa_inspect(conn)
-    for name in CONTROL_TABLES:
+    for name in names:
         have = {c["name"] for c in insp.get_columns(name, schema=CONTROL_SCHEMA)}
         if have != set(control_metadata.tables[f"{CONTROL_SCHEMA}.{name}"].columns.keys()):
             raise ControlSchemaMismatch("refused: a control table's columns differ from this version")
@@ -447,10 +522,19 @@ def _check_columns(conn: Connection) -> None:
 def _migrate_in(conn: Connection, now: datetime) -> str:
     """Inspect, decide, and (for "create") build everything inside the caller's transaction."""
     _require_untranslated(conn)
-    plan = plan_control_migration(*_inspect_control(conn))
+    found = _inspect_control(conn)
+    plan = plan_control_migration(*found)
     if plan.action == "current":
         _check_columns(conn)
         return "current"
+    if plan.action == "upgrade":
+        _check_columns(conn, CONTROL_V2_TABLES)  # the recorded layout exactly, before anything is added
+        target, added = CONTROL_UPGRADES[found[2]]
+        for name in added:
+            control_metadata.tables[f"{CONTROL_SCHEMA}.{name}"].create(conn, checkfirst=False)
+        conn.execute(update(control_meta).where(control_meta.c.key == VERSION_KEY).values(value=target))
+        _check_columns(conn)
+        return "upgraded"
     if conn.dialect.name == "postgresql":
         conn.execute(text(f"CREATE SCHEMA {quote_identifier(conn, CONTROL_SCHEMA)}"))
         conn.execute(text(f"REVOKE ALL ON SCHEMA {quote_identifier(conn, CONTROL_SCHEMA)} FROM PUBLIC"))
@@ -483,6 +567,8 @@ def verify_control_schema(engine: Engine) -> None:
         with _transaction(engine) as conn:
             _require_untranslated(conn)
             plan = plan_control_migration(*_inspect_control(conn))
+            if plan.action == "upgrade":
+                raise ControlSchemaMismatch("refused: the control schema needs the operator upgrade (migrate)")
             if plan.action != "current":
                 raise ControlSchemaMismatch("refused: the control schema does not exist")
             _check_columns(conn)
@@ -1087,9 +1173,13 @@ class ControlAdmin:
                                                     created_at=now))
 
     def remove_membership(self, username: str, workspace_id: str) -> None:
-        """Takes effect on the user's next request (membership is re-checked on every request)."""
+        """Takes effect on the user's next request (membership is re-checked on every request). 5.7: the workspace row
+        is locked FOR UPDATE first, so a removal never commits inside a consequential write's authorization fence
+        (api.consequential: it holds that row FOR SHARE until the write commits)."""
         with _transaction(self._engine) as conn:
             u = self._user(conn, username)
+            conn.execute(select(workspaces.c.workspace_id).where(workspaces.c.workspace_id == workspace_id)
+                         .with_for_update())
             n = conn.execute(delete(memberships).where(and_(memberships.c.user_id == u.user_id,
                                                             memberships.c.workspace_id == workspace_id))).rowcount
             if n != 1:

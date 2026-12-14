@@ -53,9 +53,9 @@ authorized workspace's stored party, refuses missing or malformed phones, owner-
 returns a canonical number with `identity_verified=False` and `consent_recorded=False`. It neither authorizes nor
 sends a message. A syntactically valid phone is not proof of ownership, consent or WhatsApp availability.
 
-5.7 must add explicit consent and approval-bound recipient checks, bind the exact recipient at the approval decision,
-and retain the hosted trial outbound refusal. Membership and workspace state are checked when the request scope opens;
-owner-phone updates also require the workspace to remain active when the row is updated. Contact party updates are
-serialized by row lock and a revision comparison. A concurrently removed membership is **not** fenced at commit:
-5.7/5.8 must add a durable authorization fence before opening any consequential delivery workflow. Contact counts and
-worker execution quotas belong to 5.8. Hosted activation remains disabled.
+5.7 (see `docs/HOSTED_APPROVALS.md`) adds the explicit owner attestation (`PUT /contacts/{id}/permission`) and binds
+the exact recipient, number and contact revision at the approval decision. Trials still refuse. Any real edit of a
+contact (`PATCH /contacts/{id}`) now also ends that contact's recipient permission and every awaiting manual-delivery
+authorization to it, in the edit's own transaction; the owner must attest again. Contact party updates are serialized
+by row lock and a revision comparison. A plain contact edit is not itself fenced against a concurrent membership
+removal (it is not consequential: it authorizes nothing). The permission and every delivery step are fenced.Hosted activation remains disabled.

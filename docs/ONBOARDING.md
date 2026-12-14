@@ -1,6 +1,6 @@
 # Workspace onboarding, lifecycle and migrations (Batch 5.5)
 
-Owner: Tarang. Code: `api/workspace_lifecycle.py`, `api/control_plane.py` (control schema version 2),
+Owner: Tarang. Code: `api/workspace_lifecycle.py`, `api/control_plane.py` (control schema version 2; 5.8 upgrades it to 3, see `docs/HOSTED_APPROVALS.md`),
 `api/auth_routes.py` (two onboarding routes), `api/auth_admin.py` (operator commands).
 Hosted mode is still **disabled** (`HOSTED_ACTIVATION_ENABLED = False`). Everything here was accepted on a
 **disposable local** PostgreSQL 16 + PgBouncer 1.26.1 environment only.
@@ -130,13 +130,13 @@ Provider quotas and the operating reserve belong to 5.8.
 
 ## Workspace-schema versions and migrations
 
-- `WORKSPACE_SCHEMA_VERSION = 1`. The directory row is authoritative, and the schema's own stamp is a cross-check written in the same transaction.
+- `WORKSPACE_SCHEMA_VERSION = 2` since 5.7 (version 1 is the 5.5 layout). The directory row is authoritative, and the schema's own stamp is a cross-check written in the same transaction.
 - The hosted resolver is strict. It refuses a record whose version differs from the code's. It also refuses a missing or different stamp.
 - Its verification cache is keyed by `(schema, version, generation)`, so a lifecycle change or a migration forces re-verification in every process.
 - **Known limitation:** damage made *outside* the lifecycle operations (no generation change) is caught only by the failing statement.
-- Migration row locks and generation changes do not drain existing requests or agent workers. Before releasing any
-  destructive or incompatible migration, 5.8 must add worker fencing and 5.10 must establish request draining; keep
-  such a step out of `WORKSPACE_MIGRATIONS` until then.
+- Migration row locks and generation changes do not drain existing requests. Agent jobs are fenced (5.8: every agent
+  write re-checks the workspace's state and schema version), but ordinary requests are not drained until 5.10; keep any
+  destructive or incompatible step out of `WORKSPACE_MIGRATIONS` until then.
 - `migrate_workspace` runs in one transaction:
   1. locks the directory row;
   2. refuses unknown, newer, gapped, unstamped or damaged versions, and refuses offline steps unless the workspace is suspended;
@@ -144,14 +144,14 @@ Provider quotas and the operating reserve belong to 5.8.
   4. verifies the result against this code's layout;
   5. updates the stamp, version and generation together.
 - Concurrent runs serialise: one applies, the other finds it current.
-- `WORKSPACE_MIGRATIONS` is empty, because version 1 is the only released layout. The mechanism is tested with fixture steps only.
-- Control schema version `"1"` (the unreleased 5.4 checkpoint) is refused, with no upgrade path. Legacy local single-database mode is unchanged.
+- `WORKSPACE_MIGRATIONS` has one step, 1 → 2 (5.7). It is offline (suspend the workspace first), adds only the three hosted tables and needs `--runtime-role`, so the runtime role gets exactly the grants of a fresh workspace (including the append-only `hosted_audit`). Data is untouched.
+- Control schema version `"1"` (the unreleased 5.4 checkpoint) is refused, with no upgrade path. Version `"2"` is upgraded to `"3"` by the operator `migrate` (5.8 adds `agent_jobs` and `quota_budgets` only); re-run the control runtime grant afterwards. Legacy local single-database mode is unchanged.
 
 ## Not in 5.5
 
 - Contacts (5.6).
-- Approvals. 5.7 must keep trials from sending outbound messages; today every outbound entry point refuses in hosted mode.
-- Durable agent execution and quotas (5.8).
+- Approvals (5.7) and durable agent execution and quotas (5.8): see `docs/HOSTED_APPROVALS.md`. Trials never get an
+  outbound authorization.
 - Frontend screens.
 - Deployment.
 - Physical deletion and retention cleanup.

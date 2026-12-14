@@ -115,4 +115,4 @@ async def update_contact(request: Request, party_id: str):
     except cm.InvalidContact as exc:
         raise HTTPException(422, str(exc)) from None
     return await _work(request, lambda scope: cm.view(
-        cm.replace(scope.store, party_id, expected, changes), trial=scope.kind == "trial"))
+        cm.replace(scope.store, party_id, expected, changes, actor=scope.principal.user_id), trial=scope.kind == "trial"))
