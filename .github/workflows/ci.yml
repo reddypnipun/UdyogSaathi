@@ -1,20 +1,119 @@
+# Quality gates for every pull request and every push to main. Usage and local equivalents: docs/CI.md.
+# Never uses provider credentials: no secrets are referenced, tests run on FakeLLM with WhatsApp dry run, and
+# external lookups are off. Job names `agent-and-api` and `engine` are kept: branch protection requires them.
 name: ci
-on: [push, pull_request]
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Offline by construction (also the conftest defaults); empty values so nothing inherited can switch them.
+  USE_FAKE_LLM: "1"
+  WHATSAPP_DRY_RUN: "1"
+  MARKET_FX_SOURCE: "off"
+  STT_PROVIDER: "fake"
+  GEMINI_API_KEY: ""
+  WHATSAPP_TOKEN: ""
+  COMMODITY_PRICE_API_KEY: ""
+  STT_API_KEY: ""
+  # Database-backed tests stay opt-in: no database URL is configured in CI, so they skip (listed in the log).
+  DATABASE_URL: ""
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
 jobs:
+  # Agent, API and shared models on the Python version of the API image, with the image's exact pins.
   agent-and-api:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
-      - run: pip install -r requirements.txt
-      - run: pytest -q agent api
-        env: { USE_FAKE_LLM: "1", WHATSAPP_DRY_RUN: "1" }
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            docker/constraints.txt
+      - run: pip install -r requirements.txt -c docker/constraints.txt
+      - name: Byte-compile (syntax gate)
+        run: python -m compileall -q agent api engine shared scripts
+      - name: Tests (agent, api, shared)
+        # -rs lists every skip with its reason, so expected opt-in skips are told apart from failures.
+        run: python -m pytest -q -rs agent api shared --junitxml=pytest-agent-api.xml
+      - name: Test summary
+        if: always()
+        run: python .github/scripts/junit_summary.py pytest-agent-api.xml >> "$GITHUB_STEP_SUMMARY"
+
+  # The pure pricing engine on the oldest supported Python (3.11, CLAUDE.md), so both ends are covered.
   engine:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: { python-version: "3.11" }
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - run: pip install -r requirements.txt
-      - run: pytest -q engine
+      - run: python -m pytest -q -rs engine --junitxml=pytest-engine.xml
+      - name: Test summary
+        if: always()
+        run: python .github/scripts/junit_summary.py pytest-engine.xml >> "$GITHUB_STEP_SUMMARY"
+
+  # Dashboard: lockfile install, lint, type check, unit tests. Its production build is gated by the docker job,
+  # which builds the real image (npm run build inside docker/web.Dockerfile), so it is not repeated here.
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - name: Type check
+        # next typegen writes the route types (PageProps, LayoutProps) that tsc needs on a clean checkout.
+        run: |
+          npx --no-install next typegen
+          npx --no-install tsc --noEmit
+      - run: npm test
+
+  # Builds both images and runs the container smoke test (health, data, CORS, loopback ports, non-root, no secrets
+  # in images, clean SIGTERM shutdown, cleanup of its own Compose project only).
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build images and smoke test
+        run: python docker/smoke_test.py
+
+  # Blocks committed secrets: .env files, private keys and provider token formats used by this project.
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scanner self-test (every rule fires on a synthetic sample)
+        run: python .github/scripts/secret_scan.py --self-test
+      - run: python .github/scripts/secret_scan.py
