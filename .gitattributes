@@ -1,0 +1,6 @@
+# Container and CI files run on Linux: keep LF line endings even on Windows checkouts (autocrlf),
+# otherwise a CRLF in a Dockerfile RUN continuation or a shell step breaks the build.
+docker/** text eol=lf
+compose.yaml text eol=lf
+.github/workflows/*.yml text eol=lf
+*.sh text eol=lf

@@ -1,0 +1,39 @@
+# Optional overlay: the API on a disposable local PostgreSQL instead of the in-memory store.
+#   $env:UDYOG_PG_PASSWORD = "<any throwaway value>"     # PowerShell; bash: export UDYOG_PG_PASSWORD=...
+#   docker compose -f compose.yaml -f docker/compose.postgres.yaml up --build -d
+#   docker compose -f compose.yaml -f docker/compose.postgres.yaml down -v   # -v also deletes THIS stack's DB volume
+#
+# The database has NO published port: only the api container can reach it, over the project's private network.
+# This is a local rehearsal of DATABASE_URL on PostgreSQL. It is not the hosted schema-per-workspace setup.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: udyog
+      POSTGRES_DB: udyogsaathi
+      POSTGRES_PASSWORD: "${UDYOG_PG_PASSWORD:?set UDYOG_PG_PASSWORD to a throwaway local value}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U udyog -d udyogsaathi"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    labels:
+      com.udyogsaathi.stack: "local"
+    networks: [app]
+
+  api:
+    environment:
+      DATABASE_URL: "postgresql://udyog:${UDYOG_PG_PASSWORD:?set UDYOG_PG_PASSWORD}@db:5432/udyogsaathi"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+    # project-scoped (<project>_pgdata): down -v on one stack never touches another's data
+    labels:
+      com.udyogsaathi.stack: "local"
