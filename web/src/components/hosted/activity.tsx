@@ -1,0 +1,582 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Ban,
+  CheckCircle2,
+  ChevronDown,
+  Clock,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  XCircle,
+} from "lucide-react";
+import { RUN_STATUS, stepMeta } from "@/components/activity/step-meta";
+import { ApiError } from "@/lib/api-error";
+import { dateTimeOf, timeOf } from "@/lib/format";
+import { EXAMPLE_PROMPTS, JOB_STATE_VIEW, isTerminalJob, type StatusTone } from "@/lib/hosted/command-centre";
+import { clearRecovery, readRecovery, saveRecovery } from "@/lib/hosted/recovery";
+import { hostedClient as client } from "@/lib/hosted/runtime";
+import type { Job, JobState } from "@/lib/hosted/types";
+import type { AgentRun, AgentStep } from "@/lib/types";
+import { cn } from "@/lib/utils";
+import { AgentComposer } from "./composer";
+import { errorText, scoped } from "./shared";
+
+const TONE_BADGE: Record<StatusTone, string> = {
+  neutral: "h-badge-neutral",
+  info: "h-badge-info",
+  good: "h-badge-good",
+  warn: "h-badge-warn",
+  bad: "h-badge-bad",
+};
+
+const RUN_TONE: Record<AgentRun["status"], string> = {
+  running: "h-badge-info",
+  done: "h-badge-good",
+  waiting_approval: "h-badge-warn",
+  blocked: "h-badge-bad",
+  error: "h-badge-bad",
+  budget_exceeded: "h-badge-bad",
+};
+
+function JobStateIcon({ state }: { state: JobState }) {
+  if (state === "queued") return <Clock aria-hidden />;
+  if (state === "running") return <Loader2 className="animate-spin" aria-hidden />;
+  if (state === "succeeded") return <CheckCircle2 aria-hidden />;
+  if (state === "failed") return <XCircle aria-hidden />;
+  if (state === "cancelled") return <Ban aria-hidden />;
+  return <AlertTriangle aria-hidden />;
+}
+
+export function Activity({ userId, workspaceId }: { userId: string; workspaceId: string }) {
+  const [text, setText] = useState("");
+  const [submission, setSubmission] = useState<{ text: string | null; key: string } | null>(null);
+  const [job, setJob] = useState<Job | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [runs, setRuns] = useState<AgentRun[]>([]);
+  const [steps, setSteps] = useState<AgentStep[]>([]);
+  const [selectedRun, setSelectedRun] = useState<string | null>(null);
+  const [traceBusy, setTraceBusy] = useState(false);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        const saved = readRecovery(window.sessionStorage, userId, workspaceId);
+        if (!saved) return;
+        setSubmission({ text: null, key: saved.key });
+        if (saved.jobId) {
+          void scoped<Job>("GET", `/hosted/agent/jobs/${encodeURIComponent(saved.jobId)}`)
+            .then(setJob)
+            .catch((e) =>
+              setError(`Could not restore job status: ${errorText(e)}. No job was resubmitted.`)
+            );
+        } else {
+          setError(
+            "A previous submission may have been admitted. Re-enter its exact original text, then retry with its preserved key. Nothing was resubmitted automatically."
+          );
+        }
+      } catch (e) {
+        setError(errorText(e));
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [userId, workspaceId]);
+
+  const refreshRuns = useCallback(async () => {
+    const epoch = client.epoch;
+    const value = await scoped<AgentRun[]>("GET", "/runs");
+    if (client.isCurrent(epoch)) setRuns(value);
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void refreshRuns().catch((e) => setError(errorText(e)));
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [refreshRuns]);
+
+  const openRun = useCallback(async (id: string) => {
+    setSelectedRun(id);
+    setSteps([]);
+    setTraceBusy(true);
+    setError("");
+    const epoch = client.epoch;
+    try {
+      const [runList, stepList] = await Promise.all([
+        scoped<AgentRun[]>("GET", "/runs"),
+        scoped<AgentStep[]>("GET", `/runs/${encodeURIComponent(id)}/steps`),
+      ]);
+      if (client.isCurrent(epoch)) {
+        setRuns(runList);
+        setSteps(stepList);
+      }
+    } catch (e) {
+      if (client.isCurrent(epoch)) setError(`Could not load run ${id}: ${errorText(e)}`);
+    } finally {
+      if (client.isCurrent(epoch)) setTraceBusy(false);
+    }
+  }, []);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!text.trim() || busy) return;
+    if (submission && submission.text !== null && submission.text !== text.trim()) {
+      setError(
+        "An earlier submission may have been admitted. Restore its exact text and retry with the same key, or review its job first."
+      );
+      return;
+    }
+    const intended = submission ?? { text: text.trim(), key: crypto.randomUUID() };
+    try {
+      saveRecovery(window.sessionStorage, userId, workspaceId, { key: intended.key, jobId: null });
+    } catch {
+      setError("Session storage is unavailable. Submission is paused because its retry key could be lost on reload.");
+      return;
+    }
+    setSubmission({ text: text.trim(), key: intended.key });
+    setBusy(true);
+    setError("");
+    try {
+      const admitted = await scoped<Job>("POST", "/hosted/agent/jobs", {
+        text: text.trim(),
+        idempotency_key: intended.key,
+      });
+      setJob(admitted);
+      try {
+        saveRecovery(window.sessionStorage, userId, workspaceId, {
+          key: intended.key,
+          jobId: admitted.job_id,
+        });
+      } catch {
+        setError(
+          "Job admitted, but its ID could not be saved for reload recovery. Keep this page open and note the job ID."
+        );
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) setSubmission({ text: null, key: intended.key });
+      setError(
+        `${errorText(err)} Retry keeps the same submission key. Check job status if an ID was returned.`
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const jobId = job?.job_id;
+  const jobState = job?.state;
+  useEffect(() => {
+    if (!jobId || !jobState || isTerminalJob(jobState)) return;
+    let alive = true;
+    let attempts = 0;
+    const epoch = client.epoch;
+    const tick = async () => {
+      if (!alive || attempts++ >= 60) {
+        if (alive) setError("Automatic status checks stopped. Use Check status; no new job was created.");
+        return;
+      }
+      try {
+        const latest = await scoped<Job>("GET", `/hosted/agent/jobs/${encodeURIComponent(jobId)}`);
+        if (alive && client.isCurrent(epoch)) {
+          setJob(latest);
+          setError("");
+          if (isTerminalJob(latest.state)) return;
+        }
+      } catch (err) {
+        if (alive && client.isCurrent(epoch)) {
+          setError(`Status unavailable: ${errorText(err)}. No new job was created.`);
+        }
+      }
+      if (alive) timer = setTimeout(tick, 3000);
+    };
+    let timer = setTimeout(tick, 3000);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [jobId, jobState]);
+
+  // Once a job finishes and points at a stored result run, load that run's real final text and steps.
+  const resultRunId = job?.result_run_id ?? null;
+  useEffect(() => {
+    if (!resultRunId) return;
+    const timer = setTimeout(() => {
+      void openRun(resultRunId);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [resultRunId, openRun]);
+
+  const cancel = async () => {
+    if (!job) return;
+    try {
+      setJob(await scoped<Job>("POST", `/hosted/agent/jobs/${encodeURIComponent(job.job_id)}/cancel`));
+    } catch (err) {
+      setError(errorText(err));
+    }
+  };
+
+  const check = async () => {
+    if (!job) return;
+    try {
+      setJob(await scoped<Job>("GET", `/hosted/agent/jobs/${encodeURIComponent(job.job_id)}`));
+      setError("");
+    } catch (err) {
+      setError(errorText(err));
+    }
+  };
+
+  const startNew = () => {
+    clearRecovery(window.sessionStorage, userId, workspaceId);
+    setSubmission(null);
+    setJob(null);
+    setText("");
+    setError("");
+    setSelectedRun(null);
+    setSteps([]);
+  };
+
+  const applyPrompt = (prompt: string) => {
+    setText(prompt);
+    composerRef.current?.focus();
+  };
+
+  const promptDisabled = busy || Boolean(submission);
+  const selected = selectedRun ? runs.find((run) => run.id === selectedRun) ?? null : null;
+  const jobView = job ? JOB_STATE_VIEW[job.state] : null;
+
+  return (
+    <div className="space-y-6">
+      <header className="space-y-1.5">
+        <p className="h-kicker">Agent desk</p>
+        <h1 className="h-title">Tell the agent what needs doing</h1>
+        <p className="h-subtitle">
+          Ask in plain language. The agent reads, uses tools for facts and numbers, and prepares outbound messages for
+          your approval. Nothing is sent to an outside party from this box.
+        </p>
+      </header>
+
+      <section aria-label="New agent instruction" className="space-y-2">
+        <AgentComposer
+          id="agent-instruction"
+          inputRef={composerRef}
+          value={text}
+          onChange={setText}
+          onSubmit={submit}
+          busy={busy}
+          submitLabel={submission && !job ? "Retry same submission" : "Send to agent"}
+          busyLabel="Submitting…"
+          placeholder="e.g. Check the rate book for TMT 12mm and tell me what is missing…"
+          hint="Your instruction becomes a durable job. Retrying keeps the same submission key; this page checks status while the job is queued or running."
+        />
+        {submission && !job && (
+          <p className="h-notice">
+            Retry uses the preserved key. After a reload, re-enter the exact original instruction. A different text
+            will be refused by the server; no new key is generated.
+          </p>
+        )}
+      </section>
+
+      {error && (
+        <p role="alert" className="h-alert">
+          {error}
+        </p>
+      )}
+
+      {job && jobView && (
+        <section className="h-card space-y-4 p-4 sm:p-5" aria-labelledby="current-job-title">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <p className="h-kicker">Current job</p>
+              <h2 id="current-job-title" className="mt-1 text-lg font-bold text-[var(--h-navy)]">
+                Job status
+              </h2>
+              <p className="h-help mt-1 max-w-2xl">{jobView.detail}</p>
+            </div>
+            <span className={cn("h-badge", TONE_BADGE[jobView.tone])}>
+              <JobStateIcon state={job.state} /> {jobView.label}
+            </span>
+          </div>
+
+          <div className="h-card-quiet p-3">
+            <p className="h-kicker">Your instruction</p>
+            {submission?.text ? (
+              <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-[var(--h-ink)]">
+                {submission.text}
+              </p>
+            ) : (
+              <p className="h-help mt-1">
+                The instruction text is not stored in this browser after a reload. The server job record below is the
+                stored state; nothing was resubmitted automatically.
+              </p>
+            )}
+          </div>
+
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm sm:grid-cols-4">
+            <div className="min-w-0">
+              <dt className="h-kicker">Job ID</dt>
+              <dd className="h-mono mt-0.5 overflow-wrap-anywhere text-xs">{job.job_id}</dd>
+            </div>
+            <div>
+              <dt className="h-kicker">Attempts</dt>
+              <dd className="h-tabular mt-0.5 font-semibold">{job.attempts}</dd>
+            </div>
+            <div>
+              <dt className="h-kicker">Quota units used</dt>
+              <dd className="h-tabular mt-0.5 font-semibold">{job.quota_used}</dd>
+            </div>
+            <div>
+              <dt className="h-kicker">Created</dt>
+              <dd className="mt-0.5 font-medium">{dateTimeOf(job.created_at)}</dd>
+            </div>
+          </dl>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {job.cancel_requested && !isTerminalJob(job.state) && (
+              <span className="h-badge h-badge-warn">
+                <Clock aria-hidden /> Cancellation requested
+              </span>
+            )}
+            {job.created === false && <span className="h-help">Existing job returned for this submission key.</span>}
+          </div>
+
+          {job.error && (
+            <p role="alert" className="h-alert">
+              <strong>Stored error:</strong> {job.error}
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="h-btn h-btn-outline" onClick={check} disabled={jobState === "running" && false}>
+              <RefreshCw className="size-4" aria-hidden /> Check status
+            </button>
+            {!isTerminalJob(job.state) && (
+              <button type="button" className="h-btn h-btn-outline" onClick={cancel}>
+                <Ban className="size-4" aria-hidden /> Cancel job
+              </button>
+            )}
+            {job.result_run_id && (
+              <button
+                type="button"
+                className="h-btn h-btn-primary"
+                onClick={() => void openRun(job.result_run_id as string)}
+                disabled={traceBusy && selectedRun === job.result_run_id}
+              >
+                {traceBusy && selectedRun === job.result_run_id ? (
+                  <Loader2 className="size-4 animate-spin" aria-hidden />
+                ) : (
+                  <CheckCircle2 className="size-4" aria-hidden />
+                )}
+                Open response &amp; trace
+              </button>
+            )}
+            {isTerminalJob(job.state) && (
+              <button type="button" className="h-btn h-btn-ghost" onClick={startNew}>
+                <RotateCcw className="size-4" aria-hidden /> Start a new job
+              </button>
+            )}
+          </div>
+        </section>
+      )}
+
+      {selectedRun && (
+        <RunTracePanel
+          runId={selectedRun}
+          run={selected}
+          steps={steps}
+          busy={traceBusy}
+          isResultRun={selectedRun === resultRunId}
+        />
+      )}
+
+      <section className="space-y-3" aria-labelledby="examples-title">
+        <div className="flex flex-wrap items-end justify-between gap-2">
+          <div>
+            <p className="h-kicker">Things to ask</p>
+            <h2 id="examples-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">
+              Practical requests
+            </h2>
+          </div>
+          <p className="h-help max-w-xl">
+            Using an example only fills the instruction box. Edit it before sending; nothing runs until you press Send
+            to agent.
+          </p>
+        </div>
+        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {EXAMPLE_PROMPTS.map((item) => (
+            <article key={item.id} className="h-prompt-card">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="h-badge h-badge-neutral">{item.workflow}</span>
+                <span className="h-mono text-[0.64rem] uppercase tracking-[0.1em] text-[var(--h-ink-soft)]">
+                  Example
+                </span>
+              </div>
+              <h3 className="text-sm font-bold text-[var(--h-navy)]">{item.title}</h3>
+              <p className="text-xs leading-relaxed text-[var(--h-ink-soft)]">{item.description}</p>
+              <p className="h-mono line-clamp-3 rounded-lg border border-[var(--h-line)] bg-[var(--h-paper)] px-2.5 py-2 text-[0.68rem] leading-relaxed text-[#3f4a58]">
+                {item.prompt}
+              </p>
+              <button
+                type="button"
+                className="h-btn h-btn-outline h-btn-sm mt-auto self-start"
+                disabled={promptDisabled}
+                onClick={() => applyPrompt(item.prompt)}
+                aria-label={`Use example: ${item.title}`}
+              >
+                Use example
+              </button>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="h-card space-y-3 p-4 sm:p-5" aria-labelledby="runs-title">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <p className="h-kicker">Stored work</p>
+            <h2 id="runs-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">
+              Workspace runs
+            </h2>
+            <p className="h-help mt-1">
+              Runs returned by the hosted workspace. Open one to read its stored response and step summaries.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="h-btn h-btn-outline h-btn-sm"
+            onClick={() => void refreshRuns().catch((e) => setError(errorText(e)))}
+          >
+            <RefreshCw className="size-3.5" aria-hidden /> Refresh
+          </button>
+        </div>
+        {runs.length === 0 ? (
+          <p className="h-card-quiet p-4 text-sm text-[var(--h-ink-soft)]">No runs yet.</p>
+        ) : (
+          <ul className="space-y-2">
+            {runs.map((run) => (
+              <li key={run.id}>
+                <button
+                  type="button"
+                  className={cn(
+                    "h-card-quiet block w-full p-3 text-left transition-colors hover:bg-[var(--h-paper-muted)]",
+                    selectedRun === run.id && "border-[var(--h-steel)] bg-[var(--h-steel-soft)]"
+                  )}
+                  aria-pressed={selectedRun === run.id}
+                  onClick={() => void openRun(run.id)}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={cn("h-badge", RUN_TONE[run.status])}>{RUN_STATUS[run.status].label}</span>
+                    <span className="h-mono text-[0.68rem] text-[var(--h-ink-soft)]">{run.id}</span>
+                    <span className="h-help ml-auto">{dateTimeOf(run.started_at)}</span>
+                  </div>
+                  <p className="mt-1.5 line-clamp-2 text-sm leading-relaxed text-[var(--h-ink)]">
+                    {run.final_text ?? "No final message was stored for this run."}
+                  </p>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function RunTracePanel({
+  runId,
+  run,
+  steps,
+  busy,
+  isResultRun,
+}: {
+  runId: string;
+  run: AgentRun | null;
+  steps: AgentStep[];
+  busy: boolean;
+  isResultRun: boolean;
+}) {
+  return (
+    <section className="h-card h-rise space-y-4 p-4 sm:p-5" aria-labelledby="trace-title">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <p className="h-kicker">{isResultRun ? "Current job result" : "Selected workspace run"}</p>
+          <h2 id="trace-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">
+            Agent response &amp; trace
+          </h2>
+          <p className="h-mono mt-1 text-[0.68rem] text-[var(--h-ink-soft)]">Run {runId}</p>
+        </div>
+        {run && <span className={cn("h-badge", RUN_TONE[run.status])}>{RUN_STATUS[run.status].label}</span>}
+      </div>
+
+      {!run ? (
+        <p className="h-card-quiet p-3 text-sm text-[var(--h-ink-soft)]">
+          {busy ? "Loading the stored run…" : "This run is not in the latest run list. Refresh workspace runs and try again."}
+        </p>
+      ) : (
+        <>
+          <div className="h-card-quiet p-3.5">
+            <p className="h-kicker">Final response</p>
+            {run.final_text ? (
+              <p className="mt-1.5 whitespace-pre-wrap break-words text-sm leading-relaxed text-[var(--h-ink)]">
+                {run.final_text}
+              </p>
+            ) : (
+              <p className="h-help mt-1">
+                No final message was stored for this run. The stored trace below is the record returned by the API.
+              </p>
+            )}
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-[var(--h-navy)]">Stored steps</h3>
+              <span className="h-help">{steps.length} step{steps.length === 1 ? "" : "s"} returned</span>
+            </div>
+            {busy ? (
+              <p role="status" className="h-help mt-2 flex items-center gap-2">
+                <Loader2 className="size-4 animate-spin" aria-hidden /> Loading stored trace…
+              </p>
+            ) : steps.length === 0 ? (
+              <p className="h-help mt-2">No steps were returned for this run.</p>
+            ) : (
+              <ol className="mt-2 space-y-2">
+                {steps.map((step) => (
+                  <TraceStep key={`${step.run_id}-${step.idx}`} step={step} />
+                ))}
+              </ol>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function TraceStep({ step }: { step: AgentStep }) {
+  const meta = stepMeta(step);
+  const Icon = meta.icon;
+  return (
+    <li>
+      <details className="h-trace-step">
+        <summary>
+          <span className="h-trace-icon" data-tone={meta.tone}>
+            <Icon className="size-3.5" aria-hidden />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-semibold text-[var(--h-navy)]">{meta.title}</span>
+            <span className="h-mono block text-[0.64rem] text-[var(--h-ink-soft)]">
+              Step {step.idx}
+              {step.name ? ` · ${step.name}` : ""} · {timeOf(step.at)}
+            </span>
+          </span>
+          <ChevronDown className="size-4 shrink-0 text-[var(--h-ink-soft)]" aria-hidden />
+        </summary>
+        <div className="px-3 py-2.5">
+          <p className="h-mono whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--h-ink-soft)]">
+            {step.summary || "No summary was stored for this step."}
+          </p>
+        </div>
+      </details>
+    </li>
+  );
+}

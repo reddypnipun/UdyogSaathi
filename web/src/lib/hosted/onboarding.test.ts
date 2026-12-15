@@ -33,12 +33,15 @@ test("usernames match the API rule after the same lowercasing", () => {
 });
 
 test("only the sections a role may open are reachable through the URL", () => {
-  assert.deepEqual(tabsFor("owner"), ["activity", "contacts", "approvals"]);
-  assert.deepEqual(tabsFor("member"), ["activity"]);
+  assert.deepEqual(tabsFor("owner"), ["activity", "rates", "enquiries", "contacts", "approvals"]);
+  assert.deepEqual(tabsFor("member"), ["activity", "rates", "enquiries"]);
   assert.equal(tabFromSearch("", "owner"), "activity");
   assert.equal(tabFromSearch("?tab=contacts", "owner"), "contacts");
   assert.equal(tabFromSearch("?tab=approvals", "owner"), "approvals");
   assert.equal(tabFromSearch("?tab=approvals", "member"), "activity"); // unauthorized deep link is clamped
+  assert.equal(tabFromSearch("?tab=rates", "member"), "rates");
+  assert.equal(tabFromSearch("?tab=enquiries", "owner"), "enquiries");
+  assert.equal(tabFromSearch("?tab=contacts", "member"), "activity");
   assert.equal(tabFromSearch("?tab=unknown", "owner"), "activity");
   assert.equal(tabFromSearch("?tab=", "owner"), "activity");
 });
@@ -48,6 +51,8 @@ test("tab URLs are bookmarkable and preserve unrelated parameters", () => {
   assert.equal(searchForTab("activity", "?run=r1&tab=contacts"), "?run=r1");
   assert.equal(searchForTab("contacts", ""), "?tab=contacts");
   assert.equal(searchForTab("approvals", "?run=r1"), "?run=r1&tab=approvals");
+  assert.equal(searchForTab("rates", ""), "?tab=rates");
+  assert.equal(searchForTab("enquiries", "?tab=rates"), "?tab=enquiries");
   assert.equal(tabFromSearch(searchForTab("contacts", "?run=r1"), "owner"), "contacts");
 });
 

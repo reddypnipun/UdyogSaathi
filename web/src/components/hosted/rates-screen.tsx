@@ -1,0 +1,160 @@
+"use client";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Loader2, RefreshCw, Search, TriangleAlert } from "lucide-react";
+import { SupplierComparisonList } from "@/components/procurement/supplier-comparison";
+import { rateStatus } from "@/lib/procurement";
+import { hostedClient as client } from "@/lib/hosted/runtime";
+import type { Party, RateRow } from "@/lib/types";
+import { errorText, scoped } from "./shared";
+
+function landedKey(r: RateRow): number {
+  const n = r.landed_per_kg != null ? Number(r.landed_per_kg) : NaN;
+  return Number.isNaN(n) ? Number.POSITIVE_INFINITY : n;
+}
+
+/** Display-order rule mirrored from the local rate book: a supplier's newest confirmed quote replaces older ones. */
+export function replacedRateIds(rates: RateRow[]): Set<string> {
+  const latest = new Map<string, RateRow>();
+  for (const r of rates) {
+    if (!r.confirmed_by_owner || r.rejected_by_owner || !r.quoted_on) continue;
+    const k = `${r.party_id}|${r.material.toLowerCase()}`;
+    const cur = latest.get(k);
+    if (!cur || r.quoted_on >= (cur.quoted_on ?? "")) latest.set(k, r);
+  }
+  const out = new Set<string>();
+  for (const r of rates) {
+    const cur = latest.get(`${r.party_id}|${r.material.toLowerCase()}`);
+    if (r.confirmed_by_owner && !r.rejected_by_owner && cur && cur.id !== r.id) out.add(r.id);
+  }
+  return out;
+}
+
+export function RatesScreen() {
+  const [rates, setRates] = useState<RateRow[]>([]);
+  const [parties, setParties] = useState<Record<string, Party>>({});
+  const [material, setMaterial] = useState("");
+  const [includeRejected, setIncludeRejected] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async (mat: string, rejected: boolean) => {
+    const epoch = client.epoch;
+    const qs = new URLSearchParams({
+      include_unconfirmed: "true",
+      include_rejected: rejected ? "true" : "false",
+    });
+    if (mat.trim()) qs.set("material", mat.trim());
+    const [rows, partyRows] = await Promise.all([
+      scoped<RateRow[]>("GET", `/rates?${qs.toString()}`),
+      scoped<Party[]>("GET", "/parties").catch(() => [] as Party[]),
+    ]);
+    if (!client.isCurrent(epoch)) return;
+    setRates(rows);
+    setParties(Object.fromEntries(partyRows.map((p) => [p.id, p])));
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void load(material, includeRejected)
+        .catch((e) => setError(errorText(e)))
+        .finally(() => setLoading(false));
+    }, 0);
+    return () => clearTimeout(timer);
+    // Reload only on explicit refresh/material change via the form; initial load once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const live = rates;
+  const rows = useMemo(() => [...live].sort((a, b) => landedKey(a) - landedKey(b)), [live]);
+  const replaced = useMemo(() => replacedRateIds(live), [live]);
+  const best = rows.find(
+    (r) => rateStatus(r) === "confirmed" && !replaced.has(r.id) && landedKey(r) !== Number.POSITIVE_INFINITY
+  );
+
+  const materials = useMemo(
+    () => Array.from(new Set(rates.map((r) => r.material))).sort(),
+    [rates]
+  );
+
+  return (
+    <div className="space-y-6">
+      <header className="space-y-1.5">
+        <p className="h-kicker">Rate book · workspace</p>
+        <h1 className="h-title">Supplier rates &amp; comparison</h1>
+        <p className="h-subtitle">
+          Quoted rates exactly as filed, and landed rates calculated by the engine. Only owner-confirmed rates are used
+          for costing; unconfirmed, stale and rejected rates are labelled, never silently used.
+        </p>
+      </header>
+
+      <form
+        className="h-card flex flex-wrap items-end gap-3 p-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setLoading(true);
+          setError("");
+          void load(material, includeRejected)
+            .catch((err) => setError(errorText(err)))
+            .finally(() => setLoading(false));
+        }}
+      >
+        <div className="min-w-48 flex-1">
+          <label htmlFor="rate-material" className="h-label">
+            Material
+          </label>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[var(--h-ink-soft)]" aria-hidden />
+            <input
+              id="rate-material"
+              className="h-input pl-9"
+              value={material}
+              onChange={(e) => setMaterial(e.target.value)}
+              placeholder="e.g. TMT 12mm — empty shows all"
+              list="rate-materials"
+            />
+            <datalist id="rate-materials">
+              {materials.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </div>
+        </div>
+        <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-semibold text-[var(--h-navy)]">
+          <input
+            type="checkbox"
+            className="size-4 accent-[var(--h-steel)]"
+            checked={includeRejected}
+            onChange={(e) => setIncludeRejected(e.target.checked)}
+          />
+          Include rejected
+        </label>
+        <button type="submit" className="h-btn h-btn-primary" disabled={loading}>
+          {loading ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <RefreshCw className="size-4" aria-hidden />}
+          Load rates
+        </button>
+      </form>
+      {error && (
+        <p role="alert" className="h-alert flex gap-2">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <span>{error}</span>
+        </p>
+      )}
+      {loading && (
+        <p role="status" className="h-help flex items-center gap-2">
+          <Loader2 className="size-4 animate-spin" aria-hidden /> Loading rates from the workspace…
+        </p>
+      )}
+
+      {!loading && !error && rows.length === 0 && (
+        <div className="h-card border-dashed p-6 text-sm text-[var(--h-ink-soft)]">
+          <p className="font-semibold text-[var(--h-navy)]">No rates found</p>
+          <p className="mt-1">Ask the agent to read a supplier message and stage a rate for your confirmation.</p>
+        </div>
+      )}
+
+      {rows.length > 0 && (
+        <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced} />
+      )}
+    </div>
+  );
+}

@@ -9,7 +9,7 @@ export const USERNAME_MAX = 32;
 
 const USERNAME = /^[a-z0-9._-]{3,32}$/;
 
-export type Tab = "activity" | "contacts" | "approvals";
+export type Tab = "activity" | "rates" | "enquiries" | "contacts" | "approvals";
 export type Role = "owner" | "member";
 export type RegistrationKind = "business" | "trial";
 
@@ -57,7 +57,7 @@ export function passwordHint(): string {
 
 /** Only the sections the role may use. A member never sees owner-only tabs in the URL either. */
 export function tabsFor(role: Role): Tab[] {
-  return role === "owner" ? ["activity", "contacts", "approvals"] : ["activity"];
+  return role === "owner" ? ["activity", "rates", "enquiries", "contacts", "approvals"] : ["activity", "rates", "enquiries"];
 }
 
 /** The tab named by `?tab=`, but only if this role may open it; anything else falls back to activity. */

@@ -3,16 +3,12 @@ import { Ban, CheckCircle2, Clock, Hand, Loader2, Trophy } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { dateOf } from "@/lib/format";
-import type { Basis, Party, RateRow } from "@/lib/types";
+import { basisLabel, rateStatus, type RateStatus } from "@/lib/procurement";
+import type { Party, RateRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export type RateStatus = "rejected" | "confirmed" | "awaiting" | "stale";
-
-export function rateStatus(r: RateRow): RateStatus {
-  if (r.rejected_by_owner) return "rejected"; // wins over everything: never confirmable, never used for costing
-  if (r.stale) return "stale";
-  return r.confirmed_by_owner ? "confirmed" : "awaiting";
-}
+export { rateStatus };
+export type { RateStatus };
 
 // Colour + icon + word, never colour alone.
 const STATUS: Record<RateStatus, { label: string; icon: typeof CheckCircle2; className: string }> = {
@@ -21,8 +17,6 @@ const STATUS: Record<RateStatus, { label: string; icon: typeof CheckCircle2; cla
   stale: { label: "Stale", icon: Clock, className: "bg-slate-200 text-slate-700 border-slate-400" },
   rejected: { label: "Rejected", icon: Ban, className: "bg-red-100 text-red-800 border-red-300" },
 };
-
-const BASIS: Record<Basis, string> = { delivered: "Delivered", ex_works: "Ex-works" };
 
 export function RateTable({
   rows,
@@ -81,7 +75,7 @@ export function RateTable({
                 <td className="px-3 py-3">{party?.city ?? "-"}</td>
                 <td className="px-3 py-3 whitespace-nowrap">{r.material}</td>
                 <td className="px-3 py-3 text-right tabular-nums">{r.rate_per_kg_ex_gst}</td>
-                <td className="px-3 py-3">{BASIS[r.basis] ?? r.basis}</td>
+                <td className="px-3 py-3">{basisLabel(r.basis)}</td>
                 <td className="px-3 py-3 text-right tabular-nums text-lg font-bold">
                   {r.landed_per_kg ?? <span className="text-sm font-normal text-muted-foreground">not given</span>}
                 </td>

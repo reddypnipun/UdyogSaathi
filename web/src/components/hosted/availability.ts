@@ -6,6 +6,6 @@ export const HOSTED_AVAILABILITY_MESSAGE =
 export function HostedAvailabilityNotice() {
   return createElement("p", {
     role: "note",
-    className: "rounded border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950",
+    className: "hosted-notice",
   }, HOSTED_AVAILABILITY_MESSAGE);
 }
