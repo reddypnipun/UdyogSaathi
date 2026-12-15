@@ -6,6 +6,10 @@ import { hostedClient as client } from "@/lib/hosted/runtime";
 import { hostedActions } from "@/lib/hosted/actions";
 import { HostedAvailabilityNotice } from "./availability";
 import { clearRecovery, readRecovery, saveRecovery } from "@/lib/hosted/recovery";
+import {
+  PASSWORD_MAX, PASSWORD_MIN, USERNAME_MAX, loginPasswordProblem, normalizeUsername, offersTrial, passwordHint,
+  passwordProblem, registrationKind, retryMessage, searchForTab, tabFromSearch, tabsFor, usernameProblem, type Tab,
+} from "@/lib/hosted/onboarding";
 import type { Approval, Audit, Contact, Decision, Job, Link, ManualSent, Membership, OwnerContact, Permission, Registration, Review, Session } from "@/lib/hosted/types";
 import type { AgentRun, AgentStep } from "@/lib/types";
 
@@ -14,19 +18,56 @@ const button = "rounded bg-emerald-700 px-4 py-2 text-white disabled:opacity-50 
 const secondary = "rounded border px-4 py-2 hover:bg-slate-100 disabled:opacity-50";
 const terminal = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
 const message = (error: unknown) => error instanceof ApiError ? `${error.message} (${error.status})` : error instanceof Error ? error.message : String(error);
+const problem = (error: unknown) => {
+  const text = error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error);
+  const wait = error instanceof ApiError ? retryMessage(error.retryAfter) : null;
+  return wait ? `${text} ${wait}` : text;
+};
 const auditDetail = (detail: Audit["detail"]) => Object.entries(detail ?? {}).map(([key, value]) => `${key}: ${String(value)}`).join(", ");
 const scoped = <T,>(method: string, path: string, body?: unknown) => client.request<T>(method, path, body, { workspace: true, timeoutMs: 15000 });
+const SECTION: Record<Tab, string> = { activity: "Agent activity", contacts: "Contacts", approvals: "Approvals" };
 
 export function HostedDashboard() {
   const [session, setSession] = useState<Session | null>(client.session);
   const [switching, setSwitching] = useState(client.switching);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState<"activity" | "contacts" | "approvals">("activity");
+  const [tab, setTab] = useState<Tab>("activity");
   useEffect(() => client.subscribe(() => { setSession(client.session); setSwitching(client.switching); setError(""); }), []);
   useEffect(() => { client.restore().catch(e => setError(message(e))).finally(() => setReady(true)); }, []);
   const active = session?.memberships.find(m => m.workspace_id === session.selected_workspace_id);
-  const choose = async (id: string) => { setError(""); try { await client.select(id); setTab("activity"); } catch (e) { setError(message(e)); } };
+  const role = active?.role, workspaceId = active?.workspace_id;
+  // URL is the navigation state: a refresh, a bookmark, a direct link and Back/Forward all land on the same section.
+  // The server stays the authority for the session and the selected workspace; only a section this role may open is
+  // ever restored (an owner-only link opened by a member falls back to activity and is cleaned out of the URL).
+  useEffect(() => {
+    if (!role) return;
+    // An empty query must be written as the pathname alone: history.replaceState(..., "") keeps the CURRENT query.
+    const urlFor = (next: Tab) => `${window.location.pathname}${searchForTab(next, window.location.search)}`;
+    const normalize = (push: boolean) => {
+      const next = tabFromSearch(window.location.search, role);
+      setTab(next);
+      const url = urlFor(next);
+      if (url !== `${window.location.pathname}${window.location.search}`) {
+        window.history[push ? "pushState" : "replaceState"](null, "", url);
+      }
+    };
+    normalize(false);
+    const onPop = () => {
+      const next = tabFromSearch(window.location.search, role);
+      setTab(next);
+      const url = urlFor(next);
+      if (url !== `${window.location.pathname}${window.location.search}`) window.history.replaceState(null, "", url);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [role, workspaceId]);
+  const selectTab = (next: Tab) => {
+    setTab(next);
+    const url = `${window.location.pathname}${searchForTab(next, window.location.search)}`;
+    if (url !== `${window.location.pathname}${window.location.search}`) window.history.pushState(null, "", url);
+  };
+  const choose = async (id: string) => { setError(""); try { await client.select(id); selectTab("activity"); } catch (e) { setError(message(e)); } };
   return <div className="w-full min-h-screen bg-slate-50 text-slate-900">
     <header className="border-b bg-white px-4 py-3 flex flex-wrap items-center gap-3">
       <strong className="text-xl">UdyogSaathi</strong><span className="text-sm text-slate-600">Hosted workspace</span>
@@ -49,13 +90,12 @@ export function HostedDashboard() {
         </section>
         {active && !switching && <div key={`${active.workspace_id}:${client.epoch}`}>
           <nav aria-label="Workspace sections" className="flex flex-wrap gap-2 mb-4">
-            <button className={tab === "activity" ? button : secondary} onClick={() => setTab("activity")}>Agent activity</button>
-            {active.role === "owner" && <button className={tab === "contacts" ? button : secondary} onClick={() => setTab("contacts")}>Contacts</button>}
-            {active.role === "owner" && <button className={tab === "approvals" ? button : secondary} onClick={() => setTab("approvals")}>Approvals</button>}
+            {tabsFor(active.role).map(section => <button key={section} aria-current={tab === section ? "page" : undefined}
+              className={tab === section ? button : secondary} onClick={() => selectTab(section)}>{SECTION[section]}</button>)}
           </nav>
           {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} />}
           {tab === "contacts" && active.role === "owner" && <Contacts trial={active.kind === "trial"} />}
-          {tab === "approvals" && active.role === "owner" && <Approvals member={active} onContacts={() => setTab("contacts")} />}
+          {tab === "approvals" && active.role === "owner" && <Approvals member={active} onContacts={() => selectTab("contacts")} />}
         </div>}
         {switching && <p role="status">Switching workspace…</p>}
       </>}
@@ -64,27 +104,101 @@ export function HostedDashboard() {
 }
 
 function Access({ onLogin }: { onLogin: () => void }) {
-  const [mode, setMode] = useState<"login" | "business" | "trial">("login");
+  const [mode, setMode] = useState<"login" | "register">("login");
   const [registration, setRegistration] = useState<Registration | null>(null);
   const [username, setUsername] = useState(""); const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false); const [tried, setTried] = useState(false);
+  const [tryTrial, setTryTrial] = useState(false);
   const [unit, setUnit] = useState(""); const [city, setCity] = useState(""); const [gstin, setGstin] = useState("");
-  const [busy, setBusy] = useState(false); const [note, setNote] = useState("");
-  useEffect(() => { client.request<Registration>("GET", "/auth/registration").then(setRegistration).catch(e => setNote(message(e))); }, []);
-  const submit = async (e: React.FormEvent) => { e.preventDefault(); setBusy(true); setNote(""); try {
-    if (mode === "login") { await client.login(username, password); onLogin(); }
-    else { await client.request("POST", "/auth/register", { kind: mode, username, password, ...(mode === "business" ? { business: { unit_name: unit, ...(city ? { city } : {}), ...(gstin ? { gstin } : {}) } } : {}) }); setMode("login"); setPassword(""); setNote("Registration complete. Log in to select your workspace. Business verification is a mock format check only."); }
-  } catch (err) { setNote(message(err)); } finally { setBusy(false); } };
-  return <section className="mx-auto max-w-md rounded border bg-white p-5 space-y-4"><h1 className="text-2xl font-bold">{mode === "login" ? "Log in" : mode === "trial" ? "Create fictional trial" : "Register business"}</h1>
-    <div className="flex flex-wrap gap-2"><button className={secondary} onClick={() => setMode("login")}>Login</button>
-      {registration?.enabled && registration.kinds.includes("business") && <button className={secondary} onClick={() => setMode("business")}>Business registration</button>}
-      {registration?.enabled && registration.kinds.includes("trial") && <button className={secondary} onClick={() => setMode("trial")}>Try fictional sample</button>}</div>
-    {mode !== "login" && <p className="text-sm text-amber-900">Business verification is a mock format check only; it does not verify documents or registry records. Trial data is fictional.</p>}
-    <form onSubmit={submit} className="space-y-3"><label className="block">Username<input className={input} value={username} onChange={e => setUsername(e.target.value)} required autoComplete="username" /></label>
-      <label className="block">Password<input className={input} type="password" value={password} onChange={e => setPassword(e.target.value)} required minLength={mode === "login" ? undefined : 10} autoComplete={mode === "login" ? "current-password" : "new-password"} /></label>
-      {mode === "business" && <><label className="block">Unit name<input className={input} value={unit} onChange={e => setUnit(e.target.value)} required /></label><label className="block">City (optional)<input className={input} value={city} onChange={e => setCity(e.target.value)} /></label><label className="block">GSTIN (optional, format only)<input className={input} value={gstin} onChange={e => setGstin(e.target.value)} /></label></>}
-      <button disabled={busy} className={button}>{busy ? "Please wait…" : mode === "login" ? "Log in" : "Create account"}</button></form>
-    {note && <p role="status" className="rounded bg-slate-100 p-2">{note}</p>}</section>;
+  const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [notice, setNotice] = useState("");
+  useEffect(() => {
+    client.request<Registration>("GET", "/auth/registration").then(setRegistration).catch(e => setNotice(problem(e)));
+  }, []);
+  const kinds = registration?.kinds ?? [];
+  const canRegister = registration?.enabled === true && kinds.length > 0;
+  const trialOffered = offersTrial(kinds);
+  const kind = registrationKind(kinds, tryTrial);
+  const usernameIssue = tried ? usernameProblem(username) : null;
+  const passwordProblemForMode = (value: string) => mode === "login" ? loginPasswordProblem(value) : passwordProblem(value);
+  const passwordIssue = tried ? passwordProblemForMode(password) : null;
+  const unitIssue = tried && mode === "register" && kind === "business" && !unit.trim() ? "Enter the unit name." : null;
+  const switchMode = (next: "login" | "register") => { setMode(next); setTried(false); setError(""); setNotice(""); };
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTried(true); setError(""); setNotice("");
+    const name = normalizeUsername(username);
+    const first = usernameProblem(username) ?? passwordProblemForMode(password)
+      ?? (mode === "register" && kind === null ? "Registration is not open right now." : null)
+      ?? (mode === "register" && kind === "business" && !unit.trim() ? "Enter the unit name." : null);
+    if (first) { setError(first); return; }
+    setBusy(true);
+    try {
+      if (mode === "login") { await client.login(name, password); setPassword(""); onLogin(); return; }
+      const body = kind === "business"
+        ? { kind, username: name, password, business: { unit_name: unit.trim(), ...(city.trim() ? { city: city.trim() } : {}), ...(gstin.trim() ? { gstin: gstin.trim().toUpperCase() } : {}) } }
+        : { kind: "trial", username: name, password };
+      await client.request("POST", "/auth/register", body);
+      // The account was just created with exactly these credentials, so sign in here instead of asking for them
+      // again (a second manual sign-in is only another chance to mistype or hit a cooldown). On failure the form
+      // falls back to a normal sign-in with the same values still filled in.
+      try { await client.login(name, password); setPassword(""); onLogin(); }
+      catch { switchMode("login"); setNotice("Your workspace was created. Sign in with the same username and password."); }
+    } catch (err) { setError(problem(err)); }
+    finally { setBusy(false); }
+  };
+  const title = mode === "login" ? "Log in" : kind === "trial" ? "Start a trial workspace" : "Register your fabrication unit";
+  return <section className="mx-auto w-full max-w-md rounded-lg border bg-white p-5 shadow-sm space-y-4 sm:p-6">
+    <div className="space-y-1"><h1 className="text-2xl font-bold">{title}</h1>
+      <p className="text-sm text-slate-600">{mode === "login" ? "Sign in to your workspace." : "One account owns the workspace it creates. All data stays inside it."}</p></div>
+    {canRegister && <div role="group" aria-label="Sign in or create an account" className="flex flex-wrap gap-2">
+      <button type="button" aria-pressed={mode === "login"} className={mode === "login" ? button : secondary} onClick={() => switchMode("login")}>Log in</button>
+      <button type="button" aria-pressed={mode === "register"} className={mode === "register" ? button : secondary} onClick={() => switchMode("register")}>Register</button>
+    </div>}
+    {mode === "register" && trialOffered && <label htmlFor="try-trial" className="flex items-start gap-3 rounded border border-amber-300 bg-amber-50 p-3">
+      <input id="try-trial" type="checkbox" className="mt-1 size-4" checked={kind === "trial"} disabled={!kinds.includes("business")} onChange={e => setTryTrial(e.target.checked)} />
+      <span><strong className="block">I&apos;m just trying out UdyogSaathi</strong>
+        <span className="block text-sm text-slate-700">Creates a real trial workspace pre-filled with clearly fictional suppliers, rates and contacts. Nothing is sent to anyone, and outbound actions stay unavailable.</span></span>
+    </label>}
+    {mode === "register" && !registration && !notice && <p role="status">Checking which sign-up options are open…</p>}
+    {mode === "register" && canRegister && kind === null && <p role="alert" className="rounded border border-red-300 bg-red-50 p-2">Registration is not open right now.</p>}
+    <form onSubmit={submit} noValidate className="space-y-3">
+      <div><label htmlFor="auth-username" className="block font-medium">Username</label>
+        <input id="auth-username" name="username" className={input} value={username} onChange={e => setUsername(e.target.value)} required autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} maxLength={USERNAME_MAX}
+          aria-invalid={Boolean(usernameIssue)} aria-describedby={usernameIssue ? "auth-username-error" : undefined} />
+        {usernameIssue && <p id="auth-username-error" className="mt-1 text-sm text-red-800">{usernameIssue}</p>}</div>
+      <div><label htmlFor="auth-password" className="block font-medium">Password</label>
+        <div className="relative">
+          <input id="auth-password" name="password" className={`${input} pr-20`} type={showPassword ? "text" : "password"} value={password} onChange={e => setPassword(e.target.value)} required
+            minLength={mode === "login" ? undefined : PASSWORD_MIN} maxLength={PASSWORD_MAX} autoComplete={mode === "login" ? "current-password" : "new-password"} aria-invalid={Boolean(passwordIssue)}
+            aria-describedby={`auth-password-help${passwordIssue ? " auth-password-error" : ""}`} />
+          <button type="button" className="absolute inset-y-0 right-2 my-auto h-7 rounded px-2 text-sm underline" onClick={() => setShowPassword(v => !v)}
+            aria-pressed={showPassword} aria-controls="auth-password" aria-label={showPassword ? "Hide password" : "Show password"}>{showPassword ? "Hide" : "Show"}</button>
+        </div>
+        <p id="auth-password-help" className="mt-1 text-sm text-slate-600">{mode === "login" ? "Enter the password for this account." : passwordHint()}</p>
+        {passwordIssue && <p id="auth-password-error" className="mt-1 text-sm text-red-800">{passwordIssue}</p>}</div>
+      {mode === "register" && kind === "business" && <>
+        <div><label htmlFor="auth-unit" className="block font-medium">Unit name</label>
+          <input id="auth-unit" className={input} value={unit} onChange={e => setUnit(e.target.value)} required aria-invalid={Boolean(unitIssue)} aria-describedby={unitIssue ? "auth-unit-error" : undefined} />
+          {unitIssue && <p id="auth-unit-error" className="mt-1 text-sm text-red-800">{unitIssue}</p>}</div>
+        <div><label htmlFor="auth-city" className="block font-medium">City <span className="font-normal text-slate-600">(optional)</span></label>
+          <input id="auth-city" className={input} value={city} onChange={e => setCity(e.target.value)} autoComplete="address-level2" /></div>
+        <div><label htmlFor="auth-gstin" className="block font-medium">GSTIN <span className="font-normal text-slate-600">(optional, format check only)</span></label>
+          <input id="auth-gstin" className={input} value={gstin} onChange={e => setGstin(e.target.value.toUpperCase())} maxLength={15} autoCapitalize="characters" spellCheck={false} /></div>
+        <p className="text-sm text-amber-900">Business verification is a mock format check only; it does not verify documents or registry records.</p>
+      </>}
+      {mode === "register" && kind === "trial" && <p className="text-sm text-amber-900">Trial data is fictional. No outbound WhatsApp action is available in a trial workspace.</p>}
+      {error && <p role="alert" className="rounded border border-red-300 bg-red-50 p-2">{error}</p>}
+      {notice && <p role="status" className="rounded bg-slate-100 p-2">{notice}</p>}
+      <button className={`${button} w-full`} disabled={busy || (mode === "register" && !kind)} aria-busy={busy}>
+        {busy ? (mode === "login" ? "Signing in…" : "Creating workspace…") : mode === "login" ? "Sign in" : kind === "trial" ? "Create trial workspace" : "Create account"}</button>
+    </form>
+    {mode === "login" && <details className="rounded border bg-slate-50 p-3 text-sm">
+      <summary className="cursor-pointer font-medium">Forgot your password?</summary>
+      <p className="mt-2 text-slate-700">This staging build has no self-service reset and sends no email. Ask the staging operator to reset it from the server; that also signs out every existing session of the account.</p>
+    </details>}
+  </section>;
 }
+
 
 function Activity({ userId, workspaceId }: { userId: string; workspaceId: string }) {
   const [text, setText] = useState(""); const [submission, setSubmission] = useState<{ text: string | null; key: string } | null>(null);

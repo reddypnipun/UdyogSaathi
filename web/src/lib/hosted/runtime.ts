@@ -49,9 +49,11 @@ export class HostedClient {
       if (!response.ok) {
         let detail = response.statusText || `HTTP ${response.status}`;
         try { const data = await response.json(); detail = typeof data.detail === "string" ? data.detail : detail; } catch { /* preserve status */ }
+        const retry = Number(response.headers.get("retry-after"));
+        const retryAfter = Number.isFinite(retry) && retry > 0 ? Math.ceil(retry) : null;
         if (epoch === this.generation && response.status === 401 && path !== "/auth/login") this.setSession(null);
         if (epoch === this.generation && response.status === 409 && workspace && detail === "The selected workspace has changed. Reload and choose a workspace.") void this.restore().catch(() => {});
-        throw new ApiError(response.status, detail);
+        throw new ApiError(response.status, detail, retryAfter);
       }
       const data = await response.json() as T;
       if (workspace && epoch !== this.generation) throw new ApiError(409, "Workspace changed. Reload this view.");

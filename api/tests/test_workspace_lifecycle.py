@@ -309,13 +309,25 @@ def test_registration_attempts_are_durably_throttled_per_address(db):
     for _ in range(3):
         with pytest.raises(wl.UsernameUnavailable):  # failed attempts count too (no free enumeration)
             reg.register(kind="trial", username="asha", password=PW, client="203.0.113.5")
-    with pytest.raises(wl.RegistrationThrottled):
+    with pytest.raises(wl.RegistrationThrottled) as blocked:
         reg.register(kind="trial", username="other", password=PW, client="203.0.113.5")
+    assert 0 < blocked.value.retry_after <= 30 * 60  # the temporary cooldown is reported, never open-ended
     assert len(prov.calls) == 3
     fresh = _registration(db, RecordingProvisioner())  # a new process: the block is in the database, not memory
     with pytest.raises(wl.RegistrationThrottled):
         fresh.register(kind="trial", username="other", password=PW, client="203.0.113.5")
     fresh.register(kind="trial", username="other", password=PW, client="198.51.100.7")  # another address
+
+
+def test_the_default_registration_throttle_allows_a_small_team_and_is_still_bounded(db):
+    """Regression (staging acceptance): the old default (five per address per hour, one-hour block) locked an operator
+    out after testing a handful of fictional accounts. The default now admits ten, still bounded, with a short block."""
+    pol = wl.RegistrationPolicy(kinds=frozenset({"trial"}), capacity=wl.Capacity(20, 20, 10)).throttle
+    bucket = [("reg_addr", "a" * 64)]
+    assert all(db.cp.reserve_attempt(bucket, db.clock(), pol) for _ in range(10))
+    refused = db.cp.reserve_attempt(bucket, db.clock(), pol)
+    assert not refused and refused.retry_at is not None
+    assert cp.retry_after_seconds(refused.retry_at, db.clock()) == 10 * 60
 
 
 def test_registration_concurrency_is_bounded_and_refuses_instead_of_queueing(db):
@@ -336,6 +348,32 @@ def test_registration_concurrency_is_bounded_and_refuses_instead_of_queueing(db)
         t.join(10)
     assert not t.is_alive()
     reg.register(kind="trial", username="third", password=PW, client="192.0.2.3")  # the slot was released
+
+
+def test_a_busy_registration_costs_no_attempt(db):
+    """A 503 (concurrency slot full) created nothing and checked nothing, so it must not eat into the address
+    budget: otherwise two people starting together could push each other into a cooldown."""
+    entered, release = threading.Event(), threading.Event()
+
+    def gate():
+        entered.set()
+        assert release.wait(10)
+    reg = _registration(db, RecordingProvisioner(gate=gate), max_concurrent=1)
+    t = threading.Thread(target=lambda: reg.register(kind="trial", username="first", password=PW, client="192.0.2.1"))
+    t.start()
+    try:
+        assert entered.wait(10)
+        for _ in range(3):
+            with pytest.raises(wl.RegistrationBusy):
+                reg.register(kind="trial", username="second", password=PW, client="192.0.2.2")
+    finally:
+        release.set()
+        t.join(10)
+    with db.admin.connect() as c:
+        rows = list(c.execute(select(cp.login_throttle.c.attempts)
+                              .where(cp.login_throttle.c.bucket == auth._bucket("reg_addr", "192.0.2.2")))
+                    .scalars())
+    assert rows and all(a == 0 for a in rows)  # three busy answers, not three attempts
 
 
 # ================================================================ migrations (mechanism; no real historical step)
@@ -465,8 +503,8 @@ def test_register_maps_outcomes_to_fixed_answers(onboarding, exc, status):
 
 def test_register_policy_errors_are_422_and_name_the_rule_only(onboarding):
     r = call(onboarding, "POST", "/auth/register",
-             json_body={"kind": "trial", "username": "newbie", "password": "tooshort"})
-    assert r.status_code == 422 and "10 characters" in r.json()["detail"] and "tooshort" not in r.text
+             json_body={"kind": "trial", "username": "newbie", "password": "short77"})
+    assert r.status_code == 422 and "8 characters" in r.json()["detail"] and "short77" not in r.text
 
 
 def test_a_registered_trial_owner_reaches_only_their_own_workspace(onboarding):

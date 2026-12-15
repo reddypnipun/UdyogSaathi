@@ -49,8 +49,12 @@ NO_STORE = {"Cache-Control": "no-store"}
 BAD_REQUEST = "Invalid request."
 
 
-def _reply(status: int, body: dict, *, cookie: Optional[str] = None) -> JSONResponse:
-    resp = JSONResponse(body, status_code=status, headers=NO_STORE)
+def _reply(status: int, body: dict, *, cookie: Optional[str] = None,
+           retry_after: Optional[int] = None) -> JSONResponse:
+    headers = dict(NO_STORE)
+    if isinstance(retry_after, int) and retry_after > 0:
+        headers["Retry-After"] = str(retry_after)  # a temporary cooldown, never a permanent refusal
+    resp = JSONResponse(body, status_code=status, headers=headers)
     if cookie is not None:
         resp.headers.append("set-cookie", cookie)
     return resp
@@ -60,7 +64,7 @@ def _refused(exc: BaseException) -> JSONResponse:
     if isinstance(exc, AuthFailed):
         return _reply(401, {"detail": str(exc)})
     if isinstance(exc, AuthThrottled):
-        return _reply(429, {"detail": str(exc)})
+        return _reply(429, {"detail": str(exc)}, retry_after=exc.retry_after)
     if isinstance(exc, AuthBusy):
         return _reply(503, {"detail": str(exc)})
     if isinstance(exc, wc.HostedModeUnavailable):
@@ -180,8 +184,10 @@ async def session(request: Request):
 # ---------------------------------------------------------------- 5.5 onboarding (public; disabled unless configured)
 def _onboarding_refused(exc: BaseException) -> JSONResponse:
     from api import workspace_lifecycle as wl
+    if isinstance(exc, wl.RegistrationThrottled):
+        return _reply(429, {"detail": str(exc)}, retry_after=exc.retry_after)
     for kind, status in ((wl.RegistrationClosed, 404), (wl.InvalidRegistration, 422), (wl.UsernameUnavailable, 409),
-                         (wl.RegistrationThrottled, 429), (wl.CapacityReached, 503), (wl.RegistrationBusy, 503),
+                         (wl.CapacityReached, 503), (wl.RegistrationBusy, 503),
                          (wl.ProvisioningFailed, 503)):
         if isinstance(exc, kind):
             return _reply(status, {"detail": str(exc)})

@@ -61,7 +61,8 @@ from urllib.parse import urlsplit
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
-from api.control_plane import (ControlPlane, LoginUser, MembershipView, ThrottlePolicy, utc_now)
+from api.control_plane import (ControlPlane, LoginUser, MembershipView, ThrottlePolicy, retry_after_seconds,
+                               utc_now)
 from api.workspace_context import (AmbiguousRequest, AuthenticationRequired, HostedRequest, Principal,
                                    RequestForgeryRefused, WorkspaceAccessRefused, WorkspaceRef,
                                    WorkspaceSelectionConflict, is_valid_workspace_id)
@@ -83,7 +84,7 @@ _CSRF_CONTEXT = b"udyog-csrf-v1"
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 USERNAME_RE = re.compile(r"[a-z0-9._-]{3,32}")
-PASSWORD_MIN, PASSWORD_MAX = 10, 128  # Unicode code points after NFC
+PASSWORD_MIN, PASSWORD_MAX = 8, 128  # Unicode code points after NFC (NIST SP 800-63B's single-factor floor)
 PASSWORD_MAX_BYTES = PASSWORD_MAX * 4  # UTF-8 never needs more than 4 bytes per code point
 RAW_PASSWORD_MAX_BYTES = 4 * PASSWORD_MAX_BYTES  # bound before normalisation work (NFC can shrink, rarely grow)
 
@@ -116,8 +117,12 @@ class AuthFailed(Exception):
 
 
 class AuthThrottled(Exception):
-    def __init__(self):
+    """A bucket is blocked. `retry_after` (seconds) is the time until it opens again, when known: the API returns it
+    as Retry-After so a person (and a client) can tell a temporary cooldown from a permanent refusal."""
+
+    def __init__(self, retry_after: Optional[int] = None):
         super().__init__(THROTTLED)
+        self.retry_after = retry_after if isinstance(retry_after, int) and retry_after > 0 else None
 
 
 class AuthBusy(Exception):
@@ -186,7 +191,7 @@ def check_new_password(raw: object, username: str) -> str:
     points; any characters (spaces, emoji, any script) and pasting are fine; no composition rules."""
     pw = normalize_password(raw)
     if len(pw) < PASSWORD_MIN:
-        raise PolicyViolation("passwords are at least 10 characters")
+        raise PolicyViolation(f"passwords are at least {PASSWORD_MIN} characters")
     folded = pw.casefold()
     skel = _skeleton(pw)
     if folded in password_blocklist() or skel in password_blocklist():
@@ -483,10 +488,16 @@ class SessionAuth:
         reservation = self.control.reserve_attempt([("addr", _bucket("addr", address_bucket_value(client))),
                                                     ("user", user_bucket)], self._clock, self._throttle)
         if not reservation:
-            raise AuthThrottled()
+            raise AuthThrottled(retry_after_seconds(reservation.retry_at, self._clock()))
         user = self.control.user_for_login(name)  # its transaction has ended: nothing is held while hashing
         stored = user.password_hash if user is not None and user.status == "active" else None
-        matched, needs_rehash = self.hasher.verify(stored, pw)
+        try:
+            matched, needs_rehash = self.hasher.verify(stored, pw)
+        except AuthBusy:
+            # The password was never checked, so this is not a guess: give the attempt back instead of letting a
+            # busy moment (503) count toward a lockout.
+            self.control.release_attempt(reservation, self._clock)
+            raise
         if not matched or user is None:
             raise AuthFailed()
         rehash = self.hasher.hash(pw) if needs_rehash else None

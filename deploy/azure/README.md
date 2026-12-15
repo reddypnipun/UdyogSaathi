@@ -707,6 +707,48 @@ everyone with `UDYOG_TESTER_CIDRS=''`; the proxy then admits only the operator. 
 never commit it, never paste real addresses into chat or logs, and remove a tester's address when the test session
 ends. A tester's ISP may change their address mid-session; the failure mode is a 403 from Caddy, never wider access.
 
+### Staging account recovery and cooldown clearing (5.13)
+
+There is **no** self-service password recovery in this build: no email, SMS, recovery code, security question or
+username-only reset route. The hosted login form says so and points a person at the operator. Two operator commands
+cover every real case, and neither is a startup hook or a route.
+
+Run both exactly like the other CLI commands (from `/opt/udyogsaathi/release`, both Compose files, the same
+root-only env file). `CONTROL_ADMIN_DATABASE_URL` is the only credential involved and it is never printed.
+
+```bash
+dc=(sudo docker compose --env-file /etc/udyog/compose.env \
+  -f deploy/azure/compose.yaml -f deploy/azure/staging.compose.yaml)
+"${dc[@]}" config --quiet || exit 1
+
+# A forgotten password: prompts twice via getpass, revokes every session of the account in the same transaction.
+"${dc[@]}" run --rm --no-deps api python -m api.auth_admin reset-password --username <account>
+
+# A stuck temporary cooldown (429): deletes throttle counters only, never a password or a session.
+"${dc[@]}" run --rm --no-deps api python -m api.auth_admin clear-throttle --username <account>
+"${dc[@]}" run --rm --no-deps api python -m api.auth_admin clear-throttle --address <tester-public-IPv4>
+```
+
+Procedure:
+
+1. Confirm the request out of band (the person, a known channel). Never reset on an unverified message, and never
+   ask for the old password.
+2. Prefer the interactive prompt. `--password-stdin` exists only for a manager or a test script; it reads exactly
+   one line. A password never goes in argv, a shell variable that is echoed, an issue, a commit, a log or a chat.
+3. The replacement must pass `check_new_password`: 8-128 code points, not in `api/password_blocklist.txt`, not
+   derived from the username, NFC-normalised, at most 512 bytes. A rejection names the rule, never the value.
+4. Hand the new password over through the same private channel as the request. Every existing session of that
+   account is already revoked, so all devices must sign in again.
+5. If the person also sees `429 Too many sign-in attempts`, clear the bucket that is actually blocked: the
+   **username** bucket for repeated guessing of one account, the **address** bucket for repeated attempts from one
+   tester address (several accounts behind one NAT share it). Clearing an address affects every account using it,
+   so clear one, not both, unless the evidence needs both.
+6. Verify from an allowlisted address: sign in once. A `429` now carries `Retry-After` in whole seconds and the login
+   screen shows the wait; a `503` ("busy") no longer consumes an attempt.
+7. Record the account, the time, the reason and which command was used. Do not record the password. Local sign-in
+   throttle defaults are 10 per username and 50 per address per 15-minute window; the registration throttle is 10
+   per address and 100 globally per 30-minute window with a 10-minute block.
+
 ### Remaining deployment gates (5.12)
 
 1. **Credit and continuity.** Confirm remaining Azure for Students credit, both P6 billing lines and the full

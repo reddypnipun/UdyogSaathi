@@ -30,6 +30,16 @@ test("client address for throttling: never the browser's list; one validated edg
   assert.equal(trustedClientAddress(new Headers({ "X-Forwarded-For": "1.1.1.1,  198.51.100.4 " }), true), "198.51.100.4");
   assert.equal(trustedClientAddress(new Headers({ "X-Forwarded-For": "198.51.100.4" }), false), null);
 });
+test("a 429 Retry-After reaches the browser through the proxy", async () => {
+  const fetcher = (async () => new Response(JSON.stringify({ detail: "slow down" }),
+    { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "120" } })) as typeof fetch;
+  const result = await proxyHosted(new Request("https://app.test/api/auth/login", { method: "POST" }),
+    ["auth", "login"], "http://api.internal:8000", fetcher);
+  assert.equal(result.status, 429);
+  assert.equal(result.headers.get("retry-after"), "120");
+  assert.equal(result.headers.get("cache-control"), "no-store");
+});
+
 test("proxy rejects missing target, traversal and oversized request without upstream access", async () => {
   const forbidden = (() => { throw new Error("upstream called"); }) as typeof fetch;
   assert.equal((await proxyHosted(new Request("https://app.test/api/x"), ["x"], undefined, forbidden)).status, 503);

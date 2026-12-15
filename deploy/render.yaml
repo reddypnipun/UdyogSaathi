@@ -1,4 +1,6 @@
-# Staging preparation template. Do not apply while HOSTED_ACTIVATION_ENABLED is False.
+# Historical paid staging preparation template. Do not apply under the absolute ₹0 budget;
+# it contains a paid private service. See docs/deploy/STAGING_5_11_5_12.md section 8.
+# Do not apply while HOSTED_ACTIVATION_ENABLED is False.
 # Operator steps and provider feasibility gates: docs/deploy/RUNBOOK.md.
 # Private API is reachable only from the public web service's server-side /api proxy.
 services:
@@ -8,9 +10,12 @@ services:
     dockerfilePath: ./docker/api.Dockerfile
     dockerContext: .
     region: singapore
-    plan: 1c-2g
+    # Smallest paid instance (private services have no Free type). Raise to 1c-2g if memory alerts fire.
+    # Plan identifiers must be confirmed when the Blueprint is validated (docs/deploy/STAGING_5_11_5_12.md, R2).
+    plan: 0.5c-512mb
     numInstances: 1
-    healthCheckPath: /health
+    # No healthCheckPath: private services only support Render's default TCP check. Uvicorn binds only after
+    # the hosted lifespan succeeds; HTTP readiness (/health) is monitored externally through web /api/health.
     maxShutdownDelaySeconds: 60
     autoDeployTrigger: "off"
     buildFilter:
@@ -20,12 +25,14 @@ services:
         value: hosted
       - key: UDYOG_PUBLIC_ORIGINS
         sync: false  # Exact HTTPS origin of the public web service; no path or wildcard.
+      # Render has no outbound IPv6 and Supabase direct is IPv6-only without the IPv4 add-on: use the IPv4 shared
+      # pooler, username <role>.<project-ref>, database per STAGING_5_11_5_12.md, sslmode=require.
       - key: CONTROL_ADMIN_DATABASE_URL
-        sync: false  # Non-superuser control-schema owner, DIRECT connection; registration only.
+        sync: false  # Non-superuser control-schema owner, SESSION pooler (port 5432); registration only.
       - key: CONTROL_RUNTIME_DATABASE_URL
-        sync: false  # Restricted control role on transaction pooler.
+        sync: false  # Restricted control role, TRANSACTION pooler (port 6543).
       - key: WORKSPACE_RUNTIME_DATABASE_URL
-        sync: false  # Restricted workspace role on transaction pooler.
+        sync: false  # Restricted workspace role, TRANSACTION pooler (port 6543).
       - key: REGISTRATION_KINDS
         value: business,trial
       - key: REGISTRATION_MAX_ACCOUNTS
@@ -75,9 +82,12 @@ services:
     dockerfilePath: ./docker/web.Dockerfile
     dockerContext: ./web
     region: singapore
-    plan: 0.5c-512mb
+    # Free web services may SEND private-network requests to paid services in the same region (verified).
+    # Staging only: spins down after 15 idle minutes (about one minute to wake). Use 0.5c-512mb to avoid that.
+    plan: free
     numInstances: 1
-    healthCheckPath: /api/health
+    # Web-local path: an API outage must not restart the web service. Watch /api/health with an external monitor.
+    healthCheckPath: /activity
     maxShutdownDelaySeconds: 30
     autoDeployTrigger: "off"
     buildFilter:
@@ -90,6 +100,6 @@ services:
       - key: NEXT_PUBLIC_API_URL
         value: /api  # Public same-origin path only, compiled at build time.
       - key: UDYOG_API_INTERNAL_URL
-        sync: false  # Server-only private API root, e.g. http://<private-host>:<port>/.
+        sync: false  # Server-only: the API's Connect > Internal address as http://<internal-host>:<port>/.
       - key: UDYOG_TRUST_EDGE_FORWARDED_FOR
         value: "0"  # 1 only after staging verifies Render's edge APPENDS the client address (RUNBOOK "Client address").

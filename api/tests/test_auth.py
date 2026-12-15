@@ -108,6 +108,18 @@ def test_new_password_policy_accepts_passphrases_in_any_script_and_refuses_weak_
             auth.check_new_password(bad, "asha")
 
 
+def test_the_minimum_new_password_length_is_eight_and_login_never_applies_it(env):
+    """One number everywhere the UI, the API and the operator CLI set a password; an account created under an older,
+    longer minimum still signs in because login verifies the stored credential and never re-applies today's rule."""
+    assert auth.PASSWORD_MIN == 8
+    assert auth.check_new_password("8chars!!", "asha") == "8chars!!"  # exactly eight code points
+    with pytest.raises(auth.PolicyViolation) as e:
+        auth.check_new_password("7chars!", "asha")
+    assert "8 characters" in str(e.value)
+    env.adm.create_user(auth.new_user_id(), "legacy", env.hasher.hash("old-pw"))
+    assert env.auth.login("legacy", "old-pw").token
+
+
 def test_the_blocklist_is_local_reasonably_sized_and_normalised():
     words = auth.password_blocklist()
     assert 300 <= len(words) <= 100_000 and "password" in words and "udyogsaathi" in words
@@ -333,6 +345,23 @@ def test_username_throttle_blocks_even_the_right_password_then_expires(env):
     assert env.auth.login("asha", GOOD_PW, client="203.0.113.2").token
 
 
+def test_the_default_throttle_does_not_lock_an_operator_out_after_five_attempts(env):
+    """Staging acceptance regression: the operator reported being locked out after 4-5 sign-in attempts across
+    different accounts. With the shipped defaults (10 per username, 50 per address per 15 minutes) five misses from
+    one address, spread over five accounts, leave every account usable: only the real spray limit blocks."""
+    policy = cp.ThrottlePolicy()
+    assert (policy.user_limit, policy.addr_limit) == (10, 50)  # bounded, and far above a person testing
+    default = auth.SessionAuth(env.cp, origins=auth.OriginPolicy([ORIGIN]), hasher=env.hasher, clock=env.clock,
+                               throttle=policy)
+    make_user(env)
+    for i in range(5):
+        with pytest.raises(auth.AuthFailed):
+            default.login(f"tester{i}", OTHER_PW, client="198.51.100.60")
+    assert default.login("asha", GOOD_PW, client="198.51.100.60").token  # the sixth attempt still works
+    with pytest.raises(auth.AuthFailed):  # and the budget is not unlimited
+        default.login("asha", OTHER_PW, client="198.51.100.60")
+
+
 def test_address_throttle_limits_spraying_across_usernames(env):
     for i in range(20):
         with pytest.raises(auth.AuthFailed):
@@ -398,6 +427,40 @@ def test_concurrent_wrong_passwords_never_exceed_the_reserved_attempts(env):
         t.join(60)
     assert sorted(outcomes) == ["AuthFailed"] * 5 + ["AuthThrottled"] * 7
     assert len(env.hasher.verifications) == 5  # reserved BEFORE hashing: never more verifications than the limit
+
+
+def test_a_throttled_login_reports_when_the_cooldown_ends(env):
+    """A 429 must be actionable: the caller learns how long the temporary block lasts, and the same correct password
+    works once it has passed (never a permanent lockout)."""
+    make_user(env)
+    for _ in range(5):
+        with pytest.raises(auth.AuthFailed):
+            env.auth.login("asha", OTHER_PW, client="203.0.113.9")
+    with pytest.raises(auth.AuthThrottled) as e:
+        env.auth.login("asha", OTHER_PW, client="203.0.113.9")
+    assert 1 <= e.value.retry_after <= 15 * 60
+    env.clock.advance(minutes=15, seconds=1)
+    assert env.auth.login("asha", GOOD_PW, client="203.0.113.9").token
+
+
+def test_a_busy_hasher_does_not_consume_a_login_attempt(env):
+    """A 503 (hash limiter busy) is not a password guess: its reservation is given back, so a slow moment cannot lock
+    the owner out."""
+    make_user(env)
+    saved = env.auth.hasher
+
+    class Busy(auth.CredentialHasher):
+        def verify(self, stored, pw):
+            raise auth.AuthBusy()
+
+    env.auth.hasher = Busy()
+    with pytest.raises(auth.AuthBusy):
+        env.auth.login("asha", GOOD_PW, client="203.0.113.8")
+    env.auth.hasher = saved
+    with env.admin.connect() as c:
+        attempts = list(c.execute(select(cp.login_throttle.c.attempts)).scalars())
+    assert attempts and all(a == 0 for a in attempts)  # no attempt was consumed
+    assert env.auth.login("asha", GOOD_PW, client="203.0.113.8").token
 
 
 @pytest.mark.parametrize("race", ["reset", "suspend", "suspend_then_reactivate", "block"])

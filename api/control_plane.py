@@ -37,7 +37,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from sqlalchemy import (BigInteger, Boolean, CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, MetaData,
                         PrimaryKeyConstraint, String, Table, UniqueConstraint, and_, delete, func, inspect as sa_inspect,
@@ -656,13 +656,27 @@ class Reservation:
     """The outcome of reserve_attempt. Truthy only when every bucket accepted the attempt. `at` is the latest time
     the reservation was decided at (read after its row locks were held); `buckets` the (kind, bucket, window_start)
     triples that counted it: the EXACT window each bucket counted it in (5.4 closure: one shared time could match a
-    newer window of a bucket decided earlier), so a successful login releases exactly its own attempts."""
+    newer window of a bucket decided earlier), so a successful login releases exactly its own attempts. `retry_at`
+    is set only on a refusal: the time the blocking bucket opens again (never a guess, never permanent), so the API
+    can answer 429 with retry information."""
     ok: bool
     at: Optional[datetime] = None
     buckets: tuple = ()
+    retry_at: Optional[datetime] = None
 
     def __bool__(self) -> bool:
         return self.ok
+
+
+def retry_after_seconds(retry_at: Optional[datetime], now: datetime) -> Optional[int]:
+    """Whole seconds a client should wait, or None when there is nothing to wait for. Rounded UP (a client told to
+    wait one second never retries against a bucket that is still closed) and never below 1."""
+    if not isinstance(retry_at, datetime) or not isinstance(now, datetime):
+        return None
+    remaining = (retry_at - now).total_seconds()
+    if remaining <= 0:
+        return 1
+    return max(1, int(remaining) + (1 if remaining % 1 else 0))
 
 
 Clock = Callable[[], datetime]
@@ -714,7 +728,7 @@ class ControlPlane:
                 at = t if at is None else max(at, t)
                 blocked_until = aware(row.blocked_until)
                 if blocked_until is not None and blocked_until > t:
-                    return Reservation(False, at, tuple(counted))
+                    return Reservation(False, at, tuple(counted), retry_at=blocked_until)
                 attempts, window_start = row.attempts, aware(row.window_start)
                 if window_start + policy.window <= t or blocked_until is not None:
                     attempts, window_start = 0, t  # a new window (also after a block has expired)
@@ -724,13 +738,21 @@ class ControlPlane:
                     attempts=attempts, window_start=window_start, updated_at=t,
                     blocked_until=(t + policy.block) if over else None))
                 if over:
-                    return Reservation(False, at, tuple(counted))
+                    return Reservation(False, at, tuple(counted), retry_at=t + policy.block)
                 counted.append((kind, bucket, window_start))
         return Reservation(True, at, tuple(counted))
 
     def bucket_blocked(self, conn: Connection, bucket: str, now: datetime) -> bool:
         row = conn.execute(select(login_throttle.c.blocked_until).where(login_throttle.c.bucket == bucket)).first()
         return row is not None and row.blocked_until is not None and aware(row.blocked_until) > now
+
+    def release_attempt(self, reservation: Reservation, now: "datetime | Clock") -> None:
+        """Give back exactly the attempts this reservation counted. Used when no credential was actually checked
+        (a busy hash limiter is not a password guess): a 503 must never consume a login attempt. A WRONG password
+        is never released."""
+        if reservation and reservation.buckets:
+            with _transaction(self._engine) as conn:
+                self._release(conn, reservation, _time(now))
 
     @staticmethod
     def _release(conn: Connection, reservation: Reservation, now: datetime) -> None:
@@ -1185,6 +1207,15 @@ class ControlAdmin:
             if n != 1:
                 raise AdminRefused("no such membership")
 
+    def clear_throttle(self, buckets: Iterable[str]) -> int:
+        """Operator remedy for a stuck TEMPORARY cooldown: delete exactly the named throttle buckets (already-hashed
+        bucket names). Never touches passwords, sessions or workspace data."""
+        names = [b for b in buckets if isinstance(b, str) and b]
+        if not names:
+            return 0
+        with _transaction(self._engine) as conn:
+            return conn.execute(delete(login_throttle).where(login_throttle.c.bucket.in_(names))).rowcount
+
     def prune(self, *, keep: timedelta = timedelta(days=30)) -> tuple[int, int]:
         """Maintenance: delete sessions that ended more than `keep` ago and idle throttle rows. Returns counts."""
         now = self._clock()
@@ -1480,7 +1511,8 @@ __all__ = [
     "CONTROL_SCHEMA", "CONTROL_SCHEMA_VERSION", "CONTROL_ENGINE", "CONTROL_TABLES", "CONTROL_GRANTS",
     "CONTROL_USER_UPDATE_COLUMNS", "control_metadata", "workspaces", "users", "memberships", "sessions",
     "login_throttle", "control_meta", "make_control_engine", "HostedEngines", "ControlPlane", "ControlPlaneDirectory",
-    "ControlAdmin", "ThrottlePolicy", "Reservation", "LoginUser", "SessionState", "IssuedRow", "MembershipView",
+    "ControlAdmin", "ThrottlePolicy", "Reservation", "retry_after_seconds", "LoginUser", "SessionState", "IssuedRow",
+    "MembershipView",
     "MigrationPlan",
     "plan_control_migration", "apply_control_migrations", "verify_control_schema", "grant_control_runtime",
     "evaluate_control_role", "evaluate_runtime_exclusion", "check_control_role", "check_runtime_exclusion",

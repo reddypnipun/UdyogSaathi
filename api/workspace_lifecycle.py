@@ -76,8 +76,11 @@ class RegistrationClosed(LifecycleError):
 
 
 class RegistrationThrottled(LifecycleError):
-    def __init__(self):
+    """A registration bucket is blocked. `retry_after` (seconds) is the time until it opens again, when known."""
+
+    def __init__(self, retry_after: Optional[int] = None):
         super().__init__("too many registration attempts; try again later")
+        self.retry_after = retry_after if isinstance(retry_after, int) and retry_after > 0 else None
 
 
 class RegistrationBusy(LifecycleError):
@@ -364,8 +367,10 @@ class _Extension:
 # ---------------------------------------------------------------- self-service registration
 @dataclass(frozen=True)
 class RegistrationThrottle(cp.ThrottlePolicy):
-    """Durable registration throttle (control-plane rows): per client address and one global bucket."""
-    reg_addr_limit: int = 5
+    """Durable registration throttle (control-plane rows): per client address and one global bucket. Ten per address
+    per window is enough for a real team behind one NAT (the old five-per-hour blocked an operator testing a handful
+    of fictional accounts for a full hour) while still bounding mass account creation."""
+    reg_addr_limit: int = 10
     reg_all_limit: int = 100
 
     def limit(self, kind: str) -> int:
@@ -382,7 +387,7 @@ class RegistrationPolicy:
     derived from the 5.2 proof of concept). Provider quotas and the operating reserve are 5.8's, not this."""
     kinds: frozenset = frozenset()
     capacity: Capacity = Capacity()
-    throttle: RegistrationThrottle = RegistrationThrottle(window=timedelta(hours=1), block=timedelta(hours=1))
+    throttle: RegistrationThrottle = RegistrationThrottle(window=timedelta(minutes=30), block=timedelta(minutes=10))
     max_concurrent: int = 2
 
     def __post_init__(self):
@@ -471,13 +476,20 @@ class Registration:
         else:
             profile = None
         addr = auth._bucket("reg_addr", auth.address_bucket_value(client))  # noqa: SLF001 - the shared bucket hash
-        if not self._control.reserve_attempt([("reg_addr", addr), ("reg_all", auth._bucket("reg_all", "all"))],
-                                             self._clock, self.policy.throttle):
-            raise RegistrationThrottled()
-        with self._slot():
-            password_hash = self._hasher.hash(pw)  # outside any transaction
-            done = self._provisioner.provision(kind=kind, profile=profile, account=NewAccount(name, password_hash),
-                                               capacity=self.policy.capacity)
+        reservation = self._control.reserve_attempt([("reg_addr", addr), ("reg_all", auth._bucket("reg_all", "all"))],
+                                                    self._clock, self.policy.throttle)
+        if not reservation:
+            raise RegistrationThrottled(cp.retry_after_seconds(reservation.retry_at, self._clock()))
+        try:
+            with self._slot():
+                password_hash = self._hasher.hash(pw)  # outside any transaction
+                done = self._provisioner.provision(kind=kind, profile=profile, account=NewAccount(name, password_hash),
+                                                   capacity=self.policy.capacity)
+        except RegistrationBusy:
+            # A busy moment checked no password and created nothing (and is no username signal): give the attempts
+            # back so a second person starting at the same time cannot use up somebody else's budget.
+            self._control.release_attempt(reservation, self._clock)
+            raise
         log.info("registration: a %s workspace was created", kind)
         return Registered(name, done.workspace_id, kind, done.verification)
 

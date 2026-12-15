@@ -2,7 +2,7 @@
 import { isIP } from "node:net";
 
 const FORWARD = ["accept", "content-type", "cookie", "origin", "x-csrf-token", "x-udyog-workspace"];
-const RETURN = ["content-type", "set-cookie", "cache-control", "x-content-type-options"];
+const RETURN = ["content-type", "set-cookie", "cache-control", "retry-after", "x-content-type-options"];
 const BODY_LIMIT = 16 * 1024;
 
 // The client address the API's login/registration throttle buckets by. The browser's own X-Forwarded-For is never

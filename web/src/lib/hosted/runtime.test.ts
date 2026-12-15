@@ -48,6 +48,19 @@ test("login, workspace switch and logout invalidate old responses", async () => 
   assert.deepEqual(calls.slice(0, 2), ["/auth/login", "/contacts"]);
 });
 
+test("a temporary 429 keeps its Retry-After for the screen to explain", async () => {
+  const fetcher = async (path: string | URL | Request) => String(path) === "/auth/login"
+    ? new Response(JSON.stringify({ detail: "Too many sign-in attempts. Try again later." }),
+      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "90" } })
+    : json(a);
+  const client = new HostedClient("", fetcher as typeof fetch);
+  await assert.rejects(client.login("owner", "password1234"), (error: unknown & { status: number; retryAfter: number }) =>
+    error.status === 429 && error.retryAfter === 90);
+  const bare = new HostedClient("", (async () => new Response(JSON.stringify({ detail: "busy" }),
+    { status: 503, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch);
+  await assert.rejects(bare.request("GET", "/auth/session"), (error: unknown & { retryAfter: unknown }) => error.retryAfter === null);
+});
+
 test("expired session clears account, while network loss preserves it", async () => {
   let status = 200;
   const fetcher = async (path: string | URL | Request) => { if (String(path) === "/auth/login") return json(a); if (status === 0) throw new Error("offline"); return json({ detail: "expired" }, status); };

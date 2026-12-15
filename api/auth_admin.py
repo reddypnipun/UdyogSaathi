@@ -17,6 +17,8 @@
   set-status --username U --status active|suspended|disabled   (revokes every session of the account)
   add-membership --username U --workspace-id ID --role owner|member
   remove-membership --username U --workspace-id ID
+  clear-throttle --username U [--address IP]     clear a stuck TEMPORARY login/registration cooldown (never a
+                                                password, session or data change); no arguments = nothing
   prune                                        delete long-ended sessions and idle throttle rows
   5.5 workspace lifecycle (admin engine, DIRECT connection):
   provision-workspace --kind business|trial --runtime-role R [--unit-name N] [--city C] [--gstin G] [--owner U]
@@ -125,6 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("remove-membership")
     d.add_argument("--username", required=True)
     d.add_argument("--workspace-id", required=True)
+    c = sub.add_parser("clear-throttle")
+    c.add_argument("--username")
+    c.add_argument("--address", help="the client IP the throttle bucket was keyed by")
     sub.add_parser("prune")
     # 5.5 lifecycle
     v = sub.add_parser("provision-workspace")
@@ -173,7 +178,7 @@ def _dispatch(args, admin_engine_factory, read_password, stdin, out, hasher) -> 
         print("privileges: ok" if not problems else f"privileges: {len(problems)} problem(s)", file=out)
         return 0 if not problems else 1
 
-    username = canonical_username(args.username) if hasattr(args, "username") else None
+    username = canonical_username(args.username) if getattr(args, "username", None) else None
     new_password = None
     if args.command in ("create-user", "reset-password"):
         new_password = _read_new_password(args, username, read_password, stdin)  # before any connection is made
@@ -228,6 +233,17 @@ def _dispatch(args, admin_engine_factory, read_password, stdin, out, hasher) -> 
         elif args.command == "remove-membership":
             admin.remove_membership(username, args.workspace_id)
             print(f"user {username}: no longer a member of {args.workspace_id}", file=out)
+        elif args.command == "clear-throttle":
+            from api.auth import _bucket, address_bucket_value
+            if not args.username and not args.address:
+                raise CommandRefused("clear-throttle needs --username and/or --address")
+            buckets = [_bucket("user", username)] if username else []
+            if args.address:
+                address = address_bucket_value(args.address)
+                if address == "unknown":
+                    raise CommandRefused("--address must be a plain IP address")
+                buckets += [_bucket("addr", address), _bucket("reg_addr", address)]
+            print(f"throttle: {admin.clear_throttle(buckets)} row(s) cleared", file=out)
         elif args.command == "prune":
             s, t = admin.prune()
             print(f"pruned: {s} session(s), {t} throttle row(s)", file=out)

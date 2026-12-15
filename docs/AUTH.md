@@ -57,12 +57,14 @@ Same-origin deployment behind one reverse proxy (dashboard and API on one origin
   server-side, and activity never revives a revoked or expired session.
 - Logout revokes the current session only. A password reset or any status change bumps `credential_version` and
   revokes every session of the user in the same transaction.
-- Passwords are normalised to NFC, must be 10–128 code points and at most 512 bytes, and are never truncated. There
+- Passwords are normalised to NFC, must be 8–128 code points and at most 512 bytes, and are never truncated. There
   are no composition rules and no expiry. The local blocklist (`api/password_blocklist.txt`) and checks against the
   username apply.
-- The 10-character minimum is an explicit project decision. It is **below** the current NIST SP 800-63B-4 minimum
-  of 15 characters for a password used as a single factor. Raising it is a one-constant change (`PASSWORD_MIN`) and
-  is recommended before any deployment that is not a supervised trial.
+- The 8-character minimum matches NIST SP 800-63B's floor for a single factor and is the one constant shared by
+  registration, the operator CLI and the registration form (`PASSWORD_MIN`). It is **below** the 15-character guidance for
+  a password used alone, so the blocklist, the Argon2id cost and the throttle remain part of the defence. Signing in
+  only verifies the stored credential and never re-applies the minimum (the sign-in form only requires a value), so an
+  account created under an older rule still works.
 - Hashing uses Argon2id with m=19456 KiB, t=2, p=1. At most 2 hashes run concurrently, with up to 8 waiting for at
   most 5 s each. Stored hash parameters are checked against bounds before verification.
 - Login attempts are reserved atomically per client address and per username *before* hashing (in-flight attempts
@@ -83,8 +85,12 @@ Same-origin deployment behind one reverse proxy (dashboard and API on one origin
   the same Argon2id work and get the same message.
 - **Deliberate throttling: 429.** Returned *before* any hashing, with its own message, when a bucket is blocked or
   over its limit. It reveals that the address or username is throttled, never whether the account exists: buckets
-  exist for any submitted username.
-- **Busy: 503.** The hashing limiter is full; try again later.
+  exist for any submitted username. The response carries `Retry-After` (whole seconds until that block ends), so a
+  person can tell a temporary cooldown from a permanent refusal; the block is never permanent.
+- **Busy: 503.** The hashing limiter is full; try again later. A busy answer checked no credential, so its reserved
+  attempt is given back: a slow moment never counts as a wrong password and cannot cause a lockout.
+- **Operator relief.** A stuck temporary cooldown can be cleared without touching a password or session:
+  `python -m api.auth_admin clear-throttle --username U [--address IP]`.
 
 ## Time
 
@@ -101,9 +107,12 @@ Same-origin deployment behind one reverse proxy (dashboard and API on one origin
 ## Recovery
 
 Recovery is operator-only: `python -m api.auth_admin reset-password --username U` sets a final replacement password
-through a secure prompt and revokes all of that user's sessions. There is no self-service password recovery, email or
-SMS. Batch 5.5 adds optional public registration, disabled by default; see `docs/ONBOARDING.md` for its exact API
-contract and mock business verification. Registration creates no session; the client logs in afterward.
+through a secure prompt and revokes all of that user's sessions. There is no self-service password recovery, email,
+SMS, recovery code or security question, and no route accepts a username alone. A password reset never bypasses the
+login throttle or the blocklist. The exact staging procedure is in `docs/deploy/STAGING_5_11_5_12.md` section 11.
+Batch 5.5 adds optional public registration, disabled by default; see `docs/ONBOARDING.md` for its exact API
+contract and mock business verification. Registration creates no session; the client signs in afterward, and the
+hosted screen does that automatically with the credentials just used.
 
 ## Database roles
 

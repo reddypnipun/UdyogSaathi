@@ -85,20 +85,31 @@ alone cannot prove network topology.
 
 | Status | Meaning |
 |---|---|
-| 201 | `{"username", "workspace_id", "kind", "verification", "verification_is_mock": true, "next": "login"}`. **No session or cookie**: call `POST /auth/login` next |
+| 201 | `{"username", "workspace_id", "kind", "verification", "verification_is_mock": true, "next": "login"}`. **No session or cookie**: call `POST /auth/login` next (the hosted screen does this automatically with the same credentials) |
 | 400 / 413 / 415 | malformed, too large, not JSON |
 | 403 | Origin refused |
 | 404 | registration disabled, or that kind not offered |
 | 409 | username unavailable (generic; also the answer to a repeated registration) |
-| 422 | policy (username form, password at least 10 characters and the 5.4 password rules, business fields). The rule is named; the value is never echoed |
-| 429 | throttled (durable, per client address and global) |
+| 422 | policy (username form, password at least 8 characters and the other password rules, business fields). The rule is named; the value is never echoed |
+| 429 | throttled (durable, per client address and global). `Retry-After` gives the seconds until the temporary block ends |
 | 503 | capacity reached, busy (bounded concurrency), or failed; nothing was kept |
 
 **Lost response:** log in with the same credentials. If login succeeds, the registration completed.
 A taken username at registration is observable through `409`; this endpoint is not enumeration resistant.
 Registration throttling bounds how fast one client address can probe, while the global bucket limits overall attempts.
-Deployment must configure and verify the trusted proxy client address (5.11) so the address limit has its intended
-effect. Login never reveals whether an account exists.
+The defaults are 10 attempts per client address and 100 globally per 30-minute window, with a 10-minute block when a
+bucket is exceeded; failed attempts count (no free enumeration), and the block is temporary. A `503` (concurrency
+slot full) creates nothing and gives its reserved attempts back, so two people starting at once cannot push each
+other into a cooldown; `Retry-After` on a `429` says how long the cooldown lasts. Deployment must configure
+and verify the trusted proxy client address (5.11) so the address limit has its intended effect. Login never reveals
+whether an account exists.
+
+**Trial onboarding in the dashboard:** one checkbox, "I'm just trying out UdyogSaathi", replaces the former sample
+button. It sends `{"kind": "trial", "username", "password"}` with no `business` object; the server fills the workspace
+with `TRIAL_UNIT_NAME` and the clearly fictional sample parties, rates and freight. Only a username and password are
+typed. After a 201 the browser signs in with the same credentials and opens the workspace; if that sign-in fails the
+form falls back to the normal sign-in with the values still filled in. Business registration keeps its `unit_name`
+(required), `city` and `gstin` fields.
 
 `GET /auth/session` and the login response give each membership `verification` as well.
 

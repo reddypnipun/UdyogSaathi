@@ -413,6 +413,30 @@ def test_attempts_are_reserved_up_to_the_limit_then_the_bucket_is_blocked_tempor
     assert r and r.at == db.clock() and r.buckets == (("user", "d" * 64, db.clock()),)  # its exact (new) window
 
 
+def test_a_refused_reservation_says_when_the_bucket_reopens_and_an_operator_can_clear_it(db):
+    pol = cp.ThrottlePolicy(user_limit=1, window=timedelta(minutes=15), block=timedelta(minutes=15))
+    b = [("user", "e" * 64)]
+    assert db.cp.reserve_attempt(b, db.clock(), pol)
+    refused = db.cp.reserve_attempt(b, db.clock(), pol)
+    assert not refused and refused.retry_at == db.clock() + timedelta(minutes=15)
+    assert cp.retry_after_seconds(refused.retry_at, db.clock()) == 15 * 60
+    assert cp.retry_after_seconds(None, db.clock()) is None
+    assert db.adm.clear_throttle(["e" * 64]) == 1  # the operator's temporary-cooldown remedy
+    assert db.cp.reserve_attempt(b, db.clock(), pol)  # the bucket is open again: an ordinary attempt, not a bypass
+    assert db.adm.clear_throttle([]) == 0
+
+
+def test_a_released_busy_reservation_leaves_no_attempt_behind(db):
+    pol = cp.ThrottlePolicy(user_limit=10)
+    b = [("user", "f" * 64)]
+    reservation = db.cp.reserve_attempt(b, db.clock(), pol)
+    assert reservation and _attempts(db, "f" * 64) == 1
+    db.cp.release_attempt(reservation, db.clock())
+    assert _attempts(db, "f" * 64) == 0
+    db.cp.release_attempt(reservation, db.clock())  # idempotent: nothing goes below zero
+    assert _attempts(db, "f" * 64) == 0
+
+
 def _attempts(db, bucket):
     with db.admin.connect() as c:
         return c.execute(select(cp.login_throttle.c.attempts).where(cp.login_throttle.c.bucket == bucket)).scalar()

@@ -67,6 +67,22 @@ def test_operator_lifecycle_from_workspace_to_reset(env):
     assert env.run("prune")[1].startswith("pruned: ")
 
 
+def test_clear_throttle_removes_only_the_named_temporary_buckets(env):
+    """The operator remedy for a stuck cooldown: it deletes temporary counters, never a password or session."""
+    from datetime import timedelta
+    assert env.run("create-user", "--username", "asha", answers=[PW, PW])[0] == 0
+    ctl = cp.ControlPlane(env.control)
+    pol = cp.ThrottlePolicy(user_limit=1, addr_limit=1, window=timedelta(minutes=15), block=timedelta(minutes=15))
+    ub, ab = auth._bucket("user", "asha"), auth._bucket("addr", "203.0.113.5")
+    assert ctl.reserve_attempt([("addr", ab), ("user", ub)], cp.utc_now, pol)
+    assert not ctl.reserve_attempt([("addr", ab), ("user", ub)], cp.utc_now, pol)  # the address bucket is blocked
+    assert env.run("clear-throttle") == (2, "refused: clear-throttle needs --username and/or --address\n")
+    assert env.run("clear-throttle", "--address", "not-an-ip") == \
+        (2, "refused: --address must be a plain IP address\n")
+    assert env.run("clear-throttle", "--username", "asha")[1] == "throttle: 1 row(s) cleared\n"
+    assert env.run("clear-throttle", "--address", "203.0.113.5")[1] == "throttle: 1 row(s) cleared\n"
+
+
 def test_passwords_are_never_accepted_as_arguments():
     parser = cli.build_parser()
     for command in ("create-user", "reset-password"):

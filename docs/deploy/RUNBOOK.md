@@ -29,6 +29,11 @@ requests. The provisioner uses a transaction advisory lock on the **direct** con
 pooler and custom-role connection behavior in 5.11; a successful local PgBouncer test does not establish Supabase
 feasibility.
 
+> **Budget hold (2026-12-15):** the Render private-service path in this runbook requires paid compute and is not
+> authorized under the absolute ₹0 out-of-pocket limit. Use the current feasibility decision in
+> `docs/deploy/STAGING_5_11_5_12.md` section 8 before any operator step. This runbook remains a technical
+> reference; no cloud resources have been created.
+
 ## Privileged operator procedure (not application startup)
 
 1. Create a separate staging project and backup policy. Record the database name and the **direct** administrative
@@ -36,11 +41,14 @@ feasibility.
    Before changes, take a restorable database backup. Verify UTC time synchronization and that the API will have
    exactly one instance.
 2. Using the privileged direct connection, create three distinct SCRAM login roles: a non-superuser owner, a
-   restricted control runtime role and a restricted workspace runtime role. Revoke database CONNECT/TEMPORARY from
-   PUBLIC and CREATE on `public` from PUBLIC; grant CONNECT to the three roles and database CREATE only to the
-   owner. Each role must be NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION, NOBYPASSRLS, NOINHERIT, with no
-   membership in a more privileged role and an empty search path. Set passwords through a protected secret path,
-   never a shell argument, SQL log or repository file. The local reference implementation and its identity checks
+   restricted control runtime role and a restricted workspace runtime role. Revoke database TEMPORARY and CREATE on
+   `public` from PUBLIC; grant database CREATE only to the owner. **Supabase:** TEMPORARY and CONNECT on its default
+   `postgres` database must stay granted to PUBLIC (platform services need them), and the control and provisioning
+   checks refuse a role that can reach TEMP, so hosted data needs a dedicated database where TEMPORARY is revoked;
+   keep CONNECT for PUBLIC until the pooler experiment shows it can be narrowed. See
+   `docs/deploy/STAGING_5_11_5_12.md`. Each role must be NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOREPLICATION,
+   NOBYPASSRLS, NOINHERIT, with no membership in a more privileged role and an empty search path. Set passwords
+   through a protected secret path, never a shell argument, SQL log or repository file. The local reference implementation and its identity checks
    are `api/tests/auth_pg_provision.py` and `api/tests/auth_pg_env.py`; cloud role creation must be reviewed against
    the provider's actual privilege model in 5.11.
 3. Configure `CONTROL_ADMIN_DATABASE_URL` for that **owner** on the direct endpoint. With the approved application
@@ -88,8 +96,9 @@ feasibility.
 
 - API `/health` answers 200 only after hosted startup verification and while control and workspace roles can each
   run a database probe and at least one configured worker is alive. It answers 503 on unavailable runtime or DB.
-  Web `/api/health` traverses the same proxy and is the template's public readiness path. The default local Docker
-  image still uses its existing `/activity` smoke path.
+  Web `/api/health` traverses the same proxy; watch it with an external monitor. Render private services support only
+  TCP health checks, so the template sets no API `healthCheckPath` (uvicorn binds only after the hosted lifespan
+  succeeds), and the web service checks its own `/activity` page so an API outage never restarts the web service.
 - The API image runs one Uvicorn worker. Uvicorn has a 20-second request drain; hosted runtime shutdown then stops
   and joins agent workers before disposing engines, with a total 30-second runtime deadline. The template reserves
   60 seconds for API shutdown. If work remains past the deadline, engines stay open rather than being disposed

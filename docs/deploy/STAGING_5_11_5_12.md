@@ -446,3 +446,141 @@ credential, provider call or message was created or used for this checkpoint, an
   migrations, fresh-cluster backup recovery plus encrypted off-VM copy, trusted TLS/NSG verification, and the
   section 7 hosted acceptance on the VM. The hosted voice/market notice and the 5.12 UI/UX redesign are the next
   milestone and are deliberately **not** part of this checkpoint.
+
+## 11. 5.13 hosted sign-in usability fixes (this batch; nothing deployed)
+
+Scope: only the defects that blocked hosted acceptance. No cloud resource, credential, provider request, WhatsApp
+message or contract shape changed; the release baseline stays `c84a081`.
+
+### 11.1 Root causes found (all reproduced in code or tests)
+
+1. **The reported "50-character minimum" was not a password rule.** The API has always bounded a password at
+   128 code points (`PASSWORD_MAX`) and required 10 (`PASSWORD_MIN`); no code path asks for 50. The browser's
+   password manager offered a long generated value, the form showed no requirement, and a rejected value produced
+   only the generic browser/server message. The rule is now eight characters, shown before typing, with the same
+   number in the API, the operator CLI and the screen, and a show/hide control so a pasted value can be checked.
+2. **The only 4-5 threshold in the system was registration, not login.** `RegistrationThrottle.reg_addr_limit` was
+   **5** attempts per client address in a **one-hour** window with a **one-hour** block, while login allowed 10 per
+   username and 50 per address per 15 minutes. An operator creating a handful of fictional accounts therefore
+   blocked their own address for an hour, and every later attempt (including the next registration after a typo)
+   looked like a sign-in lockout. Failed attempts and `503 busy` answers also consumed attempts, and a 429 carried
+   no indication of how long it would last.
+3. **Registration required a second, manual sign-in.** After a 201 the screen asked for the same credentials again;
+   a mistyped second entry or a cooldown at that point looked like a failed registration. The fictional sample was a
+   separate button instead of a clearly labelled trial option, so the trial path looked like a demo, not a workspace.
+4. **Navigation lived only in component state.** The section was a `useState` value, so refresh, Back/Forward, a
+   bookmark and a direct link all reset to Agent activity.
+5. **The sign-in screen had usability/accessibility gaps.** Labels were implicit wrappers, there was no show/hide,
+   no per-field explanation, no `aria-invalid`/described-by wiring, no hint of the password rule, duplicate button
+   names, and a lone "Log in" toggle when registration was closed.
+
+### 11.2 Fixes (files changed)
+
+- `api/auth.py`: `PASSWORD_MIN = 8` (one constant for registration, reset and the CLI); `AuthThrottled` carries
+  `retry_after`; a `503` from the hash limiter releases its reservation (a busy moment is not a password guess).
+- `api/control_plane.py`: `Reservation.retry_at` on a refusal, `retry_after_seconds()` (rounded up, never below 1),
+  `ControlPlane.release_attempt()`, `ControlAdmin.clear_throttle()`.
+- `api/auth_routes.py`: 429 answers from login and registration set `Retry-After` (body unchanged, so no client
+  breakage).
+- `api/workspace_lifecycle.py`: registration throttle now 10 per address and 100 globally per 30-minute window,
+  block 10 minutes; `RegistrationThrottled` reports `retry_after`; a `503` from the concurrency slot gives its
+  reserved attempts back (a busy moment is not a registration attempt).
+- `api/auth_admin.py`: `clear-throttle --username U [--address IP]` (temporary counters only).
+- `web/src/components/hosted/dashboard.tsx`: URL-driven sections (`?tab=`), refresh/Back/Forward/bookmark safe;
+  role-clamped deep links; trial checkbox "I'm just trying out UdyogSaathi"; automatic sign-in after registration;
+  labelled fields, show/hide, per-field messages, `aria-invalid`/`aria-describedby`, loading and error states,
+  operator-assisted recovery note, unique button names.
+- `web/src/lib/hosted/onboarding.ts` (and `.test.ts`): the shared password/username rules, section URL helpers and
+  retry wording, unit-tested.
+- `web/src/lib/api-error.ts`, `web/src/lib/hosted/runtime.ts`, `web/src/lib/hosted/proxy.ts`: `ApiError.retryAfter`
+  read from the response and relayed through the same-origin proxy.
+- `docs/AUTH.md`, `docs/ONBOARDING.md`, `deploy/azure/README.md`, this section: policy, contract and procedure.
+
+### 11.3 Validation actually run (no API key, FakeLLM/dry-run)
+
+- `pytest -q api/tests/test_auth.py api/tests/test_auth_http.py api/tests/test_auth_admin.py
+  api/tests/test_workspace_lifecycle.py api/tests/test_control_plane.py`: **203 passed**.
+- `pytest -q api agent engine`: **3603 passed, 965 skipped** (no key, no network, no dry-run message).
+- `npm test` (hosted pure modules): **101 passed**; `npx tsc --noEmit`: clean; `npm run lint`: clean;
+  `NEXT_PUBLIC_HOSTED_MODE=1 npm run build`: success (all routes static/dynamic as before).
+- Real Chrome (Playwright, installed browser) against the built hosted app with the API mocked at the proxy boundary:
+  sign-in screen **19/19** checks (labels, autofill attributes, show/hide, 8-character message, `aria-invalid`,
+  no horizontal overflow at 390 px, actionable API alert) and sign-up/navigation **20/20** checks (trial checkbox,
+  minimal trial body, automatic sign-in, business fields and normalisation, refresh keeps the section, Back/Forward,
+  member deep link clamped and removed from the URL). A third run covered recovery and rate-limit wording **7/7**
+  (the recovery note names the operator path and promises no self-service route; a `429` with `Retry-After: 120`
+  renders "Try again in about 2 minutes."; a plain `401` never invents a wait). The scripts live outside the
+  repository (`%TEMP%\opencode`).
+
+The eleven scenarios this batch was asked to verify, and what actually proved each one:
+
+| # | Scenario | Evidence |
+|---|---|---|
+| 1 | Sign in with an existing account | `test_auth.py::test_login_issues_a_session_whose_token_is_never_stored`, `::test_login_upgrades_a_weaker_hash_and_keeps_working`; Chrome sign-in run |
+| 2 | Sign in with an account whose password predates today's minimum | `::test_the_minimum_new_password_length_is_eight_and_login_never_applies_it` |
+| 3 | 4-5 attempts across different accounts must not lock the operator out | `::test_the_default_throttle_does_not_lock_an_operator_out_after_five_attempts` (defaults 10/50; five misses, then a real sign-in succeeds) |
+| 4 | Brute force is still bounded | `::test_username_throttle_blocks_even_the_right_password_then_expires`, `::test_address_throttle_limits_spraying_across_usernames` |
+| 5 | A rate-limited attempt says how long to wait | `::test_a_throttled_login_reports_when_the_cooldown_ends`, `test_auth_http.py` `retry-after`, `runtime.test.ts` 429, `proxy.test.ts` 429 relay |
+| 6 | A busy server is not counted as a wrong password or registration | `::test_a_busy_hasher_does_not_consume_a_login_attempt`, `test_workspace_lifecycle.py::test_a_busy_registration_costs_no_attempt`, `test_control_plane.py::test_a_released_busy_reservation_leaves_no_attempt_behind` |
+| 7 | Registration with an 8-character password works; 7 characters is refused by name | `test_workspace_lifecycle.py` policy tests, `onboarding.test.ts` (`PASSWORD_MIN` 8, 7 refused, 128/129 boundary) |
+| 8 | "I'm just trying out UdyogSaathi" creates a real trial workspace and signs in | Chrome run: `kind=trial`, no `business` object, automatic `/auth/login`; `test_workspace_lifecycle.py::test_the_default_registration_throttle_allows_a_small_team_and_is_still_bounded` |
+| 9 | Business registration is unchanged | Chrome run: unit name required before any request, `kind=business`, GSTIN normalised, automatic sign-in |
+| 10 | Section survives refresh, Back/Forward, direct link and bookmark; a member cannot open an owner link | Chrome run: refresh keeps Contacts, Back/Forward work, `?tab=approvals` for a member falls back to activity **and** is removed from the URL; `onboarding.test.ts` URL helpers |
+| 11 | The sign-in screen is accessible and usable on a phone | Chrome run 19/19 at 390 px: real labels, `autocomplete`, show/hide with `aria-pressed`, `aria-invalid`/`aria-describedby`, no horizontal overflow, one actionable alert |
+
+Scenario 3 in particular is only true with the shipped defaults: a deployment that lowers `user_limit`/`addr_limit`
+below a small team's testing volume can still throttle them, and that is a configuration decision, not a code one.
+
+
+### 11.4 Exact staging-account recovery procedure (operator)
+
+Self-service recovery does **not** exist: no email, SMS, recovery code, security question or username-only reset.
+The operator path is the only one, and it is auditable because it sets a final password and revokes sessions.
+
+1. Confirm the request out of band; never reset on an unverified message.
+2. On the VM, in the API release directory, with the root-owned env file loaded exactly as for other operator
+   commands (`CONTROL_ADMIN_DATABASE_URL`), run in the released image/venv:
+   `python -m api.auth_admin reset-password --username <account>`
+   (interactive `getpass`, twice; or pipe exactly one line with `--password-stdin` from a manager).
+   The password must pass `check_new_password` (8-128 code points, not blocklisted, not derived from the username).
+3. Hand the replacement password to the owner through the same private channel; the account's existing sessions are
+   revoked in the same transaction, so every device must sign in again.
+4. If the account is also in a cooldown: `python -m api.auth_admin clear-throttle --username <account>` (and
+   `--address <tester public IP>` when their address bucket is the blocked one). This deletes temporary counters only.
+5. Verify: sign in from the allowlisted address; `429` answers now say how long to wait, `503` answers no longer
+   consume an attempt.
+6. Never place a password in shell history, an issue, a commit or a chat. Never run these commands on `main`.
+
+### 11.5 Remaining limitations and security notes
+
+- Login without self-service recovery remains an operator dependency; single-use recovery codes would need a new
+  control-plane table, migration, hashed single-use codes, its own throttle and an out-of-band delivery decision.
+  That is deliberately not smuggled into this batch.
+- The 8-character minimum is NIST's floor for a single factor, not a recommendation; the blocklist, Argon2id and the
+  throttle do the rest. The UI no longer hides the rule.
+- The registration throttle still counts failed registrations (no free username enumeration), so ten rejections in
+  30 minutes can still cause a short cooldown; `Retry-After` and `clear-throttle` make it visible and recoverable.
+  Busy answers (`503`) create nothing and now cost nothing, on both the login and the registration path.
+- The address bucket depends on the verified proxy address; if `UDYOG_TRUST_EDGE_FORWARDED_FOR` is wrong, everyone
+  shares one bucket (more throttling, never less).
+- Tabs are URL state, but the selected workspace remains server-side by design; a bookmarked section opens inside
+  whichever workspace the session has selected.
+- The hosted build still exposes no voice transcription or live market prices (notice unchanged).
+
+### 11.6 Next batch plan (read-only; no implementation here)
+
+1. **Real LLM (Gemini) for hosted agent execution.** Keep `agent/llm.py` the only provider boundary. Add a hosted
+   `llm_factory` that refuses to start without `GEMINI_API_KEY`, cap units per job, log only model id and unit
+   counts, and test with `FakeLLM` plus a recorded-response adapter. No tool may gain an outbound side effect.
+2. **Voice transcription.** Keep the existing size/format/signature checks, add a provider adapter behind a policy
+   that is off until a key and budget exist, never store the audio beyond the request, and show the transcript
+   limit and failure states the API already defines.
+3. **Live market rates.** Allow `agent/market.py` only when `COMMODITY_PRICE_API_KEY` is set; unit/currency maths
+   already lives in `engine/market.py`. Present a rate as a benchmark with its timestamp and source, never as a
+   supplier rate, and keep the hosted notice truthful while it is off.
+4. **Public (non-allowlisted) access.** Requires abuse controls before removing the Caddy allowlist: per-address
+   limits at the edge, an operator kill switch, TLS/NSG review, and a written decision on registration caps. Do not
+   couple this to the usability batch.
+5. **Recovery codes (optional).** If self-service recovery is approved: new control-plane migration, single-use
+   hashed codes shown once at creation, independent throttle, no account-existence signal, and tests for reuse,
+   expiry and revocation.

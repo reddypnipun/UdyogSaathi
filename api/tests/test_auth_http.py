@@ -191,6 +191,7 @@ def test_failed_logins_are_generic_and_throttled(hosted):
         call(hosted, "POST", "/auth/login", json_body={"username": "asha", "password": "wrong passphrase here"})
     r = call(hosted, "POST", "/auth/login", json_body={"username": "asha", "password": PW})
     assert r.status_code == 429 and r.json() == {"detail": auth.THROTTLED}
+    assert 0 < int(r.headers["retry-after"]) <= 15 * 60  # the cooldown is temporary and the reply says how long
 
 
 def test_login_replaces_this_browsers_session_only(hosted):
