@@ -1290,12 +1290,12 @@ def test_c8_a_request_scope_holds_no_connection_or_engine_reference_of_its_own(p
 def _route_samples():
     """Every HTTP route the real app serves: its own routes, the docs routes, and the four included routers (FastAPI
     0.165 keeps included routers as _IncludedRouter entries, so they are walked explicitly)."""
-    from api import approvals, auth_routes, contact_routes, hosted_agent_routes, hosted_approval_routes, hosted_provider_routes
+    from api import approvals, auth_routes, contact_routes, hosted_agent_routes, hosted_approval_routes, hosted_provider_routes, hosted_rate_routes
     from starlette.routing import Route
     routes = list(main.app.routes)
     for router in (whatsapp.router, approvals.router, assisted.router, manual.router, auth_routes.router,
                    contact_routes.router, hosted_approval_routes.router, hosted_agent_routes.router,
-                   hosted_provider_routes.router):
+                   hosted_provider_routes.router, hosted_rate_routes.router):
         routes += list(router.routes)
     for r in routes:
         if not isinstance(r, Route):
@@ -1547,6 +1547,8 @@ AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ f
     ("POST", "/hosted/agent/jobs/{job_id}/cancel"): "operate",
 }
 AUDITED_DECIDE.add(("POST", "/hosted/agent/import"))
+AUDITED_DECIDE.update({("POST", "/hosted/rates/{rate_id}/confirm"),
+                       ("POST", "/hosted/rates/{rate_id}/reject")})
 AUDITED_PROVIDERS = {("GET", "/hosted/provider-capabilities"): "read",
                      ("POST", "/hosted/voice/transcribe"): "operate",
                      ("GET", "/hosted/market"): "read"}

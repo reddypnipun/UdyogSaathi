@@ -30,7 +30,7 @@ export function replacedRateIds(rates: RateRow[]): Set<string> {
   return out;
 }
 
-export function RatesScreen({ marketEnabled = false }: { marketEnabled?: boolean }) {
+export function RatesScreen({ marketEnabled = false, isOwner = false }: { marketEnabled?: boolean; isOwner?: boolean }) {
   const [rates, setRates] = useState<RateRow[]>([]);
   const [parties, setParties] = useState<Record<string, Party>>({});
   const [material, setMaterial] = useState("");
@@ -39,6 +39,8 @@ export function RatesScreen({ marketEnabled = false }: { marketEnabled?: boolean
   const [error, setError] = useState("");
   const [marketQuote, setMarketQuote] = useState<MarketQuote | null>(null);
   const [marketError, setMarketError] = useState("");
+  const [deciding, setDeciding] = useState<Set<string>>(new Set());
+  const [decisionNote, setDecisionNote] = useState("");
 
   useEffect(() => {
     if (!marketEnabled) return;
@@ -86,6 +88,17 @@ export function RatesScreen({ marketEnabled = false }: { marketEnabled?: boolean
     () => Array.from(new Set(rates.map((r) => r.material))).sort(),
     [rates]
   );
+
+  const decide = async (rate: RateRow, confirm: boolean) => {
+    setDeciding((current) => new Set(current).add(rate.id));
+    setDecisionNote("");
+    try {
+      await scoped("POST", `/hosted/rates/${encodeURIComponent(rate.id)}/${confirm ? "confirm" : "reject"}`);
+      await load(material, includeRejected);
+      setDecisionNote(confirm ? "Rate confirmed for costing." : "Rate rejected; it will not be used for costing.");
+    } catch (e) { setDecisionNote(`Could not decide rate: ${errorText(e)}`); }
+    finally { setDeciding((current) => { const next = new Set(current); next.delete(rate.id); return next; }); }
+  };
 
   return (
     <div className="space-y-6">
@@ -152,6 +165,7 @@ export function RatesScreen({ marketEnabled = false }: { marketEnabled?: boolean
           <span>{error}</span>
         </p>
       )}
+      {decisionNote && <p role="status" className="h-info-note">{decisionNote}</p>}
       {loading && (
         <p role="status" className="h-help flex items-center gap-2">
           <Loader2 className="size-4 animate-spin" aria-hidden /> Loading rates from the workspace…
@@ -166,7 +180,9 @@ export function RatesScreen({ marketEnabled = false }: { marketEnabled?: boolean
       )}
 
       {rows.length > 0 && (
-        <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced} />
+        <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced}
+          confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate, true) : undefined}
+          onReject={isOwner ? (rate) => void decide(rate, false) : undefined} />
       )}
     </div>
   );

@@ -21,6 +21,7 @@ export interface SupplierComparisonCardProps {
   replaced?: boolean;
   confirming?: boolean;
   onConfirm?: (rate: RateRow) => void;
+  onReject?: (rate: RateRow) => void;
 }
 
 export function SupplierComparisonCard({
@@ -30,6 +31,7 @@ export function SupplierComparisonCard({
   replaced = false,
   confirming = false,
   onConfirm,
+  onReject,
 }: SupplierComparisonCardProps) {
   const status = rateStatus(rate);
   const view = STATUS[status];
@@ -142,7 +144,7 @@ export function SupplierComparisonCard({
               : "The owner has not confirmed this rate yet; it is not used in costing until confirmed."}
           </p>
           {status === "awaiting" && onConfirm && (
-            <button
+            <div className="flex flex-wrap gap-2"><button
               type="button"
               className="h-btn h-btn-primary h-btn-sm"
               disabled={confirming}
@@ -151,6 +153,8 @@ export function SupplierComparisonCard({
               {confirming ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <CheckCircle2 aria-hidden />}
               Confirm rate
             </button>
+            {onReject && <button type="button" className="h-btn h-btn-secondary h-btn-sm" disabled={confirming}
+              onClick={() => onReject(rate)}>Reject</button>}</div>
           )}
         </div>
       )}
@@ -165,6 +169,7 @@ export function SupplierComparisonList({
   replacedIds,
   confirming,
   onConfirm,
+  onReject,
 }: {
   rows: RateRow[];
   parties: Record<string, Party>;
@@ -172,6 +177,7 @@ export function SupplierComparisonList({
   replacedIds?: Set<string>;
   confirming?: Set<string>;
   onConfirm?: (rate: RateRow) => void;
+  onReject?: (rate: RateRow) => void;
 }) {
   return (
     <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -184,6 +190,7 @@ export function SupplierComparisonList({
           replaced={replacedIds?.has(rate.id) ?? false}
           confirming={confirming?.has(rate.id) ?? false}
           onConfirm={onConfirm}
+          onReject={onReject}
         />
       ))}
     </div>

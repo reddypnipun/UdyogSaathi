@@ -967,6 +967,8 @@ def compile_routes(spec) -> tuple:
 HOSTED_ROUTES: tuple = compile_routes([
     ("GET", r"/health", PUBLIC_ACCESS),
     ("GET", r"/rates", WORKSPACE_READ),
+    ("POST", rf"/hosted/rates/{_SEG}/confirm", WORKSPACE_DECIDE),
+    ("POST", rf"/hosted/rates/{_SEG}/reject", WORKSPACE_DECIDE),
     ("GET", r"/parties", WORKSPACE_READ),
     ("GET", r"/contacts", WORKSPACE_CONFIGURE),
     ("GET", r"/contacts/owner", WORKSPACE_CONFIGURE),
