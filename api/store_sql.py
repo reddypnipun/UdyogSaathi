@@ -35,7 +35,7 @@ import re
 import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
@@ -57,6 +57,14 @@ from shared.models import (AgentRun, AgentStep, ApprovalRequest, ApprovalStatus,
                            EnquiryResult, FreightRate, MemoryNote, Party, RawInput, Rate, Recipe, Settings)
 
 SEED = Path(__file__).resolve().parent.parent / "engine" / "seed" / "steel_brackets.json"
+
+
+def _aware_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Sort-key normalization matching api.control_plane.aware: stored timestamps are UTC; a naive value
+    (agent-created rows use datetime.now()) gets UTC attached for COMPARISON ONLY. Records are not rewritten."""
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 COUNTER = "ids"
 _ID_NUMBER = re.compile(r"_(\d{1,18})$")
 
@@ -901,9 +909,12 @@ class SqlStore:
             row = c.execute(select(enquiries).where(enquiries.c.id == eid)).first()
         return _model(Enquiry, row) if row else None
 
-    def list_enquiries(self):
+    def list_enquiries(self):  # created_at sort keys normalized via _aware_utc (see below)
         found = [_model(Enquiry, r) for r in reversed(self._rows(enquiries))]  # later stored first, then a stable
-        return sorted(found, key=lambda e: e.created_at, reverse=True)  # sort: the same order as InMemoryStore
+        # Mixed naive/aware created_at values exist in live data (agent-created rows carry naive local stamps,
+        # hosted direct creates carry aware UTC). Normalize the KEY only (naive = UTC, as control_plane.aware);
+        # stored records are never rewritten by a read.
+        return sorted(found, key=lambda e: _aware_utc(e.created_at), reverse=True)  # same order as InMemoryStore
 
     def save_result(self, r):
         values = _result_values(r)
@@ -932,7 +943,7 @@ class SqlStore:
 
     def list_runs(self):
         runs = [_model(AgentRun, r) for r in self._rows(agent_runs)]  # saved order, then a stable sort:
-        return sorted(runs, key=lambda r: r.started_at, reverse=True)  # same order as InMemoryStore, exactly
+        return sorted(runs, key=lambda r: _aware_utc(r.started_at), reverse=True)  # same order as InMemoryStore, exactly
 
     def add_step(self, step):
         values = _values(step)

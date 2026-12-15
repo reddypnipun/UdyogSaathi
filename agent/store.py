@@ -18,7 +18,7 @@ from __future__ import annotations
 import itertools
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Optional, Protocol
 
@@ -267,13 +267,13 @@ class InMemoryStore:
     def get_enquiry(self, eid): return self.enquiries.get(eid)
 
     def list_enquiries(self):
-        return sorted(reversed(list(self.enquiries.values())), key=lambda e: e.created_at, reverse=True)
+        return sorted(reversed(list(self.enquiries.values())), key=lambda e: _aware_utc(e.created_at), reverse=True)
     def save_result(self, r): self.results[r.enquiry_id] = r
     def get_result(self, eid): return self.results.get(eid)
     def notes_for(self, party_id): return [n for n in self.notes if n.party_id == party_id]
     def add_note(self, note): self.notes.append(note)
     def save_run(self, run): self.runs[run.id] = run
-    def list_runs(self): return sorted(self.runs.values(), key=lambda r: r.started_at, reverse=True)  # stable
+    def list_runs(self): return sorted(self.runs.values(), key=lambda r: _aware_utc(r.started_at), reverse=True)  # stable
     def add_step(self, step): self.steps.append(step)
     def steps_for(self, run_id): return [st for st in self.steps if st.run_id == run_id]
     # Approvals are kept as private copies: the caller's object and every returned object are separate, so nothing
@@ -322,3 +322,10 @@ class InMemoryStore:
 
 def now() -> datetime:
     return datetime.now()
+
+
+def _aware_utc(value):
+    """Sort-key normalization (mirrors api.control_plane.aware): naive stamps are UTC for COMPARISON ONLY."""
+    if value is None:
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)

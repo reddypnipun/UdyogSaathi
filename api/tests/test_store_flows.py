@@ -529,3 +529,53 @@ def test_enquiry_is_costed_by_the_engine_and_the_quote_goes_out_after_approval(a
     assert r.status_code == 200 and r.json()["sent"] == {"dry_run": True}
     (quote,) = sent(BUYER)
     assert quote["body"] == a.preview_text and str(direct.walk_away) not in quote["body"]
+
+
+def test_list_enquiries_sorts_mixed_naive_and_aware_timestamps(app):
+    """Live regression: agent-created enquiries carry naive created_at, hosted direct creates aware UTC.
+    list_enquiries must not raise TypeError comparing them, and newest-first order must hold across both."""
+    from datetime import timezone
+    from shared.models import Enquiry
+    s = app.store
+    naive_old = Enquiry(id="enq_naive_old", buyer_id=None, product="steel bracket", qty=1, place="Pune",
+                        freight_payer="buyer", created_at=datetime(2026, 12, 10, 10, 0))  # naive
+    aware_mid = Enquiry(id="enq_aware_mid", buyer_id=None, product="steel bracket", qty=1, place="Pune",
+                        freight_payer="buyer", created_at=datetime(2026, 12, 12, 10, 0, tzinfo=timezone.utc))
+    naive_new = Enquiry(id="enq_naive_new", buyer_id=None, product="steel bracket", qty=1, place="Pune",
+                        freight_payer="buyer", created_at=datetime(2026, 12, 14, 10, 0))  # naive, newest
+    for e in (naive_old, aware_mid, naive_new):
+        s.add_enquiry(e)
+    ids = [e.id for e in app.peer().list_enquiries()]
+    assert ids.index("enq_naive_new") < ids.index("enq_aware_mid") < ids.index("enq_naive_old")
+    # Stored values are returned unchanged (reads never rewrite records).
+    assert app.peer().get_enquiry("enq_naive_new").created_at.tzinfo is None
+    assert app.peer().get_enquiry("enq_aware_mid").created_at.tzinfo is not None
+
+
+def test_seeded_recipe_costs_a_real_stored_enquiry_and_missing_recipe_is_safe(app):
+    """Hosted costing with the seeded recipe ('steel bracket') + seeded confirmed rates produces a real stored
+    result; an unconfigured product fails cleanly with an ask-the-owner tool error, saving nothing."""
+    from agent.registry import ToolContext
+    from agent.tools.math_tools import CostIn, cost_enquiry_tool
+    from shared.models import AgentEvent, Enquiry, EventKind
+    s = app.store
+    probe = Enquiry(id="enq_cost_probe", buyer_id=None, product="steel bracket", qty=200, place="Pune",
+                    freight_payer="buyer", created_at=datetime(2026, 12, 8, 10, 0))
+    s.add_enquiry(probe)
+    ev = AgentEvent(id="ev_cost_probe", kind=EventKind.enquiry_created, enquiry_id=probe.id,
+                    created_at=datetime(2026, 12, 8, 10, 0))
+    ctx = ToolContext(run_id="probe", event=ev, store=s, llm=None, settings=s.settings(), seen_numbers=set())
+    res = cost_enquiry_tool(CostIn(enquiry_id=probe.id), ctx)
+    assert res.ok, res.error
+    stored = app.peer().get_result(probe.id)
+    assert stored is not None and stored.expected_cost > 0 and stored.price_points
+    # Missing recipe: safe, explicit, nothing stored.
+    orphan = Enquiry(id="enq_no_recipe", buyer_id=None, product="unobtainium widget", qty=5, place="Pune",
+                     freight_payer="buyer", created_at=datetime(2026, 12, 8, 10, 0))
+    s.add_enquiry(orphan)
+    ev2 = AgentEvent(id="ev_cost_probe2", kind=EventKind.enquiry_created, enquiry_id=orphan.id,
+                     created_at=datetime(2026, 12, 8, 10, 0))
+    ctx2 = ToolContext(run_id="probe2", event=ev2, store=s, llm=None, settings=s.settings(), seen_numbers=set())
+    res2 = cost_enquiry_tool(CostIn(enquiry_id=orphan.id), ctx2)
+    assert not res2.ok and "no recipe for unobtainium widget" in (res2.error or "")
+    assert app.peer().get_result(orphan.id) is None
