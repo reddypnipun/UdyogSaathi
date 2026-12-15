@@ -999,6 +999,7 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("GET", r"/quotes", WORKSPACE_DECIDE),
     ("POST", r"/hosted/voice/transcribe", WORKSPACE_OPERATE),
     ("GET", r"/hosted/market", WORKSPACE_READ),
+    ("GET", r"/hosted/provider-capabilities", WORKSPACE_READ),
 ])
 
 # The 5.4 authentication endpoints (api.auth_routes). Login is public (it checks the exact Origin itself and is

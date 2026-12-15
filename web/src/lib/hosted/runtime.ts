@@ -41,11 +41,13 @@ export class HostedClient {
     this.controllers.add(controller);
     const timer = options.timeoutMs ? setTimeout(() => controller.abort(), options.timeoutMs) : null;
     const headers: Record<string, string> = {};
-    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const upload = typeof Blob !== "undefined" && body instanceof Blob;
+    if (upload) headers["Content-Type"] = (body as Blob).type;
+    else if (body !== undefined) headers["Content-Type"] = "application/json";
     if (unsafe.has(method) && this.sessionValue?.csrf_token) headers["X-CSRF-Token"] = this.sessionValue.csrf_token;
     if (workspace && selected) headers["X-Udyog-Workspace"] = selected;
     try {
-      const response = await this.fetcher(`${this.base}${path}`, { method, headers, credentials: "include", cache: "no-store", body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal });
+      const response = await this.fetcher(`${this.base}${path}`, { method, headers, credentials: "include", cache: "no-store", body: upload ? body as Blob : body === undefined ? undefined : JSON.stringify(body), signal: controller.signal });
       if (!response.ok) {
         let detail = response.statusText || `HTTP ${response.status}`;
         try { const data = await response.json(); detail = typeof data.detail === "string" ? data.detail : detail; } catch { /* preserve status */ }

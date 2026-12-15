@@ -1546,8 +1546,25 @@ AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ f
     ("POST", "/hosted/agent/jobs"): "operate", ("GET", "/hosted/agent/jobs/{job_id}"): "read",
     ("POST", "/hosted/agent/jobs/{job_id}/cancel"): "operate",
 }
-AUDITED_PROVIDERS = {("POST", "/hosted/voice/transcribe"): "operate",
+AUDITED_PROVIDERS = {("GET", "/hosted/provider-capabilities"): "read",
+                     ("POST", "/hosted/voice/transcribe"): "operate",
                      ("GET", "/hosted/market"): "read"}
+
+
+def test_provider_capabilities_require_workspace_and_report_configured_features(hosted, monkeypatch):
+    monkeypatch.setenv("USE_FAKE_LLM", "0")
+    monkeypatch.setenv("GEMINI_API_KEY", "inert-test-key")
+    monkeypatch.setenv("STT_PROVIDER", "groq")
+    monkeypatch.setenv("STT_API_KEY", "inert-test-key")
+    monkeypatch.setenv("COMMODITY_PRICE_API_KEY", "inert-test-key")
+    assert hosted.client.get("/hosted/provider-capabilities").status_code == 403
+    assert hosted.client.get("/hosted/provider-capabilities", headers=A).json() == {
+        "real_agent": True, "voice_transcription": True, "market_benchmark": True}
+    monkeypatch.setenv("USE_FAKE_LLM", "1")
+    monkeypatch.setenv("STT_PROVIDER", "off")
+    monkeypatch.delenv("COMMODITY_PRICE_API_KEY")
+    assert hosted.client.get("/hosted/provider-capabilities", headers=B).json() == {
+        "real_agent": False, "voice_transcription": False, "market_benchmark": False}
 
 
 def test_hosted_voice_requires_workspace_and_returns_reviewable_transcript(hosted, monkeypatch):

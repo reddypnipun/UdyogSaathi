@@ -11,14 +11,13 @@ import {
 } from "lucide-react";
 import { hostedClient as client } from "@/lib/hosted/runtime";
 import { searchForTab, tabFromSearch, tabsFor, type Tab } from "@/lib/hosted/onboarding";
-import type { Session } from "@/lib/hosted/types";
+import type { ProviderCapabilities, Session } from "@/lib/hosted/types";
 import { cn } from "@/lib/utils";
 import { Activity } from "./activity";
 import { Approvals } from "./approvals";
 import { AuthScreen } from "./auth-screen";
 import { Contacts } from "./contacts";
 import { EnquiriesScreen } from "./enquiries-screen";
-import { HostedAvailabilityNotice } from "./availability";
 import { BrandLockup } from "./logo";
 import { RatesScreen } from "./rates-screen";
 import { errorText } from "./shared";
@@ -37,6 +36,7 @@ export function HostedDashboard() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<Tab>("activity");
+  const [providers, setProviders] = useState<ProviderCapabilities | null>(null);
 
   useEffect(
     () =>
@@ -57,6 +57,14 @@ export function HostedDashboard() {
   const active = session?.memberships.find((m) => m.workspace_id === session.selected_workspace_id);
   const role = active?.role;
   const workspaceId = active?.workspace_id;
+  useEffect(() => {
+    setProviders(null);
+    if (!workspaceId || switching) return;
+    const epoch = client.epoch;
+    void client.request<ProviderCapabilities>("GET", "/hosted/provider-capabilities", undefined, { workspace: true })
+      .then((value) => { if (client.isCurrent(epoch)) setProviders(value); })
+      .catch(() => {});
+  }, [workspaceId, switching]);
 
   // URL is the navigation state: refresh, bookmark, deep link and Back/Forward all land on the same section.
   // The server stays the authority for session and selected workspace; only role-allowed sections are restored.
@@ -232,7 +240,6 @@ export function HostedDashboard() {
 
         <main className="mx-auto w-full max-w-6xl flex-1 p-4 pb-28 sm:p-6 sm:pb-8 lg:p-8" aria-label={NAV[tab].label}>
           <div className="space-y-4">
-            <HostedAvailabilityNotice />
             {error && (
               <p role="alert" className="h-alert flex flex-wrap items-center gap-2">
                 <TriangleAlert className="size-4 shrink-0" aria-hidden />
@@ -260,8 +267,8 @@ export function HostedDashboard() {
             )}
             {active && !switching && (
               <div key={`${active.workspace_id}:${client.epoch}`} className="h-rise">
-                {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} />}
-                {tab === "rates" && <RatesScreen />}
+                {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} voiceEnabled={providers?.voice_transcription === true} />}
+                {tab === "rates" && <RatesScreen marketEnabled={providers?.market_benchmark === true} />}
                 {tab === "enquiries" && <EnquiriesScreen isOwner={active.role === "owner"} />}
                 {tab === "contacts" && active.role === "owner" && <Contacts trial={active.kind === "trial"} />}
                 {tab === "approvals" && active.role === "owner" && (

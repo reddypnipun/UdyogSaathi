@@ -28,6 +28,24 @@ test("session restoration, cookie and workspace headers, CSRF kept in memory", a
   assert.equal((calls[1].init.headers as Record<string, string>)["Cookie"], undefined);
 });
 
+test("voice upload forwards raw audio with workspace and CSRF headers", async () => {
+  const calls: { path: string; init: RequestInit }[] = [];
+  const fetcher = async (path: string | URL | Request, init?: RequestInit) => {
+    calls.push({ path: String(path), init: init! });
+    return String(path) === "/auth/session" ? json(a) : json({ transcript: "Buy steel", language: "en" });
+  };
+  const client = new HostedClient("", fetcher as typeof fetch);
+  await client.restore();
+  const audio = new Blob(["voice"], { type: "audio/ogg" });
+  const result = await client.request<{ transcript: string }>("POST", "/hosted/voice/transcribe", audio, { workspace: true });
+  assert.equal(result.transcript, "Buy steel");
+  assert.equal(calls[1].init.body, audio);
+  assert.equal(calls[1].init.credentials, "include");
+  assert.equal((calls[1].init.headers as Record<string, string>)["Content-Type"], "audio/ogg");
+  assert.equal((calls[1].init.headers as Record<string, string>)["X-Udyog-Workspace"], "w1");
+  assert.equal((calls[1].init.headers as Record<string, string>)["X-CSRF-Token"], "memory-csrf");
+});
+
 test("login, workspace switch and logout invalidate old responses", async () => {
   let release!: (value: Response) => void;
   const calls: string[] = [];

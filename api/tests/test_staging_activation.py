@@ -244,10 +244,19 @@ def test_public_demo_accepts_real_optional_providers_without_ip_allowlist():
     env.pop("UDYOG_OPERATOR_CIDR")
     env.pop("UDYOG_TESTER_CIDRS")
     env.update({"STT_PROVIDER": "groq", "STT_API_KEY": "inert-test-key",
-                "MARKET_FX_SOURCE": "frankfurter", "COMMODITY_PRICE_API_KEY": "inert-test-key"})
+                "MARKET_FX_SOURCE": "frankfurter", "UDYOG_REQUIRE_MARKET": "1",
+                "COMMODITY_PRICE_API_KEY": "inert-test-key"})
     stage.validate_staging(env, SHA)
     env.pop("STT_API_KEY")
     with pytest.raises(stage.StagingUnavailable, match="voice credential"):
+        stage.validate_staging(env, SHA)
+    env["STT_API_KEY"] = "inert-test-key"
+    env.pop("COMMODITY_PRICE_API_KEY")
+    with pytest.raises(stage.StagingUnavailable, match="market credential"):
+        stage.validate_staging(env, SHA)
+    env["COMMODITY_PRICE_API_KEY"] = "inert-test-key"
+    env["UDYOG_REQUIRE_MARKET"] = "0"
+    with pytest.raises(stage.StagingUnavailable, match="forbidden"):
         stage.validate_staging(env, SHA)
 
 

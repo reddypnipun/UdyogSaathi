@@ -1,0 +1,8 @@
+# Add after staging.compose.yaml for the provider-enabled release. Keys stay in UDYOG_API_ENV_FILE.
+services:
+  api:
+    environment:
+      USE_FAKE_LLM: "0"
+      STT_PROVIDER: groq
+      MARKET_FX_SOURCE: frankfurter
+      UDYOG_REQUIRE_MARKET: "1"

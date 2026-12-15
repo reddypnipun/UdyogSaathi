@@ -2,9 +2,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, RefreshCw, Search, TriangleAlert } from "lucide-react";
 import { SupplierComparisonList } from "@/components/procurement/supplier-comparison";
+import { MarketBenchmarkCard } from "@/components/procurement/market-benchmark";
 import { rateStatus } from "@/lib/procurement";
 import { hostedClient as client } from "@/lib/hosted/runtime";
-import type { Party, RateRow } from "@/lib/types";
+import type { MarketQuote, Party, RateRow } from "@/lib/types";
 import { errorText, scoped } from "./shared";
 
 function landedKey(r: RateRow): number {
@@ -29,13 +30,23 @@ export function replacedRateIds(rates: RateRow[]): Set<string> {
   return out;
 }
 
-export function RatesScreen() {
+export function RatesScreen({ marketEnabled = false }: { marketEnabled?: boolean }) {
   const [rates, setRates] = useState<RateRow[]>([]);
   const [parties, setParties] = useState<Record<string, Party>>({});
   const [material, setMaterial] = useState("");
   const [includeRejected, setIncludeRejected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [marketQuote, setMarketQuote] = useState<MarketQuote | null>(null);
+  const [marketError, setMarketError] = useState("");
+
+  useEffect(() => {
+    if (!marketEnabled) return;
+    const epoch = client.epoch;
+    void scoped<MarketQuote>("GET", "/hosted/market")
+      .then((quote) => { if (client.isCurrent(epoch)) setMarketQuote(quote); })
+      .catch((e) => { if (client.isCurrent(epoch)) setMarketError(`Live market benchmark is unavailable: ${errorText(e)}`); });
+  }, [marketEnabled]);
 
   const load = useCallback(async (mat: string, rejected: boolean) => {
     const epoch = client.epoch;
@@ -86,6 +97,8 @@ export function RatesScreen() {
           for costing; unconfirmed, stale and rejected rates are labelled, never silently used.
         </p>
       </header>
+
+      {marketEnabled && <MarketBenchmarkCard quote={marketQuote} unavailableMessage={marketError} />}
 
       <form
         className="h-card flex flex-wrap items-end gap-3 p-4"

@@ -7,6 +7,7 @@ import {
   ChevronDown,
   Clock,
   Loader2,
+  Mic,
   RefreshCw,
   RotateCcw,
   XCircle,
@@ -49,12 +50,14 @@ function JobStateIcon({ state }: { state: JobState }) {
   return <AlertTriangle aria-hidden />;
 }
 
-export function Activity({ userId, workspaceId }: { userId: string; workspaceId: string }) {
+export function Activity({ userId, workspaceId, voiceEnabled = false }: { userId: string; workspaceId: string; voiceEnabled?: boolean }) {
   const [text, setText] = useState("");
   const [submission, setSubmission] = useState<{ text: string | null; key: string } | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceNote, setVoiceNote] = useState("");
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [steps, setSteps] = useState<AgentStep[]>([]);
   const [selectedRun, setSelectedRun] = useState<string | null>(null);
@@ -122,7 +125,7 @@ export function Activity({ userId, workspaceId }: { userId: string; workspaceId:
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!text.trim() || busy) return;
+    if (!text.trim() || busy || voiceBusy) return;
     if (submission && submission.text !== null && submission.text !== text.trim()) {
       setError(
         "An earlier submission may have been admitted. Restore its exact text and retry with the same key, or review its job first."
@@ -232,6 +235,7 @@ export function Activity({ userId, workspaceId }: { userId: string; workspaceId:
     setSubmission(null);
     setJob(null);
     setText("");
+    setVoiceNote("");
     setError("");
     setSelectedRun(null);
     setSteps([]);
@@ -240,6 +244,36 @@ export function Activity({ userId, workspaceId }: { userId: string; workspaceId:
   const applyPrompt = (prompt: string) => {
     setText(prompt);
     composerRef.current?.focus();
+  };
+
+  const transcribeVoice = async (file: File) => {
+    if (file.size > 2 * 1024 * 1024) {
+      setError("Voice note is too large. Choose an audio file under 2 MB.");
+      return;
+    }
+    const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
+    const mimeByExtension: Record<string, string> = { ogg: "audio/ogg", opus: "audio/opus", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", webm: "audio/webm" };
+    const mime = file.type || mimeByExtension[extension];
+    if (!mime || !["audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/wav", "audio/x-wav", "audio/webm"].includes(mime)) {
+      setError("Choose an OGG, MP3, M4A, WAV or WebM voice note.");
+      return;
+    }
+    const epoch = client.epoch;
+    setVoiceBusy(true);
+    setVoiceNote("");
+    setError("");
+    try {
+      const result = await client.request<{ transcript: string; language: string }>("POST", "/hosted/voice/transcribe", new Blob([file], { type: mime }), { workspace: true, timeoutMs: 75000 });
+      if (client.isCurrent(epoch)) {
+        setText(result.transcript);
+        setVoiceNote("Review the transcript, especially quantities and prices, before sending it to the agent.");
+        composerRef.current?.focus();
+      }
+    } catch (e) {
+      if (client.isCurrent(epoch)) setError(errorText(e));
+    } finally {
+      if (client.isCurrent(epoch)) setVoiceBusy(false);
+    }
   };
 
   const promptDisabled = busy || Boolean(submission);
@@ -264,12 +298,30 @@ export function Activity({ userId, workspaceId }: { userId: string; workspaceId:
           value={text}
           onChange={setText}
           onSubmit={submit}
-          busy={busy}
+          busy={busy || voiceBusy}
+          voiceAccessory={voiceEnabled ? (
+            <label className="h-btn h-btn-secondary cursor-pointer">
+              {voiceBusy ? <Loader2 className="size-4 animate-spin" aria-hidden /> : <Mic className="size-4" aria-hidden />}
+              {voiceBusy ? "Transcribing" : "Voice note"}
+              <input
+                type="file"
+                className="sr-only"
+                accept=".ogg,.opus,.mp3,.m4a,.wav,.webm,audio/*"
+                disabled={busy || voiceBusy || Boolean(submission)}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) void transcribeVoice(file);
+                }}
+              />
+            </label>
+          ) : undefined}
           submitLabel={submission && !job ? "Retry same submission" : "Send to agent"}
           busyLabel="Submitting…"
           placeholder="e.g. Check the rate book for TMT 12mm and tell me what is missing…"
           hint="Your instruction becomes a durable job. Retrying keeps the same submission key; this page checks status while the job is queued or running."
         />
+        {voiceNote && <p role="status" className="h-help">{voiceNote}</p>}
         {submission && !job && (
           <p className="h-notice">
             Retry uses the preserved key. After a reload, re-enter the exact original instruction. A different text

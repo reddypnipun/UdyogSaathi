@@ -35,6 +35,17 @@ def _roll_day() -> None:
         _voice_by_user.clear()
 
 
+@router.get("/hosted/provider-capabilities")
+def provider_capabilities():
+    """Workspace-scoped switches only; no key, quota or provider request is exposed."""
+    if not wc.is_hosted():
+        raise HTTPException(404)
+    wc.require_scope()
+    return {"real_agent": os.getenv("USE_FAKE_LLM") != "1" and bool(os.getenv("GEMINI_API_KEY")),
+            "voice_transcription": os.getenv("STT_PROVIDER") == "groq" and bool(os.getenv("STT_API_KEY")),
+            "market_benchmark": bool(os.getenv("COMMODITY_PRICE_API_KEY"))}
+
+
 @router.post("/hosted/voice/transcribe")
 async def transcribe(request: Request):
     """Owner voice instruction -> reviewable transcript; submitting an agent job remains a separate action."""

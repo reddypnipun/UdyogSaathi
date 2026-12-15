@@ -26,7 +26,7 @@ MARKER_PATH = Path("/opt/udyog/staging-release")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.cloudapp\.azure\.com\Z")
 PROVIDER_SECRETS = (
-    "GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY", "STT_API_KEY", "COMMODITY_PRICE_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
     "AZURE_OPENAI_API_KEY", "WHATSAPP_TOKEN", "WHATSAPP_APP_SECRET",
     "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_PHONE_NUMBER_ID",
 )
@@ -139,7 +139,14 @@ def validate_staging(env, marker: str) -> None:
         raise StagingUnavailable("staging provider credentials are missing")
     if env.get("STT_PROVIDER") == "groq" and not (env.get("STT_API_KEY") or "").strip():
         raise StagingUnavailable("staging voice credential is missing")
-    if any((env.get(key) or "").strip() for key in PROVIDER_SECRETS if key != "GEMINI_API_KEY"):
+    if env.get("UDYOG_REQUIRE_MARKET") == "1" and not (env.get("COMMODITY_PRICE_API_KEY") or "").strip():
+        raise StagingUnavailable("staging market credential is missing")
+    allowed_secrets = {"GEMINI_API_KEY"}
+    if env.get("STT_PROVIDER") == "groq":
+        allowed_secrets.add("STT_API_KEY")
+    if env.get("UDYOG_REQUIRE_MARKET") == "1":
+        allowed_secrets.add("COMMODITY_PRICE_API_KEY")
+    if any((env.get(key) or "").strip() for key in PROVIDER_SECRETS if key not in allowed_secrets):
         raise StagingUnavailable("staging provider credentials are forbidden")
     try:
         registration = workspace_lifecycle.RegistrationPolicy.from_env(env)

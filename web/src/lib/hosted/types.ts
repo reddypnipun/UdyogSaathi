@@ -1,5 +1,6 @@
 export type Membership = { workspace_id: string; role: "owner" | "member"; kind: "business" | "trial"; state: string; unit_name: string; verification: string };
 export type Session = { user: { user_id: string; username: string }; memberships: Membership[]; selected_workspace_id: string | null; csrf_token: string };
+export type ProviderCapabilities = { real_agent: boolean; voice_transcription: boolean; market_benchmark: boolean };
 export type Registration = { enabled: boolean; kinds: ("business" | "trial")[]; business_verification: "mock" };
 export type Contact = { id: string; name: string; type: "buyer" | "supplier" | "transporter"; phone: string | null; city: string | null; fictional_trial: boolean; identity_verified: false; consent_recorded: false; revision: string };
 export type OwnerContact = { phone: string | null; fictional_trial: boolean; identity_verified: false; consent_recorded: false };
