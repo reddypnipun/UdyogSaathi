@@ -89,8 +89,6 @@ async def import_message(request: Request):
         raise HTTPException(422, "import request invalid")
 
     def admit(scope, repo, auth):
-        if scope.kind != "business":
-            raise HTTPException(403, "trial workspaces cannot import business messages")
         with owner_fence(auth.control, scope, capability=wc.DECIDE, clock=clock_of(auth)) as fence:
             party = scope.store.get_party(data["party_id"])
             if (party is None or party.type not in (PartyType.supplier, PartyType.transporter, PartyType.buyer)

@@ -161,15 +161,28 @@ class _Review:
     def __init__(self, scope, conn, approval: ApprovalRequest, *, lock: bool):
         self.approval, self.party, self.phone, self.permission = approval, None, None, None
         self.contact_revision, self.refusal, self.digest = None, None, None
-        if scope.kind != "business":
-            self.refusal = "trial workspaces never send outbound messages"
-            return
         if approval.to_party_id is None or not IDENTIFIER.fullmatch(approval.to_party_id):
             self.refusal = "recipient unavailable"
             return
         self.party = _party(conn, approval.to_party_id, lock=lock)
         if self.party is None:
             self.refusal = "recipient unavailable"
+            return
+        if scope.kind == "trial":
+            self.contact_revision = cm.revision(self.party)
+            txstore = _InTransactionStore(scope.store, conn)
+            from agent.business_identity import BusinessIdentity, bind_business_identity
+            with bind_business_identity(BusinessIdentity(scope.schema.name, scope.config.unit_name)):
+                refused = approvals._refusal(txstore, approval)  # noqa: SLF001 - same quote/rate guardrails
+            if refused:
+                self.refusal = "approval business values changed or failed a guardrail"
+                return
+            payload = {"workspace_id": scope.workspace_id, "kind": "trial", "approval_id": approval.id,
+                       "run_id": approval.run_id, "action": approval.action, "args": approval.args,
+                       "preview_text": approval.preview_text, "party_id": self.party.id,
+                       "contact_revision": self.contact_revision, "business": _business_snapshot(txstore, approval)}
+            self.digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                                    ensure_ascii=True, default=str).encode("utf-8")).hexdigest()
             return
         try:
             self.phone = cm.validated_address(scope.workspace_id, scope.kind, scope.config.owner_phone,
@@ -213,7 +226,7 @@ def review(scope, approval_id: str) -> dict:
                "can_approve": bool(r and r.digest), "refusal": r.refusal if r else "approval already decided",
                "review_revision": r.digest if r else None, "recipient": None, "recipient_permission": False}
         if r and r.party is not None:
-            out["recipient"] = {"party_id": r.party.id, "name": r.party.name, "phone": r.phone,
+            out["recipient"] = {"party_id": r.party.id, "name": r.party.name, "phone": r.phone or "",
                                 "contact_revision": r.contact_revision}
             out["recipient_permission"] = bool(r.permission is not None and r.permission.active
                                                and r.refusal != "recipient permission required")
@@ -334,8 +347,6 @@ def decide(scope, control, approval_id: str, *, approved: bool, expected_review:
     if type(approved) is not bool or (note is not None and (not isinstance(note, str) or len(note) > NOTE_MAX)):
         raise HostedApprovalRefused(422, "decision request invalid")
     if approved:
-        if scope.kind != "business":
-            raise HostedApprovalRefused(403, "trial workspaces never send outbound messages")
         if not isinstance(expected_review, str) or not REVISION.fullmatch(expected_review):
             raise HostedApprovalRefused(422, "decision request invalid")
     clock = clock or cp.utc_now
@@ -348,7 +359,8 @@ def decide(scope, control, approval_id: str, *, approved: bool, expected_review:
         raise
     approvals._settle_quietly(store, approval.run_id)  # noqa: SLF001 - run status bookkeeping after the commit
     return {"ok": True, "status": "approved" if approved else "rejected",
-            "delivery_status": AWAITING if approved else None, "sent_verified": False}
+            "delivery_status": AWAITING if approved and scope.kind == "business" else None,
+            "sent_verified": False}
 
 
 def _decide(scope, control, store, approval_id, approved, expected_review, note, clock) -> ApprovalRequest:
@@ -366,13 +378,14 @@ def _decide(scope, control, store, approval_id, approved, expected_review, note,
                 raise HostedApprovalRefused(409, r.refusal or "approval unavailable")
             if r.digest != expected_review:
                 raise HostedApprovalRefused(409, "approval changed; review again")
-            conn.execute(insert(bindings).values(
-                approval_id=approval.id, review_revision=r.digest, action=approval.action, party_id=r.party.id,
-                phone=r.phone, contact_revision=r.contact_revision, permission_generation=r.permission.generation,
-                preview_text=approval.preview_text, status=AWAITING, decided_by=actor, decided_at=now))
-            conn.execute(insert(approval_deliveries).values(
-                approval_id=approval.id, delivery_status=DeliveryStatus.awaiting_manual_send.value,
-                delivery_updated_at=now))
+            if scope.kind == "business":
+                conn.execute(insert(bindings).values(
+                    approval_id=approval.id, review_revision=r.digest, action=approval.action, party_id=r.party.id,
+                    phone=r.phone, contact_revision=r.contact_revision, permission_generation=r.permission.generation,
+                    preview_text=approval.preview_text, status=AWAITING, decided_by=actor, decided_at=now))
+                conn.execute(insert(approval_deliveries).values(
+                    approval_id=approval.id, delivery_status=DeliveryStatus.awaiting_manual_send.value,
+                    delivery_updated_at=now))
         moved = conn.execute(update(approval_rows).where(and_(
             approval_rows.c.id == approval.id, approval_rows.c.status == ApprovalStatus.pending.value)).values(
             status=(ApprovalStatus.approved if approved else ApprovalStatus.rejected).value,

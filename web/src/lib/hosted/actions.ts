@@ -7,7 +7,7 @@ export function hostedActions(member: Membership, review: Review | null, audit: 
     manageContacts: owner,
     attestPermission: business,
     reject: owner && review?.status === "pending",
-    approve: business && review?.status === "pending" && review.can_approve && !!review.review_revision,
+    approve: owner && review?.status === "pending" && review.can_approve && !!review.review_revision,
     requestLink: business && review?.status === "approved",
     reportSent: business && review?.status === "approved" && audit.some(event => event.event === "manual_link_issued"),
   };

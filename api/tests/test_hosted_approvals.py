@@ -221,7 +221,7 @@ def test_the_real_guardrails_pass_with_the_workspace_identity_and_refuse_anythin
 
 
 # ================================================================ trial workspaces
-def test_a_trial_workspace_never_gets_an_outbound_authorization_even_for_a_real_number(tmp_path, monkeypatch):
+def test_a_trial_owner_can_approve_fictional_work_without_outbound_authorization(tmp_path, monkeypatch):
     d = Desk(tmp_path, kind="trial", unit_name=None)
     try:
         party = d.add_party()
@@ -231,16 +231,37 @@ def test_a_trial_workspace_never_gets_an_outbound_authorization_even_for_a_real_
         monkeypatch.setattr(approvals, "_refusal", lambda *_: None)
         for call in (lambda: ha.set_permission(d.scope(), d.cp, party.id, attest=True,
                                                expected_revision=cm.revision(party), clock=d.clock),
-                     lambda: ha.decide(d.scope(), d.cp, "appr_t", approved=True, expected_review="a" * 64,
-                                       clock=d.clock),
                      lambda: ha.whatsapp_link(d.scope(), d.cp, "appr_t", clock=d.clock)):
             with pytest.raises(ha.HostedApprovalRefused) as e:
                 call()
             assert e.value.status == 403
         review = ha.review(d.scope(), "appr_t")
-        assert not review["can_approve"] and review["refusal"] == "trial workspaces never send outbound messages"
-        assert ha.decide(d.scope(), d.cp, "appr_t", approved=False, clock=d.clock)["status"] == "rejected"
+        assert review["can_approve"] and review["review_revision"] and review["recipient_permission"] is False
+        decided = ha.decide(d.scope(), d.cp, "appr_t", approved=True,
+                            expected_review=review["review_revision"], clock=d.clock)
+        assert decided == {"ok": True, "status": "approved", "delivery_status": None, "sent_verified": False}
+        with pytest.raises(ha.HostedApprovalRefused) as e:
+            ha.whatsapp_link(d.scope(), d.cp, "appr_t", clock=d.clock)
+        assert e.value.status == 403
         assert _count(d, hosted_approval_bindings) == 0 and _count(d, hosted_contact_permissions) == 0
+    finally:
+        d.close()
+
+
+def test_trial_rate_request_uses_real_guardrails_and_still_cannot_send(tmp_path):
+    d = Desk(tmp_path, kind="trial")
+    try:
+        d.party = d.add_party(phone="000000000101")
+        approval = _real_rate_request(d, "appr_trial_real")
+        review = ha.review(d.scope(), approval.id)
+        assert review["can_approve"], review["refusal"]
+        assert review["recipient"]["phone"] == "" and not review["recipient_permission"]
+        assert ha.decide(d.scope(), d.cp, approval.id, approved=True,
+                         expected_review=review["review_revision"], clock=d.clock)["status"] == "approved"
+        assert _count(d, hosted_approval_bindings) == 0
+        with pytest.raises(ha.HostedApprovalRefused) as blocked:
+            ha.whatsapp_link(d.scope(), d.cp, approval.id, clock=d.clock)
+        assert blocked.value.status == 403
     finally:
         d.close()
 

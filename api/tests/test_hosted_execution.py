@@ -191,6 +191,23 @@ def test_imported_voice_transcript_keeps_sender_and_spoken_channel(env):
     assert budget(d)["used"] == 1
 
 
+def test_trial_import_keeps_fictional_sender_and_uses_trial_budget(tmp_path):
+    d = Desk(tmp_path, kind="trial")
+    try:
+        party = d.add_party()
+        d.repo = hx.JobRepository(d.control, policy(), clock=d.clock)
+        job, created = d.repo.admit(workspace_id="wsA", workspace_kind="trial", user_id=OWNER_ID,
+                                    idempotency_key="trial-import-01", text_="MS angle 12 mm",
+                                    party_id=party.id, channel="manual_text")
+        worker = hx.HostedExecution(d.repo, directory=cp.ControlPlaneDirectory(d.cp), stores=Stores(d.store),
+                                    llm_factory=lambda: FakeLLM([{"text": "Noted."}]), clock=d.clock)
+        assert created and job["kind"] == "inbound_message"
+        assert worker.run_once() == "succeeded"
+        assert d.repo.budget("wsA", hx._period(d.clock())) == {"limit": 4, "reserved": 0, "used": 1}
+    finally:
+        d.close()
+
+
 def test_a_workspace_without_a_business_name_fails_closed_before_any_effect(tmp_path):
     d = Desk(tmp_path, unit_name=None)
     try:

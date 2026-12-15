@@ -267,7 +267,7 @@ export function HostedDashboard() {
             )}
             {active && !switching && (
               <div key={`${active.workspace_id}:${client.epoch}`} className="h-rise">
-                {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} voiceEnabled={providers?.voice_transcription === true} canImport={active.role === "owner" && active.kind === "business"} />}
+                {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} voiceEnabled={providers?.voice_transcription === true} canImport={active.role === "owner"} />}
                 {tab === "rates" && <RatesScreen marketEnabled={providers?.market_benchmark === true} isOwner={active.role === "owner"} />}
                 {tab === "enquiries" && <EnquiriesScreen isOwner={active.role === "owner"} />}
                 {tab === "contacts" && active.role === "owner" && <Contacts trial={active.kind === "trial"} />}

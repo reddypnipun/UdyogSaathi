@@ -14,14 +14,14 @@ test("owner can manage and decide an exact ready review", () => {
   assert.equal(hostedActions(owner, { ...pending, review_revision: null }).approve, false);
   assert.equal(hostedActions(owner, { ...pending, can_approve: false, refusal: "recipient permission required" }).approve, false);
 });
-test("members never see owner actions; trials may reject but never authorize outbound", () => {
+test("members never see owner actions; trials may approve but never authorize outbound", () => {
   const member = { ...owner, role: "member" } as Membership;
   assert.equal(hostedActions(member, pending).manageContacts, false);
   assert.equal(hostedActions(member, pending).approve, false);
   assert.equal(hostedActions(member, pending).reject, false);
   const trial = { ...owner, kind: "trial" } as Membership;
   assert.equal(hostedActions(trial, pending).reject, true);
-  assert.equal(hostedActions(trial, pending).approve, false);
+  assert.equal(hostedActions(trial, pending).approve, true);
   assert.equal(hostedActions(trial, { ...pending, status: "approved" }, issued).reportSent, false);
 });
 test("manual send report needs an issued link; opening remains a separate action", () => {

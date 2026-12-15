@@ -103,7 +103,9 @@ export function Approvals({ member, onContacts }: { member: Membership; onContac
       await refresh();
       setNote(
         approved
-          ? "Approved. Nothing was sent by the app. Request a WhatsApp link only when ready."
+          ? member.kind === "trial"
+            ? "Approved for the fictional trial. No message can be sent from this workspace."
+            : "Approved. Nothing was sent by the app. Request a WhatsApp link only when ready."
           : "Rejected. Nothing was sent."
       );
     } catch (err) {
@@ -182,7 +184,7 @@ export function Approvals({ member, onContacts }: { member: Membership; onContac
       {member.kind === "trial" && (
         <p className="h-notice flex gap-2">
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-          <span>Fictional trial: approval and outbound actions are unavailable. Rejection remains available.</span>
+          <span>Fictional trial: review and approve quotations here. WhatsApp sending is unavailable.</span>
         </p>
       )}
 
@@ -273,20 +275,20 @@ export function Approvals({ member, onContacts }: { member: Membership; onContac
                 <div className="h-card-quiet p-3">
                   <dt className="h-kicker">Recipient</dt>
                   <dd className="mt-1 text-sm font-semibold">
-                    {review.recipient ? `${review.recipient.name} (${review.recipient.phone})` : "None on file"}
+                    {review.recipient ? `${review.recipient.name}${review.recipient.phone ? ` (${review.recipient.phone})` : ""}` : "None on file"}
                   </dd>
                 </div>
                 <div className="h-card-quiet p-3">
                   <dt className="h-kicker">Recipient permission</dt>
                   <dd className="mt-1 text-sm font-semibold">
-                    {review.recipient_permission ? "Owner attested" : "Not attested"} ·{" "}
-                    <span className="font-normal text-[var(--h-ink-soft)]">not independent verification</span>
+                    {member.kind === "trial" ? "Not needed for fictional approval" : review.recipient_permission ? "Owner attested" : "Not attested"} ·{" "}
+                    <span className="font-normal text-[var(--h-ink-soft)]">{member.kind === "trial" ? "sending is disabled" : "not independent verification"}</span>
                   </dd>
                 </div>
               </dl>
 
               <div>
-                <h3 className="h-label">Exact message to be sent</h3>
+                <h3 className="h-label">{member.kind === "trial" ? "Fictional message preview" : "Exact message to be sent"}</h3>
                 <p className="h-slip-message">{review.preview_text}</p>
               </div>
 
