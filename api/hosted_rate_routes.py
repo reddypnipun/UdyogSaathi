@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import re
 
 from fastapi import APIRouter, HTTPException, Request
@@ -10,8 +11,9 @@ from sqlalchemy import select
 
 from api import workspace_context as wc
 from api.auth import SessionAuth
-from api.consequential import ConcurrentChange, ConsequentialRefused, authorized_write, clock_of
+from api.consequential import ConcurrentChange, ConsequentialRefused, authorized_write, clock_of, owner_fence
 from api.store_sql import SqlStore, decide_statement, freight_rates, rates
+from shared.models import FreightRate
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -26,8 +28,14 @@ def _decide(request: Request, rate_id: str, confirm: bool):
         raise HTTPException(403, "rate decision unavailable")
     try:
         with runtime.operation():
-            return decide_rate(scope, runtime.authenticator.control, rate_id, confirm,
-                               clock=clock_of(runtime.authenticator))
+            result = decide_rate(scope, runtime.authenticator.control, rate_id, confirm,
+                                 clock=clock_of(runtime.authenticator))
+            if result["status"] == "rejected" and runtime.execution is not None:
+                try:
+                    _queue_rejection_followup(scope, runtime, rate_id)
+                except Exception as exc:  # the rate decision already committed and must stand
+                    log.warning("rate rejection follow-up unavailable (%s)", type(exc).__name__)
+            return result
     except (ConcurrentChange, ConsequentialRefused):
         raise HTTPException(409, "authorization changed or unavailable") from None
     except HTTPException:
@@ -56,6 +64,24 @@ def decide_rate(scope, control, rate_id: str, confirm: bool, *, clock):
                 return {"ok": True, "status": "already_confirmed" if confirm else "already_rejected"}
             raise HTTPException(409, "rate already decided")
         raise HTTPException(404, "rate not found")
+
+
+def _queue_rejection_followup(scope, runtime, rate_id: str):
+    """The original read-back correction prompt, admitted once under the existing job budget."""
+    rate = scope.store.get_rate(rate_id)
+    party = scope.store.get_party(rate.party_id) if rate else None
+    what = (f"freight {rate.route_from} to {rate.route_to}" if isinstance(rate, FreightRate)
+            else rate.material) if rate else "rate"
+    text = (f"[button] The owner tapped Wrong on the read-back of rate {rate_id} "
+            f"({party.name if party else 'unknown party'}, {what}). It is rejected and will never be used. "
+            "Ask the owner what was wrong; do not stage it again.")
+    auth = runtime.authenticator
+    key = "rate-wrong-" + hashlib.sha256(rate_id.encode("utf-8")).hexdigest()[:40]
+    with owner_fence(auth.control, scope, capability=wc.OPERATE, clock=clock_of(auth)) as fence:
+        runtime.execution.repo.admit(workspace_id=scope.workspace_id, workspace_kind=scope.kind,
+                                     user_id=scope.principal.user_id, idempotency_key=key,
+                                     text_=text, conn=fence.conn)
+        fence.conn.commit()
 
 
 @router.post("/hosted/rates/{rate_id}/confirm")

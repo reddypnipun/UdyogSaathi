@@ -1,12 +1,14 @@
 """Hosted rate decisions reuse the original guarded store rule with owner authorization."""
 from datetime import date
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
 from api.consequential import ConsequentialRefused
-from api.hosted_rate_routes import decide_rate
+from api.hosted_rate_routes import decide_rate, _queue_rejection_followup
+from api.hosted_execution import ExecutionPolicy, JobRepository
 from api.tests.hosted_fixtures import Desk
 from shared.models import Basis, Rate
 
@@ -42,5 +44,16 @@ def test_owner_rejection_stays_out_of_costing(tmp_path):
         assert decide_rate(desk.scope(), desk.cp, rate_id, False, clock=desk.clock)["status"] == "rejected"
         assert desk.store.get_rate(rate_id).rejected_by_owner
         assert desk.store.rates_for("MS angle", include_unconfirmed=True) == []
+        policy = ExecutionPolicy(provider_budget_units=20, workspace_budget_units=10, trial_budget_units=2,
+                                 units_per_job=2, max_concurrent=1, max_concurrent_per_workspace=1,
+                                 max_queued_per_workspace=3)
+        repo = JobRepository(desk.control, policy, clock=desk.clock)
+        runtime = SimpleNamespace(authenticator=SimpleNamespace(control=desk.cp, _clock=desk.clock),
+                                  execution=SimpleNamespace(repo=repo))
+        _queue_rejection_followup(desk.scope(), runtime, rate_id)
+        _queue_rejection_followup(desk.scope(), runtime, rate_id)
+        claim = repo.claim("test-worker")
+        assert claim.kind == "owner_message" and "Ask the owner what was wrong" in claim.text
+        assert repo.claim("test-worker") is None  # repeated rejection never creates a second follow-up
     finally:
         desk.close()
