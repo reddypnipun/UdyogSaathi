@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { hostedClient as client } from "@/lib/hosted/runtime";
 import type { Job } from "@/lib/hosted/types";
 import type { Party } from "@/lib/types";
+import { ApiError } from "@/lib/api-error";
+import { decideSubmission, isConflictStatus, payloadDigest } from "@/lib/hosted/submission";
 import { errorText, scoped } from "./shared";
 
 const AUDIO: Record<string, string> = { ogg: "audio/ogg", opus: "audio/opus", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", webm: "audio/webm" };
@@ -17,7 +19,9 @@ export function ImportMessage({ userId, workspaceId, voiceEnabled, onDone }: { u
   const [channel, setChannel] = useState<"manual_text" | "manual_voice">("manual_text");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [pending, setPending] = useState<{ partyId: string; text: string; channel: "manual_text" | "manual_voice"; key: string } | null>(null);
+  // The pending submission binds its key to the exact payload (workspace+sender+channel+text digest).
+  // `text` here is memory-only same-session state; after a reload only key+digest return (see restore).
+  const [pending, setPending] = useState<{ partyId: string; text: string; channel: "manual_text" | "manual_voice"; key: string; digest: string | null } | null>(null);
   const [job, setJob] = useState<Job | null>(null);
 
   const restored = useRef(false);
@@ -28,11 +32,14 @@ export function ImportMessage({ userId, workspaceId, voiceEnabled, onDone }: { u
     try {
       const raw = window.sessionStorage.getItem(IMPORT_SLOT(userId, workspaceId));
       if (raw) {
-        const saved = JSON.parse(raw) as { key?: string; partyId?: string; channel?: "manual_text" | "manual_voice" };
+        const saved = JSON.parse(raw) as { key?: string; partyId?: string; channel?: "manual_text" | "manual_voice"; digest?: string };
         if (saved.key && /^[A-Za-z0-9_-]{8,64}$/.test(saved.key)) {
-          setPending({ partyId: saved.partyId ?? "", text: "", channel: saved.channel === "manual_voice" ? "manual_voice" : "manual_text", key: saved.key });
+          const digest = typeof saved.digest === "string" && /^[0-9a-f]{16}$/.test(saved.digest) ? saved.digest : null;
+          setPending({ partyId: saved.partyId ?? "", text: "", channel: saved.channel === "manual_voice" ? "manual_voice" : "manual_text", key: saved.key, digest });
           if (saved.partyId) setPartyId(saved.partyId);
-          setError("A previous import may have been admitted. Re-enter its exact original text, then retry — the same submission key is kept. Nothing was resubmitted automatically.");
+          setError(digest
+            ? "A previous import may have been admitted. Re-enter the EXACT original sender and message to retry safely with the same key — if anything changed, use Start new import instead. Nothing was resubmitted automatically."
+            : "A previous import may have been admitted, but its original message is not recorded here. Check Activity History before retrying — use Start new import for a changed message. Nothing was resubmitted automatically.");
         }
       }
     } catch { /* storage unavailable: import proceeds without reload recovery */ }
@@ -60,21 +67,46 @@ export function ImportMessage({ userId, workspaceId, voiceEnabled, onDone }: { u
     finally { if (client.isCurrent(epoch)) setBusy(false); }
   };
 
+  const startNewImport = (keepFields: boolean) => {
+    setPending(null);
+    setJob(null);
+    setError("");
+    if (!keepFields) { setText(""); setChannel("manual_text"); }
+    try { window.sessionStorage.removeItem(IMPORT_SLOT(userId, workspaceId)); } catch { /* noop */ }
+  };
+
   const submit = async () => {
     const trimmed = text.trim();
     if (!partyId || !trimmed || busy || job) return;
-    if (pending && pending.text && (pending.partyId !== partyId || pending.text !== trimmed || pending.channel !== channel)) {
-      setError("An earlier import may have been admitted. Restore the same sender and text before retrying."); return;
+    // Bind the key to the EXACT payload. A changed sender/message/channel never reuses the old key:
+    // the server would reject it (409) and the earlier import may already have been admitted.
+    const digest = payloadDigest([workspaceId, partyId, channel, trimmed]);
+    const decision = decideSubmission(pending ? { key: pending.key, digest: pending.digest } : null, digest, () => crypto.randomUUID());
+    if (decision.action === "conflict") {
+      setError("This sender or message differs from the earlier import, which may already have been admitted. Check Activity History, then use Start new import to submit the changed message with a fresh key — it will not be sent under the old key.");
+      return;
     }
-    const request = pending && pending.text ? pending : { ...pending, partyId, text: trimmed, channel, key: pending?.key ?? crypto.randomUUID() };
+    if (decision.action === "uncertain") {
+      setError("An earlier import may have been admitted, but its original content is not recorded here, so this cannot be proven identical. Check Activity History first; use Start new import to submit as a new import.");
+      return;
+    }
+    const request = { partyId, text: trimmed, channel, key: decision.key, digest: decision.digest };
     setPending(request); setBusy(true); setError("");
-    try { window.sessionStorage.setItem(IMPORT_SLOT(userId, workspaceId), JSON.stringify({ key: request.key, partyId, channel })); } catch { /* see restore note */ }
+    try { window.sessionStorage.setItem(IMPORT_SLOT(userId, workspaceId), JSON.stringify({ key: request.key, partyId, channel, digest: request.digest })); } catch { /* see restore note */ }
     try {
       const result = await scoped<Job>("POST", "/hosted/agent/import", {
         party_id: request.partyId, text: request.text, channel: request.channel, idempotency_key: request.key,
       });
       setJob(result); onDone();
-    } catch (e) { setError(`${errorText(e)} Retry with the same sender and text; check Agent activity first if the outcome is unclear.`); }
+    } catch (e) {
+      if (e instanceof ApiError && isConflictStatus(e)) {
+        // The key is burned server-side for any other payload. Keep the attempted binding visible and offer
+        // the explicit fresh start; do not silently retry with this key.
+        setError(`${errorText(e)} This submission key is already bound to the earlier request. Check Activity History, then use Start new import to submit with a fresh key.`);
+      } else {
+        setError(`${errorText(e)} Retry with the same sender and text; check Activity History first if the outcome is unclear.`);
+      }
+    }
     finally { setBusy(false); }
   };
 
@@ -103,8 +135,9 @@ export function ImportMessage({ userId, workspaceId, voiceEnabled, onDone }: { u
     {channel === "manual_voice" && <p className="h-help">Spoken message. Check quantities and prices; a voice quote is not treated as a firm written rate.</p>}
     <div className="flex flex-wrap gap-2">
       <button className="h-btn h-btn-primary" type="button" disabled={!partyId || !text.trim() || busy || Boolean(job)} onClick={() => void submit()}>{busy ? "Processing…" : pending ? "Retry same import" : "Process reviewed message"}</button>
+      {pending && !job && <button className="h-btn h-btn-secondary" type="button" disabled={busy} onClick={() => startNewImport(true)}>Start new import</button>}
       {job && <button className="h-btn h-btn-secondary" type="button" onClick={() => void refresh()}>Check status</button>}
-      {job && <button className="h-btn h-btn-secondary" type="button" onClick={() => { setJob(null); setPending(null); setText(""); setChannel("manual_text"); setError(""); try { window.sessionStorage.removeItem(IMPORT_SLOT(userId, workspaceId)); } catch { /* noop */ } }}>New import</button>}
+      {job && <button className="h-btn h-btn-secondary" type="button" onClick={() => startNewImport(false)}>New import</button>}
     </div>
     {job && <p role="status" className="h-help">Import {job.state}. {job.result_run_id ? "Its agent run is in the activity list." : "Check status to see the result."}</p>}
     {error && <p role="alert" className="h-alert">{error}</p>}

@@ -36,3 +36,13 @@ test("malformed recovery data is never trusted", () => {
   storage.setItem("udyog:hosted-job:v1:u:w", JSON.stringify({ key: "stablekey123", jobId: "../../other" }));
   assert.equal(readRecovery(storage, "u", "w"), null);
 });
+
+test("recovery round-trips an optional payload digest and ignores malformed ones", () => {
+  const { storage } = memory();
+  saveRecovery(storage, "user-a", "business", { key: "stablekey123", jobId: null, digest: "0123456789abcdef" });
+  assert.equal(readRecovery(storage, "user-a", "business")?.digest, "0123456789abcdef");
+  assert.throws(() => saveRecovery(storage, "user-a", "business", { key: "stablekey123", jobId: null, digest: "not-a-digest" }));
+  // Legacy slot without a digest still reads (callers treat it as outcome-uncertain).
+  storage.setItem("udyog:hosted-job:v1:user-a:business", JSON.stringify({ key: "stablekey123", jobId: null }));
+  assert.deepEqual(readRecovery(storage, "user-a", "business"), { key: "stablekey123", jobId: null });
+});

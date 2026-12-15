@@ -16,6 +16,7 @@ import { RUN_STATUS, stepMeta } from "@/components/activity/step-meta";
 import { ApiError } from "@/lib/api-error";
 import { dateTimeOf, timeOf } from "@/lib/format";
 import { EXAMPLE_PROMPTS, JOB_STATE_VIEW, isTerminalJob, type StatusTone } from "@/lib/hosted/command-centre";
+import { decideSubmission, isConflictStatus, payloadDigest } from "@/lib/hosted/submission";
 import { clearRecovery, readRecovery, saveRecovery } from "@/lib/hosted/recovery";
 import { hostedClient as client } from "@/lib/hosted/runtime";
 import type { Job, JobState } from "@/lib/hosted/types";
@@ -53,7 +54,7 @@ function JobStateIcon({ state }: { state: JobState }) {
 
 export function Activity({ userId, workspaceId, voiceEnabled = false, canImport = false, isOwner = false }: { userId: string; workspaceId: string; voiceEnabled?: boolean; canImport?: boolean; isOwner?: boolean }) {
   const [text, setText] = useState("");
-  const [submission, setSubmission] = useState<{ text: string | null; key: string } | null>(null);
+  const [submission, setSubmission] = useState<{ text: string | null; key: string; digest: string | null } | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -70,7 +71,7 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
       try {
         const saved = readRecovery(window.sessionStorage, userId, workspaceId);
         if (!saved) return;
-        setSubmission({ text: null, key: saved.key });
+        setSubmission({ text: null, key: saved.key, digest: saved.digest ?? null });
         if (saved.jobId) {
           void scoped<Job>("GET", `/hosted/agent/jobs/${encodeURIComponent(saved.jobId)}`)
             .then(setJob)
@@ -79,7 +80,9 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
             );
         } else {
           setError(
-            "A previous submission may have been admitted. Re-enter its exact original text, then retry with its preserved key. Nothing was resubmitted automatically."
+            saved.digest
+              ? "A previous submission may have been admitted. Re-enter its exact original instruction to retry safely with the preserved key — if the text changed, start a new instruction instead. Nothing was resubmitted automatically."
+              : "A previous submission may have been admitted, but its original text is not recorded here. Check Activity History before retrying; use Start a new instruction for a changed message. Nothing was resubmitted automatically."
           );
         }
       } catch (e) {
@@ -127,20 +130,34 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!text.trim() || busy || voiceBusy) return;
-    if (submission && submission.text !== null && submission.text !== text.trim()) {
+    // Same bound-key rule as the import panel: the key may only be reused for the EXACT original instruction
+    // (digest over workspace + text). A changed text is never sent under the old key (server would 409).
+    const digest = payloadDigest([workspaceId, text.trim()]);
+    const decision = decideSubmission(
+      submission ? { key: submission.key, digest: submission.digest } : null,
+      digest,
+      () => crypto.randomUUID()
+    );
+    if (decision.action === "conflict") {
       setError(
-        "An earlier submission may have been admitted. Restore its exact text and retry with the same key, or review its job first."
+        "This instruction differs from the earlier submission, which may already have been admitted. Check Activity History, then use Start a new instruction to send the changed text with a fresh key."
       );
       return;
     }
-    const intended = submission ?? { text: text.trim(), key: crypto.randomUUID() };
+    if (decision.action === "uncertain") {
+      setError(
+        "An earlier submission may have been admitted, but its original text is not recorded here, so this cannot be proven identical. Check Activity History first; use Start a new instruction to send as a new request."
+      );
+      return;
+    }
+    const intended = { text: text.trim(), key: decision.key, digest: decision.digest };
     try {
-      saveRecovery(window.sessionStorage, userId, workspaceId, { key: intended.key, jobId: null });
+      saveRecovery(window.sessionStorage, userId, workspaceId, { key: intended.key, jobId: null, digest: intended.digest });
     } catch {
       setError("Session storage is unavailable. Submission is paused because its retry key could be lost on reload.");
       return;
     }
-    setSubmission({ text: text.trim(), key: intended.key });
+    setSubmission(intended);
     setBusy(true);
     setError("");
     try {
@@ -153,6 +170,7 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
         saveRecovery(window.sessionStorage, userId, workspaceId, {
           key: intended.key,
           jobId: admitted.job_id,
+          digest: intended.digest,
         });
       } catch {
         setError(
@@ -160,10 +178,16 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
         );
       }
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) setSubmission({ text: null, key: intended.key });
-      setError(
-        `${errorText(err)} Retry keeps the same submission key. Check job status if an ID was returned.`
-      );
+      if (err instanceof ApiError && isConflictStatus(err)) {
+        setSubmission(intended);
+        setError(
+          `${errorText(err)} This submission key is already bound to the earlier request. Check Activity History, then use Start a new instruction to send with a fresh key.`
+        );
+      } else {
+        setError(
+          `${errorText(err)} Retry with the same instruction keeps the same submission key. Check job status if an ID was returned.`
+        );
+      }
     } finally {
       setBusy(false);
     }
@@ -346,10 +370,24 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
         />
         {voiceNote && <p role="status" className="h-help">{voiceNote}</p>}
         {submission && !job && (
-          <p className="h-notice">
-            Retry uses the preserved key. After a reload, re-enter the exact original instruction. A different text
-            will be refused by the server; no new key is generated.
-          </p>
+          <div className="h-notice flex flex-wrap items-center gap-2">
+            <p className="min-w-48 flex-1">
+              Retry uses the preserved key only for the exact original instruction. Changed text is never sent under
+              the old key — start a new instruction instead (a fresh key is generated on submit).
+            </p>
+            <button
+              type="button"
+              className="h-btn h-btn-outline h-btn-sm"
+              onClick={() => {
+                // Fresh start with a new key on next submit; the typed instruction is kept for editing.
+                clearRecovery(window.sessionStorage, userId, workspaceId);
+                setSubmission(null);
+                setError("");
+              }}
+            >
+              Start new instruction
+            </button>
+          </div>
         )}
       </section>
 
