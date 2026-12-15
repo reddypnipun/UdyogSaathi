@@ -296,7 +296,7 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
               </p>
               <p className="h-help">
                 The stored enquiry exists but has no costing result yet. Refresh to check again; ask the agent on the
-                Agent desk if it stays uncosted.
+                AI Assistant if it stays uncosted.
               </p>
               <button type="button" className="h-btn h-btn-outline h-btn-sm" onClick={() => void open(selected.id)}>
                 Check again

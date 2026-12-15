@@ -92,6 +92,7 @@ export function ImportMessage({ userId, workspaceId, voiceEnabled, onDone }: { u
       <option value="">Choose a contact</option>
       {parties.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.type})</option>)}
     </select>
+    <p className="h-help mt-1">Add or manage WhatsApp contacts from the Contacts page.</p>
     {voiceEnabled && <label className="h-help block">Saved voice note
       <input className="h-input mt-1" type="file" accept=".ogg,.opus,.mp3,.m4a,.wav,.webm,audio/*" disabled={busy || Boolean(job)} onChange={(e) => {
         const file = e.target.files?.[0]; e.target.value = ""; if (file) void transcribe(file);

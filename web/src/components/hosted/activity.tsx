@@ -240,7 +240,17 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
     setError("");
     setSelectedRun(null);
     setSteps([]);
+    composerRef.current?.focus();
   };
+
+  // When a job finishes, refresh Activity History so its result is listed without a manual refresh.
+  const jobTerminal = job !== null && isTerminalJob(job.state);
+  useEffect(() => {
+    if (!jobTerminal) return;
+    const timer = setTimeout(() => { void refreshRuns().catch((e) => setError(errorText(e))); }, 0);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jobTerminal, job?.job_id]);
 
   const applyPrompt = (prompt: string) => {
     setText(prompt);
@@ -284,7 +294,7 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
   return (
     <div className="space-y-6">
       <header className="space-y-1.5">
-        <p className="h-kicker">Agent desk</p>
+        <p className="h-kicker">AI Assistant</p>
         <h1 className="h-title">Tell the agent what needs doing</h1>
         <p className="h-subtitle">
           Ask in plain language. The agent reads, uses tools for facts and numbers, and prepares outbound messages for
@@ -320,7 +330,7 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
           submitLabel={submission && !job ? "Retry same submission" : "Send to agent"}
           busyLabel="Submitting…"
           placeholder="e.g. Check the rate book for TMT 12mm and tell me what is missing…"
-          hint="Your instruction becomes a durable job. Retrying keeps the same submission key; this page checks status while the job is queued or running."
+          hint="Your instruction is sent as a request and this page updates its status automatically. If sending is interrupted, retrying reuses the same submission — it will not run twice."
         />
         {voiceNote && <p role="status" className="h-help">{voiceNote}</p>}
         {submission && !job && (
@@ -424,12 +434,12 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
                 ) : (
                   <CheckCircle2 className="size-4" aria-hidden />
                 )}
-                Open response &amp; trace
+                View AI response
               </button>
             )}
             {isTerminalJob(job.state) && (
-              <button type="button" className="h-btn h-btn-ghost" onClick={startNew}>
-                <RotateCcw className="size-4" aria-hidden /> Start a new job
+              <button type="button" className="h-btn h-btn-primary" onClick={startNew}>
+                <RotateCcw className="size-4" aria-hidden /> Start a new instruction
               </button>
             )}
           </div>
@@ -446,19 +456,19 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
         />
       )}
 
-      <section className="space-y-3" aria-labelledby="examples-title">
-        <div className="flex flex-wrap items-end justify-between gap-2">
-          <div>
-            <p className="h-kicker">Things to ask</p>
-            <h2 id="examples-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">
-              Practical requests
-            </h2>
-          </div>
-          <p className="h-help max-w-xl">
+      <details className="h-card-quiet space-y-3 p-4">
+        <summary className="flex cursor-pointer flex-wrap items-end justify-between gap-2">
+          <span>
+            <span className="h-kicker block">Things to ask</span>
+            <span id="examples-title" className="mt-0.5 block text-lg font-bold text-[var(--h-navy)]">
+              Practical requests — tap to open examples
+            </span>
+          </span>
+          <span className="h-help max-w-xl">
             Using an example only fills the instruction box. Edit it before sending; nothing runs until you press Send
             to agent.
-          </p>
-        </div>
+          </span>
+        </summary>
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {EXAMPLE_PROMPTS.map((item) => (
             <article key={item.id} className="h-prompt-card">
@@ -485,17 +495,17 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
             </article>
           ))}
         </div>
-      </section>
+      </details>
 
       <section className="h-card space-y-3 p-4 sm:p-5" aria-labelledby="runs-title">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <p className="h-kicker">Stored work</p>
             <h2 id="runs-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">
-              Workspace runs
+              Activity History
             </h2>
             <p className="h-help mt-1">
-              Runs returned by the hosted workspace. Open one to read its stored response and step summaries.
+              Requests this workspace has made. Open one to read its response and details.
             </p>
           </div>
           <button
@@ -552,13 +562,17 @@ function RunTracePanel({
   busy: boolean;
   isResultRun: boolean;
 }) {
+  const panelRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    panelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [runId]);
   return (
-    <section className="h-card h-rise space-y-4 p-4 sm:p-5" aria-labelledby="trace-title">
+    <section ref={panelRef} className="h-card h-rise space-y-4 p-4 sm:p-5" aria-labelledby="trace-title">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <p className="h-kicker">{isResultRun ? "Current job result" : "Selected workspace run"}</p>
+          <p className="h-kicker">{isResultRun ? "Latest request result" : "Activity history"}</p>
           <h2 id="trace-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">
-            Agent response &amp; trace
+            AI response
           </h2>
           <p className="h-mono mt-1 text-[0.68rem] text-[var(--h-ink-soft)]">Run {runId}</p>
         </div>
@@ -585,7 +599,7 @@ function RunTracePanel({
           </div>
           <div>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-[var(--h-navy)]">Stored steps</h3>
+              <h3 className="text-sm font-bold text-[var(--h-navy)]">Execution details</h3>
               <span className="h-help">{steps.length} step{steps.length === 1 ? "" : "s"} returned</span>
             </div>
             {busy ? (

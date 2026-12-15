@@ -275,7 +275,7 @@ export function Contacts({ trial }: { trial: boolean }) {
               <input
                 id="contact-search"
                 type="search"
-                className="h-input pl-9"
+                className="h-input has-icon"
                 placeholder="Search name, city, phone or category…"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -552,8 +552,8 @@ export function Contacts({ trial }: { trial: boolean }) {
             {trial ? (
               <p className="h-notice">Trial workspaces cannot set an outbound owner number.</p>
             ) : (
-              <form onSubmit={saveOwner} noValidate className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem_auto] sm:items-end">
-                <div>
+              <form onSubmit={saveOwner} noValidate className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_8.5rem_auto] sm:items-end">
+                <div className="min-w-0">
                   <label htmlFor="owner-phone" className="h-label">
                     Phone
                   </label>
@@ -566,7 +566,7 @@ export function Contacts({ trial }: { trial: boolean }) {
                     autoComplete="tel"
                   />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label htmlFor="owner-region" className="h-label">
                     ISO region
                   </label>

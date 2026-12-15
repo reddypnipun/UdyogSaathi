@@ -26,7 +26,7 @@ import { HostedAvailabilityNotice } from "./availability";
 import { errorText } from "./shared";
 
 const NAV: Record<Tab, { label: string; mobileLabel: string; icon: typeof Sparkles }> = {
-  activity: { label: "Agent desk", mobileLabel: "Agent", icon: Sparkles },
+  activity: { label: "AI Assistant", mobileLabel: "Assistant", icon: Sparkles },
   rates: { label: "Rates", mobileLabel: "Rates", icon: BookOpen },
   enquiries: { label: "Enquiries", mobileLabel: "Costing", icon: Calculator },
   contacts: { label: "Contacts", mobileLabel: "Contacts", icon: Users },
@@ -62,12 +62,13 @@ export function HostedDashboard() {
   const role = active?.role;
   const workspaceId = active?.workspace_id;
   useEffect(() => {
-    setProviders(null);
-    if (!workspaceId || switching) return;
+    const timer = setTimeout(() => setProviders(null), 0);
+    if (!workspaceId || switching) return () => clearTimeout(timer);
     const epoch = client.epoch;
     void client.request<ProviderCapabilities>("GET", "/hosted/provider-capabilities", undefined, { workspace: true })
       .then((value) => { if (client.isCurrent(epoch)) setProviders(value); })
       .catch(() => {});
+    return () => clearTimeout(timer);
   }, [workspaceId, switching]);
 
   // URL is the navigation state: refresh, bookmark, deep link and Back/Forward all land on the same section.
@@ -219,11 +220,6 @@ export function HostedDashboard() {
               {active?.kind === "trial" && (
                 <span className="h-badge h-badge-brass">
                   <Sparkles aria-hidden /> Trial · fictional data
-                </span>
-              )}
-              {active && (
-                <span className="h-badge h-badge-info">
-                  {active.unit_name} · {active.kind} · {active.role}
                 </span>
               )}
               <span className="h-help hidden lg:inline">

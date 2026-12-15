@@ -141,7 +141,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[var(--h-ink-soft)]" aria-hidden />
             <input
               id="rate-material"
-              className="h-input pl-9"
+              className="h-input has-icon"
               value={material}
               onChange={(e) => setMaterial(e.target.value)}
               placeholder="e.g. TMT 12mm — empty shows all"
@@ -184,7 +184,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
       {!loading && !error && rows.length === 0 && (
         <div className="h-card border-dashed p-6 text-sm text-[var(--h-ink-soft)]">
           <p className="font-semibold text-[var(--h-navy)]">No rates found</p>
-          <p className="mt-1">Ask the agent to read a supplier message and stage a rate for your confirmation.</p>
+          <p className="mt-1">Ask the AI Assistant to read a supplier message and save the quotation for your confirmation.</p>
         </div>
       )}
 

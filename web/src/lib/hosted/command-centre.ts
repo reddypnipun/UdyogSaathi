@@ -67,8 +67,8 @@ export const EXAMPLE_PROMPTS: readonly ExamplePrompt[] = [
   {
     id: "supplier-rate",
     workflow: "Supplier rate",
-    title: "Read and stage a supplier rate",
-    description: "Extracts a supplier message and files a draft for your confirmation. Edit the example details to match the real message before sending.",
+    title: "Save a supplier quotation",
+    description: "Reads a supplier message and saves a draft quotation for your confirmation. Edit the example details to match the real message before sending.",
     prompt:
       "Read this supplier rate, stage it for my confirmation, and tell me what is missing: \"Sharma Steel: TMT 12mm, Rs 58/kg ex-works, GST 18% extra, valid until 20 Dec.\"",
   },
