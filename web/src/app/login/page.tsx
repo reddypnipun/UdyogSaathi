@@ -6,7 +6,7 @@ import { Loader2, LogIn } from "lucide-react";
 import { AuthFrame, Field, FormError, inputClass } from "@/components/auth/auth-frame";
 import { TrialButton } from "@/components/auth/trial-button";
 import { Button } from "@/components/ui/button";
-import { authErrorWords, useAuth } from "@/lib/auth";
+import { authErrorWords, safeNext, useAuth } from "@/lib/auth";
 
 export default function LoginPage() {
   return (
@@ -16,11 +16,6 @@ export default function LoginPage() {
       </Suspense>
     </AuthFrame>
   );
-}
-
-// Only a path inside this app, never another site.
-function safeNext(raw: string | null): string {
-  return raw && raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
 }
 
 function LoginForm() {

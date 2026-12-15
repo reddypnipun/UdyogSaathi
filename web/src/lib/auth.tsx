@@ -6,6 +6,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { createClient, type Session, type SupabaseClient } from "@supabase/supabase-js";
 import { USE_MOCKS, api, setAuthHooks } from "./api";
+export { authErrorWords, safeNext } from "./auth-words";
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
@@ -43,19 +44,6 @@ type AuthState = {
 };
 
 const AuthContext = createContext<AuthState | null>(null);
-
-// Supabase's English errors, in plain words for a factory owner.
-export function authErrorWords(e: unknown): string {
-  const msg = e instanceof Error ? e.message : String(e);
-  if (/invalid login credentials/i.test(msg)) return "Email or password is wrong. Try again, or reset your password.";
-  if (/email not confirmed/i.test(msg)) return "Please confirm your email first: open the link we sent you.";
-  if (/already registered|already exists/i.test(msg)) return "This email already has an account. Log in instead.";
-  if (/anonymous sign-ins are disabled/i.test(msg)) return "The demo account is switched off on this site right now.";
-  if (/password should be at least/i.test(msg)) return "Use a password of at least 8 characters.";
-  if (/rate limit|too many/i.test(msg)) return "Too many tries. Wait a minute and try again.";
-  if (/fetch|network/i.test(msg)) return "Cannot reach the sign-in service. Check your internet and try again.";
-  return msg;
-}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(!AUTH_ENABLED);
