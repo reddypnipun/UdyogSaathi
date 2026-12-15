@@ -5,16 +5,11 @@
 
 {$UDYOG_HOSTNAME} {
   encode zstd gzip
-  # Peer matcher on the DIRECT connection only (Caddy's default): a client-supplied forwarding header is never
-  # consulted, so it cannot widen access. {$UDYOG_OPERATOR_CIDR} is the single operator address;
-  # {$UDYOG_TESTER_CIDRS} is the bounded, validated tester allowlist (space-separated /32 hosts, empty = operator
-  # only). Both are single host addresses: no wildcard and no CIDR range can be configured, because
-  # api.staging_activation.ingress_allowlist refuses anything wider than /32 before the proxy is recreated.
-  @approved remote_ip {$UDYOG_OPERATOR_CIDR} {$UDYOG_TESTER_CIDRS}
-  handle @approved {
-    reverse_proxy web:3000
-  }
+  # Public demo ingress; authentication, durable login throttles and bounded provider routes guard expensive actions.
   handle {
-    respond "Staging access restricted" 403
+    # Replace untrusted client forwarding data with the direct TLS peer address.
+    reverse_proxy web:3000 {
+      header_up X-Forwarded-For {remote_host}
+    }
   }
 }

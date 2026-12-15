@@ -1290,11 +1290,12 @@ def test_c8_a_request_scope_holds_no_connection_or_engine_reference_of_its_own(p
 def _route_samples():
     """Every HTTP route the real app serves: its own routes, the docs routes, and the four included routers (FastAPI
     0.165 keeps included routers as _IncludedRouter entries, so they are walked explicitly)."""
-    from api import approvals, auth_routes, contact_routes, hosted_agent_routes, hosted_approval_routes
+    from api import approvals, auth_routes, contact_routes, hosted_agent_routes, hosted_approval_routes, hosted_provider_routes
     from starlette.routing import Route
     routes = list(main.app.routes)
     for router in (whatsapp.router, approvals.router, assisted.router, manual.router, auth_routes.router,
-                   contact_routes.router, hosted_approval_routes.router, hosted_agent_routes.router):
+                   contact_routes.router, hosted_approval_routes.router, hosted_agent_routes.router,
+                   hosted_provider_routes.router):
         routes += list(router.routes)
     for r in routes:
         if not isinstance(r, Route):
@@ -1548,18 +1549,60 @@ AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ f
     ("POST", "/hosted/agent/jobs"): "operate", ("GET", "/hosted/agent/jobs/{job_id}"): "read",
     ("POST", "/hosted/agent/jobs/{job_id}/cancel"): "operate",
 }
+AUDITED_PROVIDERS = {("POST", "/hosted/voice/transcribe"): "operate",
+                     ("GET", "/hosted/market"): "read"}
+
+
+def test_hosted_voice_requires_workspace_and_returns_reviewable_transcript(hosted, monkeypatch):
+    from agent import stt
+    from api import hosted_provider_routes as providers
+    monkeypatch.setenv("STT_PROVIDER", "groq")
+    monkeypatch.setenv("STT_API_KEY", "inert-test-key")
+    monkeypatch.setattr(providers, "_day", "")
+    calls = []
+    monkeypatch.setattr(stt, "transcribe_bytes", lambda audio, mime: (calls.append((audio, mime)) or
+                         {"transcript": "MS angle rate ninety", "language": "hi"}))
+    headers = {**A, "content-type": "audio/ogg"}
+    assert hosted.client.post("/hosted/voice/transcribe", headers={"content-type": "audio/ogg"}, content=b"voice").status_code == 403
+    assert hosted.client.post("/hosted/voice/transcribe", headers=headers, content=b"voice").json() == {
+        "transcript": "MS angle rate ninety", "language": "hi", "source": "owner_uploaded_voice", "review_required": True}
+    assert calls == [(b"voice", "audio/ogg")]
+    assert hosted.client.post("/hosted/voice/transcribe", headers={**A, "content-type": "text/plain"}, content=b"x").status_code == 415
+    assert hosted.client.post("/hosted/voice/transcribe", headers=headers, content=b"x" * (providers.VOICE_LIMIT + 1)).status_code == 413
+    assert calls == [(b"voice", "audio/ogg")]
+
+
+def test_hosted_market_is_one_cached_benchmark_and_requires_workspace(hosted, monkeypatch):
+    from api import hosted_provider_routes as providers
+    from agent.tools import market_tools
+    from shared.models import ToolResult
+    monkeypatch.setenv("COMMODITY_PRICE_API_KEY", "inert-test-key")
+    monkeypatch.setattr(providers, "_market_result", None)
+    monkeypatch.setattr(providers, "_day", "")
+    calls = []
+    def lookup(args, _ctx):
+        calls.append(args.symbol)
+        return ToolResult(ok=True, data={"symbol": "HRC-STEEL", "rate": "100", "unit": "t", "currency": "USD",
+                                         "as_of": "2026-12-15T00:00:00Z", "source": "CommodityPriceAPI",
+                                         "rs_per_kg": "10", "note": "benchmark only"})
+    monkeypatch.setattr(market_tools, "market_price", lookup)
+    assert hosted.client.get("/hosted/market").status_code == 403
+    assert hosted.client.get("/hosted/market", headers=A).json()["symbol"] == "HRC-STEEL"
+    assert hosted.client.get("/hosted/market", headers=B).json()["symbol"] == "HRC-STEEL"
+    assert calls == ["HRC-STEEL"]
 
 
 def test_c9_allowlist_is_exactly_the_audited_read_only_set():
     samples = list(_route_samples())
     allowed = {(m, t) for m, _s, t in samples if wc.hosted_route(m, _s) is not None}
-    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH) | AUDITED_CONTACTS | AUDITED_DECIDE | set(AUDITED_JOBS)
+    assert allowed == AUDITED_READ_ONLY | set(AUDITED_AUTH) | AUDITED_CONTACTS | AUDITED_DECIDE | set(AUDITED_JOBS) | set(AUDITED_PROVIDERS)
     for m, s, t in samples:  # every audited read route needs READ in a workspace; /health is public
         access = wc.route_access(m, s)
         if (m, t) in AUDITED_DECIDE:
             assert access == wc.WORKSPACE_DECIDE, (m, t)
-        elif (m, t) in AUDITED_JOBS:
-            assert access == wc.RouteAccess(wc.WORKSPACE, AUDITED_JOBS[(m, t)]), (m, t)
+        elif (m, t) in AUDITED_JOBS or (m, t) in AUDITED_PROVIDERS:
+            capability = (AUDITED_JOBS | AUDITED_PROVIDERS)[(m, t)]
+            assert access == wc.RouteAccess(wc.WORKSPACE, capability), (m, t)
         elif (m, t) in AUDITED_AUTH:
             assert access.kind == AUDITED_AUTH[(m, t)] and access.capability is None, (m, t)
         elif (m, t) in AUDITED_CONTACTS:

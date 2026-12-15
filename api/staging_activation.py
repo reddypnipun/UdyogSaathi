@@ -121,15 +121,23 @@ def validate_staging(env, marker: str) -> None:
     if origins.origins != frozenset({"https://" + host}):
         raise StagingUnavailable("staging public origin is invalid")
 
-    ingress_allowlist(env)
+    if env.get("UDYOG_PUBLIC_DEMO") != "1":
+        raise StagingUnavailable("public demo ingress is not configured")
 
     _database_urls(env)
-    required = {"USE_FAKE_LLM": "1", "WHATSAPP_DRY_RUN": "1", "WHATSAPP_OUTBOUND_MODE": "manual",
+    required = {"USE_FAKE_LLM": "0", "WHATSAPP_DRY_RUN": "1", "WHATSAPP_OUTBOUND_MODE": "manual",
                 "SIMULATE_ENABLED": "0", "ASSISTED_ENABLED": "0", "LOCAL_MEDIA_ENABLED": "0",
-                "STT_PROVIDER": "fake", "MARKET_FX_SOURCE": "off", "AGENT_EXECUTION_ENABLED": "1"}
+                "AGENT_EXECUTION_ENABLED": "1"}
     if any(env.get(key) != value for key, value in required.items()):
         raise StagingUnavailable("staging provider and feature policy is invalid")
-    if any((env.get(key) or "").strip() for key in PROVIDER_SECRETS):
+    if (env.get("STT_PROVIDER") not in {"groq", "off"}
+            or env.get("MARKET_FX_SOURCE") not in {"frankfurter", "off"}):
+        raise StagingUnavailable("staging provider and feature policy is invalid")
+    if not (env.get("GEMINI_API_KEY") or "").strip():
+        raise StagingUnavailable("staging provider credentials are missing")
+    if env.get("STT_PROVIDER") == "groq" and not (env.get("STT_API_KEY") or "").strip():
+        raise StagingUnavailable("staging voice credential is missing")
+    if any((env.get(key) or "").strip() for key in PROVIDER_SECRETS if key != "GEMINI_API_KEY"):
         raise StagingUnavailable("staging provider credentials are forbidden")
     try:
         registration = workspace_lifecycle.RegistrationPolicy.from_env(env)
@@ -220,6 +228,9 @@ def _main(argv) -> int:
         print("usage: python -m api.staging_activation --check-ingress", file=sys.stderr)
         return 2
     try:
+        if os.environ.get("UDYOG_PUBLIC_DEMO") == "1":
+            print("public demo ingress accepted")
+            return 0
         allowed = ingress_allowlist(os.environ)
     except StagingUnavailable as refused:
         print(f"ingress refused: {refused}", file=sys.stderr)

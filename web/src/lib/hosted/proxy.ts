@@ -33,15 +33,18 @@ export async function proxyHosted(request: Request, segments: string[], internal
   for (const name of FORWARD) { const value = request.headers.get(name); if (value !== null) headers.set(name, value); }
   const client = trustedClientAddress(request.headers, options.trustEdgeForwardedFor === true);
   if (client !== null) headers.set("x-forwarded-for", client); // exactly one validated value, never the browser's list
+  const bodyLimit = request.method === "POST" && segments.join("/") === "hosted/voice/transcribe"
+    ? 2 * 1024 * 1024 : BODY_LIMIT;
   let body: ArrayBuffer | undefined;
   if (!["GET", "HEAD"].includes(request.method)) {
-    if (Number(request.headers.get("content-length") ?? 0) > BODY_LIMIT)
+    if (Number(request.headers.get("content-length") ?? 0) > bodyLimit)
       return Response.json({ detail: "request too large" }, { status: 413 });
     body = await request.arrayBuffer();
-    if (body.byteLength > BODY_LIMIT) return Response.json({ detail: "request too large" }, { status: 413 });
+    if (body.byteLength > bodyLimit) return Response.json({ detail: "request too large" }, { status: 413 });
   }
   try {
-    const upstream = await fetcher(url, { method: request.method, headers, body, cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(30_000) });
+    const upstream = await fetcher(url, { method: request.method, headers, body, cache: "no-store", redirect: "manual",
+      signal: AbortSignal.timeout(bodyLimit > BODY_LIMIT ? 75_000 : 30_000) });
     const responseHeaders = new Headers();
     for (const name of RETURN) { const value = upstream.headers.get(name); if (value !== null) responseHeaders.set(name, value); }
     responseHeaders.set("Cache-Control", "no-store");

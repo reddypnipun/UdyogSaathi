@@ -46,3 +46,16 @@ test("proxy rejects missing target, traversal and oversized request without upst
   assert.equal((await proxyHosted(new Request("https://app.test/api/x"), [".."], "http://api.internal:8000", forbidden)).status, 404);
   assert.equal((await proxyHosted(new Request("https://app.test/api/x", { method: "POST", body: "x".repeat(16385) }), ["x"], "http://api.internal:8000", forbidden)).status, 413);
 });
+
+test("voice upload has a narrow 2 MiB exception and keeps authorization headers", async () => {
+  let seen: RequestInit | undefined;
+  const fetcher = (async (_url: URL | RequestInfo, init?: RequestInit) => { seen = init; return new Response("{}"); }) as typeof fetch;
+  const headers = { "Content-Type": "audio/ogg", "Cookie": "session=opaque", "X-Udyog-Workspace": "wsp_123", "X-CSRF-Token": "csrf" };
+  const path = ["hosted", "voice", "transcribe"];
+  const allowed = new Request("https://app.test/api/hosted/voice/transcribe", { method: "POST", headers, body: "x".repeat(16385) });
+  assert.equal((await proxyHosted(allowed, path, "http://api.internal:8000", fetcher)).status, 200);
+  assert.equal((seen!.headers as Headers).get("x-csrf-token"), "csrf");
+  assert.equal((seen!.headers as Headers).get("x-udyog-workspace"), "wsp_123");
+  const tooLarge = new Request("https://app.test/api/hosted/voice/transcribe", { method: "POST", headers, body: "x".repeat(2 * 1024 * 1024 + 1) });
+  assert.equal((await proxyHosted(tooLarge, path, "http://api.internal:8000", fetcher)).status, 413);
+});

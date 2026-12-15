@@ -23,9 +23,10 @@ def good_env():
         "CONTROL_ADMIN_DATABASE_URL": "postgresql+psycopg://owner:password@postgres:5432/udyog",
         "CONTROL_RUNTIME_DATABASE_URL": "postgresql+psycopg://control:password@pgbouncer:6432/udyog",
         "WORKSPACE_RUNTIME_DATABASE_URL": "postgresql+psycopg://workspace:password@pgbouncer:6432/udyog",
-        "USE_FAKE_LLM": "1", "WHATSAPP_DRY_RUN": "1", "WHATSAPP_OUTBOUND_MODE": "manual",
+        "UDYOG_PUBLIC_DEMO": "1", "USE_FAKE_LLM": "0", "GEMINI_API_KEY": "inert-test-key",
+        "WHATSAPP_DRY_RUN": "1", "WHATSAPP_OUTBOUND_MODE": "manual",
         "SIMULATE_ENABLED": "0", "ASSISTED_ENABLED": "0", "LOCAL_MEDIA_ENABLED": "0",
-        "STT_PROVIDER": "fake", "MARKET_FX_SOURCE": "off", "AGENT_EXECUTION_ENABLED": "1",
+        "STT_PROVIDER": "off", "MARKET_FX_SOURCE": "off", "AGENT_EXECUTION_ENABLED": "1",
         "REGISTRATION_KINDS": "business,trial", "REGISTRATION_MAX_ACCOUNTS": "20",
         "REGISTRATION_MAX_WORKSPACES": "20", "REGISTRATION_MAX_TRIAL_WORKSPACES": "10",
         "AGENT_PROVIDER_BUDGET_UNITS": "100", "AGENT_WORKSPACE_BUDGET_UNITS": "30",
@@ -105,8 +106,8 @@ def test_06_missing_or_oversized_capacity_refused(key, value):
         stage.validate_staging(env, SHA)
 
 
-@pytest.mark.parametrize("key,value", [("USE_FAKE_LLM", "0"), ("GEMINI_API_KEY", "fake-key"),
-                                       ("STT_PROVIDER", "groq"), ("MARKET_FX_SOURCE", "live"),
+@pytest.mark.parametrize("key,value", [("USE_FAKE_LLM", "1"), ("GEMINI_API_KEY", ""),
+                                       ("STT_PROVIDER", "fake"), ("MARKET_FX_SOURCE", "live"),
                                        ("LOCAL_MEDIA_ENABLED", "1"), ("SIMULATE_ENABLED", "1")])
 def test_07_live_provider_or_feature_refused(key, value):
     env = good_env()
@@ -147,6 +148,7 @@ def test_10_second_open_gate_is_refused(monkeypatch):
 @pytest.mark.parametrize("cidr", ["0.0.0.0/0", "10.0.0.1/32", "8.8.8.0/24", "", "::/0"])
 def test_operator_access_must_be_one_public_ipv4(cidr):
     env = good_env()
+    env.pop("UDYOG_PUBLIC_DEMO")  # legacy restricted ingress policy
     env["UDYOG_OPERATOR_CIDR"] = cidr
     with pytest.raises(stage.StagingUnavailable):
         stage.validate_staging(env, SHA)
@@ -175,6 +177,7 @@ def test_tester_allowlist_is_operator_first_and_bounded():
 ])
 def test_tester_allowlist_refuses_wildcards_ranges_and_duplicates(testers):
     env = good_env()
+    env.pop("UDYOG_PUBLIC_DEMO")
     env["UDYOG_TESTER_CIDRS"] = testers
     with pytest.raises(stage.StagingUnavailable):
         stage.validate_staging(env, SHA)
@@ -188,17 +191,18 @@ def test_bare_host_is_normalized_to_its_host_prefix():
 
 def test_tester_allowlist_must_be_configured_explicitly():
     env = good_env()
+    env.pop("UDYOG_PUBLIC_DEMO")
     del env["UDYOG_TESTER_CIDRS"]
     with pytest.raises(stage.StagingUnavailable):
         stage.validate_staging(env, SHA)
 
 
-def test_tester_allowlist_update_needs_no_image_rebuild():
+def test_public_demo_compose_has_no_peer_allowlist():
     root = Path(__file__).resolve().parents[2]
     compose = (root / "deploy/azure/compose.yaml").read_text(encoding="utf-8")
     overlay = (root / "deploy/azure/staging.compose.yaml").read_text(encoding="utf-8")
     # The allowlist is runtime interpolation only: no image, build or marker reference may depend on it.
-    assert compose.count("UDYOG_TESTER_CIDRS: \"${UDYOG_TESTER_CIDRS?") == 2  # proxy + api re-validation
+    assert "UDYOG_TESTER_CIDRS:" not in compose and "UDYOG_OPERATOR_CIDR:" not in compose
     assert "UDYOG_TESTER_CIDRS" not in overlay and "build:" not in compose
     assert "UDYOG_TESTER_CIDRS" not in (root / "docker/api.Dockerfile").read_text(encoding="utf-8")
     for forbidden in ("0.0.0.0/0", "/0 ", "/8 ", "/16 "):
@@ -208,6 +212,9 @@ def test_tester_allowlist_update_needs_no_image_rebuild():
 def test_ingress_preflight_refuses_an_unsafe_allowlist(monkeypatch, capsys):
     for key, value in good_env().items():
         monkeypatch.setenv(key, value)
+    assert stage._main(["--check-ingress"]) == 0
+    assert "public demo ingress accepted" in capsys.readouterr().out
+    monkeypatch.delenv("UDYOG_PUBLIC_DEMO")
     assert stage._main(["--check-ingress"]) == 0
     assert "operator plus 0 approved" in capsys.readouterr().out
     monkeypatch.setenv("UDYOG_TESTER_CIDRS", "0.0.0.0/0")
@@ -220,6 +227,18 @@ def test_ingress_preflight_refuses_an_unsafe_allowlist(monkeypatch, capsys):
 def test_valid_configuration_is_accepted_without_opening_the_gate():
     stage.validate_staging(good_env(), SHA)
     assert wc.HOSTED_ACTIVATION_ENABLED is False
+
+
+def test_public_demo_accepts_real_optional_providers_without_ip_allowlist():
+    env = good_env()
+    env.pop("UDYOG_OPERATOR_CIDR")
+    env.pop("UDYOG_TESTER_CIDRS")
+    env.update({"STT_PROVIDER": "groq", "STT_API_KEY": "inert-test-key",
+                "MARKET_FX_SOURCE": "frankfurter", "COMMODITY_PRICE_API_KEY": "inert-test-key"})
+    stage.validate_staging(env, SHA)
+    env.pop("STT_API_KEY")
+    with pytest.raises(stage.StagingUnavailable, match="voice credential"):
+        stage.validate_staging(env, SHA)
 
 
 # ---------------------------------------------------------------- artifact marker (rows 1-2)
@@ -449,7 +468,7 @@ def test_only_the_proxy_publishes_ports_and_internal_networks_stay_internal():
     assert "network_mode" not in compose and "privileged" not in compose
     for net in ("front", "app", "data"):
         assert f"  {net}: {{internal: true}}" in compose
-    assert "networks: [app, data]" in services["api"] and "networks: [front, app]" in services["web"]
+    assert "networks: [app, data, provider_egress]" in services["api"] and "networks: [front, app]" in services["web"]
     assert "/opt/udyog" not in compose  # the marker can never be bind-mounted into a normal image
     overlay = (root / "deploy/azure/staging.compose.yaml").read_text(encoding="utf-8")
     assert set(_services(overlay + "\nsecrets:\n")) == {"api"}
@@ -457,17 +476,15 @@ def test_only_the_proxy_publishes_ports_and_internal_networks_stay_internal():
     assert 'UDYOG_STAGING_ONLY: "1"' in overlay and "UDYOG_STAGING_RELEASE:" in overlay
 
 
-def test_caddy_admits_only_the_approved_peers_and_keeps_automatic_https():
+def test_caddy_admits_public_demo_and_replaces_forwarded_ip():
     caddy = (Path(__file__).resolve().parents[2] / "deploy/azure/Caddyfile").read_text(encoding="utf-8")
     assert "{$UDYOG_HOSTNAME} {" in caddy  # a real DNS site address: Caddy obtains a public ACME certificate
-    for forbidden in ("tls internal", "auto_https", "trusted_proxies", "client_ip", "X-Forwarded-For", ":80 {",
+    for forbidden in ("tls internal", "auto_https", "trusted_proxies", "client_ip", ":80 {",
                       "http://", "0.0.0.0/0", "0.0.0.0", "::/0"):
         assert forbidden not in caddy
-    # One peer matcher on the direct connection: the strict operator address first, then the bounded tester list.
-    assert "@approved remote_ip {$UDYOG_OPERATOR_CIDR} {$UDYOG_TESTER_CIDRS}" in caddy
-    approved = caddy.split("handle @approved {", 1)[1].split("}", 1)[0]
-    assert "reverse_proxy web:3000" in approved and caddy.count("reverse_proxy") == 1
-    assert 'respond "Staging access restricted" 403' in caddy.split("handle @approved {", 1)[1]
+    assert "reverse_proxy web:3000" in caddy and caddy.count("reverse_proxy") == 1
+    assert "header_up X-Forwarded-For {remote_host}" in caddy
+    assert "@approved" not in caddy
 
 
 def test_valid_staging_lifespan_opens_only_for_its_duration(monkeypatch):

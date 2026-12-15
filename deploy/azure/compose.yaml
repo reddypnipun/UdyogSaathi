@@ -25,10 +25,6 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       UDYOG_HOSTNAME: "${UDYOG_HOSTNAME:?set the Azure public-IP DNS hostname}"
-      UDYOG_OPERATOR_CIDR: "${UDYOG_OPERATOR_CIDR:?set only the operator CIDR}"
-      # Approved testers: space- or comma-separated public /32 hosts. Set it to an empty value for operator-only.
-      # Changing it recreates only this proxy container; no API or web image is rebuilt.
-      UDYOG_TESTER_CIDRS: "${UDYOG_TESTER_CIDRS?set the tester allowlist (empty for operator-only)}"
     ports:
       - "80:80"
       - "443:443"
@@ -58,7 +54,7 @@ services:
     image: "${UDYOG_WEB_IMAGE:?set a verified hosted web image reference}"
     environment:
       UDYOG_API_INTERNAL_URL: http://api:8000/
-      UDYOG_TRUST_EDGE_FORWARDED_FOR: "0"
+      UDYOG_TRUST_EDGE_FORWARDED_FOR: "1"
     tmpfs: ["/tmp", "/app/.next/cache:uid=1000,gid=1000"]
     depends_on:
       api: {condition: service_healthy}
@@ -74,23 +70,21 @@ services:
         required: true
     environment:
       STORAGE_MODE: hosted
+      UDYOG_PUBLIC_DEMO: "1"
       UDYOG_HOSTNAME: "${UDYOG_HOSTNAME:?set the Azure public-IP DNS hostname}"
-      UDYOG_OPERATOR_CIDR: "${UDYOG_OPERATOR_CIDR:?set only the operator CIDR}"
-      # The API re-validates the same allowlist at startup, so an unsafe list fails closed before it can serve.
-      UDYOG_TESTER_CIDRS: "${UDYOG_TESTER_CIDRS?set the tester allowlist (empty for operator-only)}"
-      USE_FAKE_LLM: "1"
+      USE_FAKE_LLM: "0"
       WHATSAPP_DRY_RUN: "1"
       WHATSAPP_OUTBOUND_MODE: manual
       SIMULATE_ENABLED: "0"
       ASSISTED_ENABLED: "0"
       LOCAL_MEDIA_ENABLED: "0"
-      STT_PROVIDER: fake
-      MARKET_FX_SOURCE: "off"
+      STT_PROVIDER: "${STT_PROVIDER:-off}"
+      MARKET_FX_SOURCE: "${MARKET_FX_SOURCE:-off}"
     tmpfs: ["/tmp"]
     depends_on:
       postgres: {condition: service_healthy}
       pgbouncer: {condition: service_started}
-    networks: [app, data]
+    networks: [app, data, provider_egress]
     stop_grace_period: 60s
 
   pgbouncer:
@@ -151,3 +145,4 @@ networks:
   front: {internal: true}
   app: {internal: true}
   data: {internal: true}
+  provider_egress: {}

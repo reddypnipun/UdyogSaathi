@@ -23,7 +23,7 @@ from sqlalchemy import text
 
 load_dotenv()
 
-from api import (approvals, assisted, auth_routes, contact_routes, hosted_agent_routes,  # noqa: E402
+from api import (approvals, assisted, auth_routes, contact_routes, hosted_agent_routes, hosted_provider_routes,  # noqa: E402
                  hosted_approval_routes, manual, whatsapp, workspace_context)
 from api.deps import AgentUnavailable, close_store, get_store, process_event, require_agent  # noqa: E402
 from shared.models import AgentEvent, EventKind, Settings  # noqa: E402
@@ -124,6 +124,7 @@ app.include_router(auth_routes.router)  # /auth/login, /auth/logout, /auth/sessi
 app.include_router(contact_routes.router)  # owner-only hosted workspace contact management
 app.include_router(hosted_approval_routes.router)  # 5.7 hosted owner approvals + manual delivery; never sends
 app.include_router(hosted_agent_routes.router)  # 5.8 durable hosted agent jobs (hosted only; 404 locally)
+app.include_router(hosted_provider_routes.router)  # bounded hosted voice and market provider reads
 
 
 @app.exception_handler(AgentUnavailable)

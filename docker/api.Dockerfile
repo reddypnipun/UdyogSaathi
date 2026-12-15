@@ -62,8 +62,8 @@ RUN printf '%s\n' "$STAGING_RELEASE" | grep -Eq '^[0-9a-f]{40}$' \
  && chmod 0444 /opt/udyog/staging-release
 LABEL org.opencontainers.image.title="UdyogSaathi staging-only API" \
       org.opencontainers.image.revision="${STAGING_RELEASE}" \
-      org.opencontainers.image.description="FakeLLM and dry-run only; never use as a production image"
+      org.opencontainers.image.description="Hosted public demo with metered Gemini and manual outbound delivery"
 USER app
-CMD ["sh", "-c", "exec uvicorn api.staging_main:app --host 0.0.0.0 --port \"${PORT}\" --workers 1 --lifespan on --timeout-graceful-shutdown 20 --no-server-header"]
+CMD ["sh", "-c", "exec uvicorn api.staging_main:app --host 0.0.0.0 --port \"${PORT}\" --workers 1 --lifespan on --forwarded-allow-ips '*' --timeout-graceful-shutdown 20 --no-server-header"]
 
 FROM runtime AS production
