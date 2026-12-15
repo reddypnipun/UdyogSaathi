@@ -114,6 +114,7 @@ export function SettingsScreen() {
           </form>
         </section>
       )}
+      <RecipesSection />
     </div>
   );
 }
@@ -128,5 +129,101 @@ function PctField({ id, label, help, value, onChange }: { id: string; label: str
       </div>
       <p className="h-help mt-1">{help}</p>
     </div>
+  );
+}
+
+// --- Product recipes -------------------------------------------------------------
+// Originally recipes came only from the seed file at provisioning (steel bracket / sample bracket);
+// there was no owner UI or agent tool for them at baseline. This is the smallest hosted equivalent:
+// list the workspace recipe book and save (upsert by product) so enquiries for other products can be costed.
+type RecipeRow = { product: string; material: string; kg_per_piece: string; conversion_cost_per_piece: string; confidence: string };
+
+function RecipesSection() {
+  const [recipes, setRecipes] = useState<RecipeRow[]>([]);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [product, setProduct] = useState("");
+  const [material, setMaterial] = useState("");
+  const [kg, setKg] = useState("");
+  const [conversion, setConversion] = useState("");
+  const [confidence, setConfidence] = useState("high");
+
+  const load = async () => {
+    try { setRecipes(await scoped<RecipeRow[]>("GET", "/hosted/recipes")); }
+    catch (e) { setNote(errorText(e)); }
+  };
+  useEffect(() => { const t = setTimeout(() => { void load(); }, 0); return () => clearTimeout(t); }, []);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true); setNote("");
+    try {
+      await scoped("POST", "/hosted/recipes", {
+        product: product.trim(), material: material.trim(),
+        kg_per_piece: kg.trim(), conversion_cost_per_piece: conversion.trim(), confidence,
+      });
+      setNote("Recipe saved. Enquiries for this product can now be costed.");
+      setProduct(""); setMaterial(""); setKg(""); setConversion("");
+      await load();
+    } catch (err) { setNote(errorText(err)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <section className="h-card space-y-3 p-4 sm:p-5" aria-labelledby="recipes-title">
+      <div>
+        <h2 id="recipes-title" className="text-lg font-bold text-[var(--h-navy)]">Product recipes</h2>
+        <p className="h-help mt-1">
+          How much material and conversion cost one piece needs. Costing uses these exact values — enquiries for a
+          product without a recipe cannot be costed yet.
+        </p>
+      </div>
+      {recipes.length > 0 ? (
+        <ul className="space-y-1.5 text-sm">
+          {recipes.map((r) => (
+            <li key={r.product} className="h-card-quiet flex flex-wrap justify-between gap-2 p-2.5">
+              <span className="font-semibold text-[var(--h-navy)]">{r.product}</span>
+              <span className="h-tabular text-[var(--h-ink-soft)]">
+                {r.material} · {r.kg_per_piece} kg/pc · Rs {r.conversion_cost_per_piece}/pc
+                {r.confidence === "low" ? " · draft (extra wastage)" : ""}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="h-help">No recipes yet — add the first product below.</p>
+      )}
+      <form onSubmit={(e) => void save(e)} className="grid gap-3 sm:grid-cols-2">
+        <div>
+          <label htmlFor="recipe-product" className="h-label">Product</label>
+          <input id="recipe-product" className="h-input" required value={product} onChange={(e) => setProduct(e.target.value)} placeholder="e.g. MS gate frame" />
+        </div>
+        <div>
+          <label htmlFor="recipe-material" className="h-label">Material</label>
+          <input id="recipe-material" className="h-input" required value={material} onChange={(e) => setMaterial(e.target.value)} placeholder="e.g. MS angle" />
+        </div>
+        <div>
+          <label htmlFor="recipe-kg" className="h-label">Material used per piece (kg, incl. wastage)</label>
+          <input id="recipe-kg" className="h-input" required inputMode="decimal" value={kg} onChange={(e) => setKg(e.target.value)} placeholder="0.8" />
+        </div>
+        <div>
+          <label htmlFor="recipe-conversion" className="h-label">Conversion cost per piece (Rs)</label>
+          <input id="recipe-conversion" className="h-input" required inputMode="decimal" value={conversion} onChange={(e) => setConversion(e.target.value)} placeholder="32" />
+        </div>
+        <div>
+          <label htmlFor="recipe-confidence" className="h-label">Confidence</label>
+          <select id="recipe-confidence" className="h-select" value={confidence} onChange={(e) => setConfidence(e.target.value)}>
+            <option value="high">High — measured recipe</option>
+            <option value="low">Low — draft estimate (extra wastage applies)</option>
+          </select>
+        </div>
+        <div className="flex items-end">
+          <button type="submit" className="h-btn h-btn-primary" disabled={busy} aria-busy={busy}>
+            {busy && <Loader2 className="size-4 animate-spin" aria-hidden />} Save recipe
+          </button>
+        </div>
+      </form>
+      {note && <p role="status" className="h-help">{note}</p>}
+    </section>
   );
 }

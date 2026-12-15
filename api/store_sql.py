@@ -845,6 +845,14 @@ class SqlStore:
             row = c.execute(select(recipes).where(recipes.c.product == product)).first()
         return _model(Recipe, row) if row else None
 
+    def list_recipes(self):  # recipes are keyed by product (no seq column): order by product for stability
+        with self._read() as c:
+            return [_model(Recipe, r) for r in c.execute(select(recipes).order_by(recipes.c.product)).all()]
+
+    def save_recipe(self, recipe):
+        with self._write() as c:
+            self._upsert(c, recipes, _values(recipe), "product")
+
     def _settings_in(self, c: Connection, lock: bool = False) -> Settings:
         q = select(settings_t).where(settings_t.c.id == 1)
         row = c.execute(q.with_for_update() if lock else q).first()  # FOR UPDATE: PostgreSQL row lock; SQLite: no-op

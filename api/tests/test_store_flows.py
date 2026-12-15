@@ -579,3 +579,25 @@ def test_seeded_recipe_costs_a_real_stored_enquiry_and_missing_recipe_is_safe(ap
     res2 = cost_enquiry_tool(CostIn(enquiry_id=orphan.id), ctx2)
     assert not res2.ok and "no recipe for unobtainium widget" in (res2.error or "")
     assert app.peer().get_result(orphan.id) is None
+
+
+def test_saved_recipe_makes_a_new_product_costable(app):
+    """Recipes were seed-only at baseline (no agent tool, no API, no UI). The hosted Settings editor saves via
+    store.save_recipe; a product with a saved recipe then costs end-to-end, an unsaved one still refuses."""
+    from decimal import Decimal as D
+    from agent.registry import ToolContext
+    from agent.tools.math_tools import CostIn, cost_enquiry_tool
+    from shared.models import AgentEvent, Enquiry, EventKind, Recipe
+    s = app.store
+    s.save_recipe(Recipe(product="gate frame", material="MS angle", kg_per_piece=D("1.2"),
+                         conversion_cost_per_piece=D("40")))
+    assert app.peer().recipe_for("gate frame") is not None
+    assert any(r.product == "gate frame" for r in app.peer().list_recipes())
+    e = Enquiry(id="enq_gate", buyer_id=None, product="gate frame", qty=50, place="Pune",
+                freight_payer="buyer", created_at=datetime(2026, 12, 8, 10, 0))
+    s.add_enquiry(e)
+    ev = AgentEvent(id="ev_gate", kind=EventKind.enquiry_created, enquiry_id=e.id, created_at=e.created_at)
+    ctx = ToolContext(run_id="gate", event=ev, store=s, llm=None, settings=s.settings(), seen_numbers=set())
+    res = cost_enquiry_tool(CostIn(enquiry_id=e.id), ctx)
+    assert res.ok, res.error
+    assert app.peer().get_result(e.id) is not None

@@ -1549,6 +1549,7 @@ AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ f
 AUDITED_DECIDE.add(("POST", "/hosted/agent/import"))
 AUDITED_DECIDE.add(("PUT", "/settings"))
 AUDITED_DECIDE.add(("POST", "/hosted/enquiries"))
+AUDITED_DECIDE.update({("GET", "/hosted/recipes"), ("POST", "/hosted/recipes")})
 AUDITED_DECIDE.update({("POST", "/hosted/rates/{rate_id}/confirm"),
                        ("POST", "/hosted/rates/{rate_id}/reject")})
 AUDITED_PROVIDERS = {("GET", "/hosted/provider-capabilities"): "read",
@@ -1855,3 +1856,26 @@ def test_settings_put_is_owner_only_and_roundtrips(hosted):
     assert hosted.client.get("/settings", headers=A).status_code == 403  # DECIDE read too
     hosted.membership.resolve = orig_resolve
     assert hosted.client.get("/settings", headers=A).json()["price_move_threshold_pct"] == "0.07"
+
+
+def test_recipes_list_is_owner_only(hosted):
+    """GET /hosted/recipes is DECIDE: the workspace owner lists the recipe book; a member is refused (403)."""
+    r = hosted.client.get("/hosted/recipes", headers=A)
+    assert r.status_code == 200 and isinstance(r.json(), list)
+    orig_resolve = hosted.membership.resolve
+    def member_resolve(request):
+        ref = orig_resolve(request)
+        return member_ref(ref.workspace_id, role=wc.MEMBER) if ref else None
+    hosted.membership.resolve = member_resolve
+    try:
+        assert hosted.client.get("/hosted/recipes", headers=A).status_code == 403
+        assert hosted.client.post("/hosted/recipes", headers=A, json={
+            "product": "gate frame", "material": "MS angle", "kg_per_piece": "1.2",
+            "conversion_cost_per_piece": "40"}).status_code == 403
+    finally:
+        hosted.membership.resolve = orig_resolve
+    # Owner reaches the handler (the stand-in runtime has no SessionAuth authenticator, so the write itself
+    # answers 503 here; the authorized_write path is the same one the hosted rate routes use in production).
+    assert hosted.client.post("/hosted/recipes", headers=A, json={
+        "product": "gate frame", "material": "MS angle", "kg_per_piece": "1.2",
+        "conversion_cost_per_piece": "40"}).status_code == 503

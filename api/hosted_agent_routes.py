@@ -145,6 +145,55 @@ async def create_enquiry(request: Request):
 
 
 
+@router.get("/hosted/recipes")
+def list_recipes(request: Request):
+    """The workspace recipe book (owner-only): products the engine can cost, incl. the seeded defaults."""
+    _hosted()
+    scope = wc.require_scope()
+    return [r.model_dump(mode="json") for r in scope.store.list_recipes()]
+
+
+@router.post("/hosted/recipes")
+async def save_recipe(request: Request):
+    """Create or update one product recipe (owner-only, DECIDE): material, kg per piece and conversion cost.
+    Costing itself is unchanged (engine.cost_enquiry via recipe_for/find_recipe); this only maintains the book.
+    Originally recipes came only from the seed file; hosted owners have no seed file to edit, so this is the
+    smallest workspace-scoped equivalent (one authorized write, upsert by product)."""
+    _hosted()
+    data = await _json_body(request, JOB_BODY_LIMIT)
+    if not isinstance(data, dict):
+        raise HTTPException(422, "recipe request invalid")
+    from pydantic import ValidationError
+    from shared.models import Recipe
+    try:
+        recipe = Recipe(**data)
+    except (ValidationError, TypeError, ValueError):
+        raise HTTPException(422, "recipe request invalid") from None
+    if not recipe.product.strip() or not recipe.material.strip()             or recipe.kg_per_piece <= 0 or recipe.conversion_cost_per_piece < 0:
+        raise HTTPException(422, "recipe needs a product, a material, kg per piece above zero and a conversion cost of zero or more")
+
+    def save(scope_, _repo, auth):
+        from api.consequential import authorized_write
+        from api.store_sql import SqlStore, _values, recipes as recipes_table
+        if not isinstance(scope_.store, SqlStore) or scope_.store.workspace is None:
+            raise HTTPException(403, "recipe saving unavailable")
+        with authorized_write(auth.control, scope_, scope_.store, capability=wc.DECIDE, clock=clock_of(auth)) as conn:
+            scope_.store._upsert(conn, recipes_table, _values(recipe), "product")
+        return recipe.model_dump(mode="json")
+
+    # Execution runtime is not required for a settings-style write; only the authenticator/fence is.
+    scope = wc.require_scope()
+    runtime = wc.active_runtime(request.app)
+    if runtime is None or scope.principal is None or not isinstance(runtime.authenticator, SessionAuth):
+        raise HTTPException(503, "recipe saving unavailable")
+    auth = runtime.authenticator
+    try:
+        with runtime.operation():
+            return await run_in_threadpool(wc.bind_to_current_context(lambda s, a: save(s, None, a)), scope, auth)
+    except ConsequentialRefused:
+        raise HTTPException(409, "authorization changed or unavailable") from None
+
+
 @router.get("/hosted/agent/jobs/{job_id}")
 async def status(request: Request, job_id: str):
     _hosted()

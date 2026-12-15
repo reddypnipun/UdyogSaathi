@@ -997,6 +997,8 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("POST", r"/hosted/agent/jobs", WORKSPACE_OPERATE),
     ("POST", r"/hosted/agent/import", WORKSPACE_DECIDE),
     ("POST", r"/hosted/enquiries", WORKSPACE_DECIDE),
+    ("GET", r"/hosted/recipes", WORKSPACE_DECIDE),
+    ("POST", r"/hosted/recipes", WORKSPACE_DECIDE),
     ("GET", rf"/hosted/agent/jobs/{_SEG}", WORKSPACE_READ),
     ("POST", rf"/hosted/agent/jobs/{_SEG}/cancel", WORKSPACE_OPERATE),
     ("GET", r"/quotes", WORKSPACE_DECIDE),

@@ -115,6 +115,8 @@ class AgentStore(Protocol):
     # WHERE id = :id AND NOT confirmed_by_owner AND NOT rejected_by_owner; 1 row = won, 0 rows = re-read to classify.
     def decide_rate(self, rate_id: str, confirm: bool) -> RateDecision: ...
     def recipe_for(self, product: str) -> Optional[Recipe]: ...
+    def list_recipes(self) -> list[Recipe]: ...
+    def save_recipe(self, recipe: Recipe) -> None: ...  # upsert by product (hosted Settings editor; seed remains the default)
     def settings(self) -> Settings: ...  # owner_phone = the configured owner number (OWNER_PHONE)
     # Stores the business settings. Never changes the owner number: settings.owner_phone is ignored.
     def save_settings(self, settings: Settings) -> None: ...
@@ -238,6 +240,8 @@ class InMemoryStore:
             r.rejected_by_owner = True
             return "rejected"
     def recipe_for(self, product): return self.recipes.get(product)
+    def list_recipes(self): return list(self.recipes.values())
+    def save_recipe(self, recipe): self.recipes[recipe.product] = recipe
     def settings(self): return self._settings
 
     def save_settings(self, settings):
