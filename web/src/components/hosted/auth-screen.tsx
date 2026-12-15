@@ -143,7 +143,7 @@ export function AuthScreen({ onLogin }: { onLogin: () => void }) {
               <BrandLockup />
             </div>
             <div className="mt-8 max-w-xl sm:mt-12 lg:mt-16">
-              <p className="h-mono text-[0.68rem] uppercase tracking-[0.16em] text-[#d9b06d]">
+              <p className="h-mono text-[0.68rem] uppercase tracking-[0.12em] text-[#a9c0ff]">
                 Deal desk for steel fabrication units
               </p>
               <h1 className="mt-3 text-[clamp(1.85rem,4.2vw,3.5rem)] font-bold leading-[1.04] tracking-[-0.035em] text-[var(--h-paper)]">
@@ -246,7 +246,7 @@ export function AuthScreen({ onLogin }: { onLogin: () => void }) {
               {mode === "register" && trialOffered && (
                 <label
                   htmlFor="try-trial"
-                  className="flex cursor-pointer items-start gap-3 rounded-xl border border-[#d8b06d] bg-[linear-gradient(135deg,#fbf2df,#f7f4ec)] p-3.5 shadow-[0_8px_24px_-22px_rgba(116,80,15,0.65)] transition-colors hover:border-[#c58a32]"
+                  className="flex cursor-pointer items-start gap-3 rounded-lg border border-[var(--h-info-line)] bg-[var(--h-info-bg)] p-3.5 transition-colors hover:border-[var(--h-steel)]"
                 >
                   <input
                     id="try-trial"
@@ -443,7 +443,7 @@ export function AuthScreen({ onLogin }: { onLogin: () => void }) {
               </form>
 
               {mode === "login" && trialOffered && canRegister && (
-                <div className="rounded-xl border border-[#d8b06d] bg-[linear-gradient(135deg,#fbf2df,#f7f4ec)] p-3.5">
+                <div className="rounded-lg border border-[var(--h-info-line)] bg-[var(--h-info-bg)] p-3.5">
                   <p className="h-kicker">New here?</p>
                   <p className="mt-1 text-sm leading-relaxed text-[var(--h-ink-soft)]">
                     Start with a fictional trial workspace and see the desk with sample suppliers, rates and contacts.

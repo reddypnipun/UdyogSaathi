@@ -921,3 +921,134 @@
 
 /* Inputs with a leading icon: padding must live here (the .h-input shorthand above would win over utilities). */
 .h-input.has-icon { padding-left: 2.6rem; }
+
+/* Modern Steel: compact, clear workspace surfaces. The demo dashboard above stays unchanged. */
+html:has(.hosted-app), html:has(.hosted-auth) { font-size: 16px; }
+
+:root {
+  --h-paper: #edf1f6;
+  --h-paper-raised: #ffffff;
+  --h-paper-muted: #f5f7fa;
+  --h-ink: #243044;
+  --h-ink-soft: #58677c;
+  --h-navy: #19212e;
+  --h-navy-deep: #19212e;
+  --h-steel: #496fe5;
+  --h-steel-hover: #3559c6;
+  --h-steel-soft: #eaf0ff;
+  --h-brass: #496fe5;
+  --h-brass-strong: #3559c6;
+  --h-brass-soft: #eaf0ff;
+  --h-line: #d9e0ea;
+  --h-line-strong: #bbc7d7;
+  --h-success: #0b705d;
+  --h-success-bg: #e6f6f1;
+  --h-success-line: #a9ddce;
+  --h-warn: #805617;
+  --h-warn-bg: #fff5df;
+  --h-warn-line: #ecd39a;
+  --h-danger: #a33b40;
+  --h-danger-bg: #fff0f0;
+  --h-danger-line: #e9b9bc;
+  --h-info: #3459b8;
+  --h-info-bg: #edf2ff;
+  --h-info-line: #c8d6fa;
+  --h-focus: #496fe5;
+  --h-shadow: 0 1px 3px rgba(25,33,46,.055), 0 8px 24px -22px rgba(25,33,46,.25);
+  --h-shadow-lift: 0 4px 18px -14px rgba(25,33,46,.24);
+}
+
+.hosted-app, .hosted-auth { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; width: 100%; min-width: 0; }
+.hosted-app { background: var(--h-paper); }
+.hosted-sidebar { width: 14.25rem; background: var(--h-navy); border-color: #2c394a; }
+.hosted-topbar { background: rgba(255,255,255,.96); border-color: var(--h-line); backdrop-filter: blur(10px); }
+.hosted-app main { max-width: none; }
+.h-nav-item { min-height: 2.55rem; border-radius: .5rem; padding: .5rem .7rem; font-size: .875rem; font-weight: 550; color: #c4d0df; }
+.h-nav-item svg { color: #9aabc1; }
+.h-nav-item:hover { background: #263449; }
+.h-nav-item[aria-current="page"] { background: #2c405f; border-color: #3d5d93; box-shadow: inset 3px 0 0 #6f95ff; }
+.h-nav-item[aria-current="page"] svg { color: #a9c0ff; }
+.h-kicker { font-family: inherit; color: var(--h-ink-soft); font-size: .69rem; font-weight: 700; letter-spacing: .065em; }
+.h-title { font-family: inherit; font-size: clamp(1.5rem, 2vw, 1.85rem); line-height: 1.16; letter-spacing: -.025em; }
+.h-subtitle { font-size: .88rem; line-height: 1.5; }
+.h-card { border-radius: .75rem; background: #fff; box-shadow: var(--h-shadow); }
+.h-card-quiet { border-radius: .58rem; background: #f8fafd; }
+.h-rule { border-top-style: solid; }
+.h-label { font-size: .78rem; }
+.h-help { font-size: .75rem; }
+.h-input, .h-textarea, .h-select { min-height: 2.55rem; padding: .53rem .7rem; border-radius: .48rem; background: #fff; font-size: .88rem; }
+.h-input:hover, .h-textarea:hover, .h-select:hover { border-color: #899bb3; }
+.h-input:focus, .h-textarea:focus, .h-select:focus { border-color: var(--h-steel); box-shadow: 0 0 0 3px rgba(73,111,229,.14); }
+.h-btn { min-height: 2.45rem; border-radius: .48rem; padding: .4rem .8rem; font-size: .82rem; box-shadow: none; }
+.h-btn:hover:not(:disabled) { transform: none; }
+.h-btn-sm { min-height: 2.1rem; }
+.h-btn-primary, .h-btn-brass { color: #fff; background: var(--h-steel); border-color: var(--h-steel); box-shadow: none; }
+.h-btn-primary:hover:not(:disabled), .h-btn-brass:hover:not(:disabled) { color: #fff; background: var(--h-steel-hover); border-color: var(--h-steel-hover); }
+.h-btn-outline { background: #fff; }
+.h-btn-secondary { border-color: var(--h-line-strong); background: #f7f9fd; color: var(--h-navy); }
+.h-btn-secondary:hover:not(:disabled) { border-color: #9eb1cd; background: #eef3fb; }
+.h-btn-outline:hover:not(:disabled) { border-color: #9eb1cd; background: #f7f9fd; }
+.h-icon-btn { min-height: 2.45rem; min-width: 2.45rem; border-radius: .48rem; }
+.h-badge { border-radius: .35rem; padding: .23rem .5rem; font-size: .69rem; }
+.h-badge-brass { border-color: var(--h-info-line); color: var(--h-info); }
+.h-notice, .hosted-notice, .h-alert, .h-info-note { border-radius: .58rem; }
+.h-link { color: #3559c6; text-decoration-color: #aabdf7; }
+.h-segment-group { background: #eef2f8; border-radius: .55rem; }
+.h-segment { border-radius: .4rem; min-height: 2.35rem; }
+.h-chip-filter { border-radius: .45rem; min-height: 2.1rem; }
+.h-composer { border-radius: .7rem; box-shadow: var(--h-shadow); }
+.h-composer textarea { min-height: 5.8rem; padding: .8rem .9rem; font-size: .94rem; }
+.h-prompt-card, .h-trace-step { border-radius: .58rem; background: #fff; }
+.h-slip { border-top: 3px solid var(--h-steel); border-radius: .7rem; background: #fff; }
+.h-slip-message { border-left-color: var(--h-steel); background: #f7f9fd; line-height: 1.55; }
+.h-response-feature { border-left: 3px solid #14967f; }
+.h-technical-details { border-top: 1px solid var(--h-line); padding-top: .8rem; }
+.h-technical-details summary { list-style: none; }
+.h-technical-details summary::-webkit-details-marker { display: none; }
+.h-technical-details[open] summary { margin-bottom: .6rem; }
+
+.h-auth-shell { min-height: 100dvh; width: 100%; }
+@media (min-width: 1024px) { .h-auth-shell { grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr); } }
+.h-auth-story { gap: 1.5rem; justify-content: space-between; background: var(--h-navy); padding: clamp(1.5rem, 4vw, 3.5rem); }
+.h-auth-story > div:first-child { display: flex; flex: 1; flex-direction: column; }
+.h-auth-story > div:first-child > div:nth-child(2) { margin: auto 0; }
+.h-auth-story::before, .h-auth-story::after { display: none; }
+.h-auth-story h1 { max-width: 15ch; font-size: clamp(1.8rem, 2.6vw, 2.6rem); line-height: 1.12; }
+.h-auth-story .h-auth-loop { display: none; }
+.h-auth-story-extra { display: none; }
+.h-auth-story > p.h-auth-story-extra { display: block; }
+.h-auth-panel { background: var(--h-paper); background-image: none; padding: clamp(1rem, 3vw, 2.5rem); }
+.h-auth-card { max-width: 27rem; border-radius: .85rem; background: #fff; padding: clamp(1.1rem, 2.4vw, 1.8rem); box-shadow: 0 8px 30px -20px rgba(25,33,46,.3); backdrop-filter: none; }
+.h-auth-panel > div { max-width: 27rem; }
+.h-auth-card label[for="try-trial"], .h-auth-card .h-btn-brass { box-shadow: none; }
+.h-auth-card label[for="try-trial"], .h-auth-card .h-badge-brass { border-color: var(--h-info-line); background: var(--h-info-bg); }
+.h-auth-card > div.rounded-xl { border-color: var(--h-info-line); background: var(--h-info-bg); }
+@media (max-width: 1023px) {
+  .h-auth-story { padding: 1rem 1.25rem; }
+  .h-auth-story > div:first-child > div:nth-child(2) { display: none; }
+  .h-auth-story > p.h-auth-story-extra { display: none; }
+  .h-auth-panel { justify-content: flex-start; padding: 1rem; }
+}
+@media (max-width: 767px) {
+  .hosted-topbar { position: static; }
+  .hosted-mobile-nav { background: #fff; border-color: var(--h-line); }
+  .h-mobile-nav-item { min-height: 3.6rem; padding: .4rem .1rem; font-size: .64rem; }
+  .h-mobile-nav-item[aria-current="page"] { border-top-color: var(--h-steel); background: var(--h-steel-soft); }
+  .h-auth-card { padding: 1rem; }
+}
+
+.hosted-app section[aria-label="Supplier quotations"] > .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+.hosted-app article[aria-label^="Supplier rate from"] { gap: .7rem; padding: 1rem; }
+.hosted-app article[aria-label^="Supplier rate from"] .h-card-quiet { padding: .65rem; }
+.hosted-app article[aria-label^="Supplier rate from"] .text-2xl { font-size: 1.35rem; line-height: 1.25; }
+.hosted-app article[aria-label^="Supplier rate from"] h3 { font-size: .96rem; }
+.hosted-app article[aria-label^="Supplier rate from"] dl { border-top: 1px solid var(--h-line); padding-top: .6rem; }
+.hosted-app article[aria-label^="Supplier rate from"]:has(.h-badge-brass) { border-color: #91b3ee; }
+.hosted-app article[aria-label^="Supplier rate from"]:is([class*="bg-[#fbf8f1]"]) { background: #f8fafd; }
+.h-create-enquiry summary { list-style: none; }
+.h-create-enquiry summary::-webkit-details-marker { display: none; }
+.h-create-enquiry[open] summary { padding-bottom: .7rem; border-bottom: 1px solid var(--h-line); }
+.hosted-app #contact-phone, .hosted-app #contact-region, .hosted-app #owner-phone, .hosted-app #owner-region { min-width: 0; }
+@media (max-width: 950px) {
+  .hosted-app section[aria-label="Supplier quotations"] > .grid { grid-template-columns: 1fr; }
+}

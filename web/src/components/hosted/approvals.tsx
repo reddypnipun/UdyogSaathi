@@ -27,6 +27,14 @@ const STATUS_BADGE: Record<string, string> = {
   rejected: "h-badge-bad",
 };
 
+const ACTION_LABEL: Record<string, string> = {
+  send_quote: "Quote to buyer",
+  send_message: "Message to contact",
+  request_rates: "Request supplier rates",
+  award_order: "Award order",
+};
+const actionLabel = (action: string) => ACTION_LABEL[action] ?? action.replaceAll("_", " ");
+
 export function Approvals({ member, onContacts }: { member: Membership; onContacts: () => void }) {
   const [items, setItems] = useState<Approval[]>([]);
   const [filter, setFilter] = useState<Filter>("pending");
@@ -236,7 +244,7 @@ export function Approvals({ member, onContacts }: { member: Membership; onContac
                     onClick={() => void inspect(item.id)}
                   >
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-bold text-[var(--h-navy)]">{item.action}</span>
+                      <span className="text-sm font-bold text-[var(--h-navy)]">{actionLabel(item.action)}</span>
                       <span className={cn("h-badge", STATUS_BADGE[item.status] ?? "h-badge-neutral")}>{item.status}</span>
                       {item.delivery_status && <span className="h-badge h-badge-neutral">{item.delivery_status}</span>}
                     </div>
@@ -264,7 +272,7 @@ export function Approvals({ member, onContacts }: { member: Membership; onContac
                 <div>
                   <p className="h-kicker">Exact review slip</p>
                   <h2 id="review-title" className="mt-0.5 text-xl font-bold text-[var(--h-navy)]">
-                    {review.action}
+                    {actionLabel(review.action)}
                   </h2>
                   <p className="h-mono mt-0.5 text-[0.68rem] text-[var(--h-ink-soft)]">{review.approval_id}</p>
                 </div>
@@ -355,7 +363,7 @@ export function Approvals({ member, onContacts }: { member: Membership; onContac
                     )}
                   </div>
                   {link && (
-                    <div className="h-card-quiet space-y-2 border-[#d8b06d] bg-[var(--h-brass-soft)]/50 p-3">
+                    <div className="h-card-quiet space-y-2 border-[var(--h-info-line)] bg-[var(--h-info-bg)] p-3">
                       <p className="text-sm font-semibold">
                         To {link.recipient.name} ({link.recipient.phone_masked}) — the app has sent nothing.
                       </p>

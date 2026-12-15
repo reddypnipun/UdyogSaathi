@@ -46,8 +46,8 @@ export function SupplierComparisonCard({
     <article
       className={cn(
         "h-card flex h-full flex-col gap-4 p-4 sm:p-5",
-        best && "border-[#d8b06d] ring-1 ring-[#c58a32]/30",
-        inactive && "bg-[#fbf8f1]"
+        best && "border-[var(--h-info-line)] ring-1 ring-[var(--h-steel)]/15",
+        inactive && "bg-[var(--h-paper-muted)]"
       )}
       aria-label={`Supplier rate from ${name}`}
     >
@@ -180,7 +180,7 @@ export function SupplierComparisonList({
   onReject?: (rate: RateRow) => void;
 }) {
   return (
-    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+    <div className="grid gap-3 md:grid-cols-2">
       {rows.map((rate) => (
         <SupplierComparisonCard
           key={rate.id}

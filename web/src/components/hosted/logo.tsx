@@ -4,8 +4,8 @@ export function BrandMark({ className = "size-9" }: { className?: string }) {
     <svg viewBox="0 0 40 40" className={className} fill="none" aria-hidden="true">
       <rect x="3" y="3" width="34" height="34" rx="9" stroke="currentColor" strokeWidth="1.5" opacity="0.5" />
       <path d="M11 12.5h18M11 19.5h18M11 26.5h11" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
-      <path d="M27.5 23.5v10M22.5 28.5h10" stroke="#C58A32" strokeWidth="2" strokeLinecap="round" />
-      <circle cx="27.5" cy="28.5" r="2.1" fill="#C58A32" />
+      <path d="M27.5 23.5v10M22.5 28.5h10" stroke="#7296ff" strokeWidth="2" strokeLinecap="round" />
+      <circle cx="27.5" cy="28.5" r="2.1" fill="#7296ff" />
     </svg>
   );
 }

@@ -81,7 +81,9 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
   }, []);
 
   const live = rates;
-  const rows = useMemo(() => [...live].sort((a, b) => landedKey(a) - landedKey(b)), [live]);
+  const rows = useMemo(() => [...live].sort((a, b) =>
+    Number(rateStatus(b) === "awaiting") - Number(rateStatus(a) === "awaiting") || landedKey(a) - landedKey(b)
+  ), [live]);
   const replaced = useMemo(() => replacedRateIds(live), [live]);
   const best = rows.find(
     (r) => rateStatus(r) === "confirmed" && !replaced.has(r.id) && landedKey(r) !== Number.POSITIVE_INFINITY
@@ -113,14 +115,6 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
           for costing; unconfirmed, stale and rejected rates are labelled, never silently used.
         </p>
       </header>
-
-{marketEnabled && <MarketBenchmarkCard quote={marketQuote} unavailableMessage={marketError} />}
-      <AlertsList alerts={alerts} onRefresh={() => {
-        const epoch = client.epoch;
-        void scoped<Alert[]>("GET", "/alerts")
-          .then((rows) => { if (client.isCurrent(epoch)) setAlerts(rows); })
-          .catch((e) => setError(errorText(e)));
-      }} />
 
       <form
         className="h-card flex flex-wrap items-end gap-3 p-4"
@@ -189,10 +183,23 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
       )}
 
       {rows.length > 0 && (
-        <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced}
-          confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate, true) : undefined}
-          onReject={isOwner ? (rate) => void decide(rate, false) : undefined} />
+        <section aria-label="Supplier quotations" className="space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-bold text-[var(--h-navy)]">Supplier quotations</h2>
+            <p className="h-help">Quoted prices and engine calculated landed costs</p>
+          </div>
+          <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced}
+            confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate, true) : undefined}
+            onReject={isOwner ? (rate) => void decide(rate, false) : undefined} />
+        </section>
       )}
+      {marketEnabled && <MarketBenchmarkCard quote={marketQuote} unavailableMessage={marketError} />}
+      <AlertsList alerts={alerts} onRefresh={() => {
+        const epoch = client.epoch;
+        void scoped<Alert[]>("GET", "/alerts")
+          .then((rows) => { if (client.isCurrent(epoch)) setAlerts(rows); })
+          .catch((e) => setError(errorText(e)));
+      }} />
     </div>
   );
 }

@@ -60,8 +60,8 @@ export function AgentComposer({
         rows={4}
         aria-describedby={hint ? `${id}-hint` : undefined}
       />
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--h-line)] px-4 py-3">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-col gap-2 border-t border-[var(--h-line)] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 w-full flex-1">
           {footerStart}
           {hint && (
             <p id={`${id}-hint`} className="h-help max-w-xl">
@@ -69,7 +69,7 @@ export function AgentComposer({
             </p>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {voiceAccessory}
           <span className="h-mono hidden text-[0.68rem] text-[var(--h-ink-soft)] sm:inline" aria-hidden>
             {value.length}/{maxLength}

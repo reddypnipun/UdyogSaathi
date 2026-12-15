@@ -294,13 +294,25 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
   return (
     <div className="space-y-6">
       <header className="space-y-1.5">
-        <p className="h-kicker">AI Assistant</p>
-        <h1 className="h-title">Tell the agent what needs doing</h1>
+        <h1 className="h-title">AI Assistant</h1>
         <p className="h-subtitle">
           Ask in plain language. The agent reads, uses tools for facts and numbers, and prepares outbound messages for
           your approval. Nothing is sent to an outside party from this box.
         </p>
       </header>
+
+      {runs.length > 0 && runs[0].final_text && (
+        <section className="h-card h-response-feature p-4 sm:p-5" aria-label="Latest AI response">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-[var(--h-navy)]">Latest response</h2>
+            <span className={cn("h-badge", RUN_TONE[runs[0].status])}>{RUN_STATUS[runs[0].status].label}</span>
+          </div>
+          <p className="mt-2 whitespace-pre-wrap break-words text-[0.94rem] leading-relaxed text-[var(--h-ink)]">{runs[0].final_text}</p>
+          <button type="button" className="h-link mt-3 text-sm" onClick={() => void openRun(runs[0].id)}>
+            View response and details
+          </button>
+        </section>
+      )}
 
       <section aria-label="New agent instruction" className="space-y-2">
         <AgentComposer
@@ -330,7 +342,7 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
           submitLabel={submission && !job ? "Retry same submission" : "Send to agent"}
           busyLabel="Submitting…"
           placeholder="e.g. Check the rate book for TMT 12mm and tell me what is missing…"
-          hint="Your instruction is sent as a request and this page updates its status automatically. If sending is interrupted, retrying reuses the same submission — it will not run twice."
+          hint="Status updates automatically. If interrupted, retrying uses the same submission so it does not run twice."
         />
         {voiceNote && <p role="status" className="h-help">{voiceNote}</p>}
         {submission && !job && (
@@ -340,9 +352,6 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
           </p>
         )}
       </section>
-
-      {canImport && <ImportMessage userId={userId} workspaceId={workspaceId} voiceEnabled={voiceEnabled} onDone={() => void refreshRuns().catch((e) => setError(errorText(e)))} />}
-      {isOwner && <OwnerOutbox />}
 
       {error && (
         <p role="alert" className="h-alert">
@@ -455,6 +464,9 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
           isResultRun={selectedRun === resultRunId}
         />
       )}
+
+      {canImport && <ImportMessage userId={userId} workspaceId={workspaceId} voiceEnabled={voiceEnabled} onDone={() => void refreshRuns().catch((e) => setError(errorText(e)))} />}
+      {isOwner && <OwnerOutbox />}
 
       <details className="h-card-quiet space-y-3 p-4">
         <summary className="flex cursor-pointer flex-wrap items-end justify-between gap-2">
@@ -597,11 +609,11 @@ function RunTracePanel({
               </p>
             )}
           </div>
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-bold text-[var(--h-navy)]">Execution details</h3>
+          <details className="h-technical-details">
+            <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm font-bold text-[var(--h-navy)]">
+              <span>Technical details</span>
               <span className="h-help">{steps.length} step{steps.length === 1 ? "" : "s"} returned</span>
-            </div>
+            </summary>
             {busy ? (
               <p role="status" className="h-help mt-2 flex items-center gap-2">
                 <Loader2 className="size-4 animate-spin" aria-hidden /> Loading stored trace…
@@ -615,7 +627,7 @@ function RunTracePanel({
                 ))}
               </ol>
             )}
-          </div>
+          </details>
         </>
       )}
     </section>

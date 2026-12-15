@@ -167,7 +167,7 @@ export function HostedDashboard() {
 
         <div className="mt-auto space-y-3 px-5 pb-6 pt-8">
           {active?.kind === "trial" && (
-            <p className="rounded-xl border border-[rgba(197,138,50,0.45)] bg-[rgba(197,138,50,0.14)] p-3 text-xs leading-relaxed text-[var(--h-paper)]">
+            <p className="rounded-lg border border-[#40597f] bg-[#263953] p-3 text-xs leading-relaxed text-[#e5edff]">
               <span className="mb-1 flex items-center gap-1.5 font-bold">
                 <Sparkles className="size-3.5" aria-hidden /> Trial workspace
               </span>

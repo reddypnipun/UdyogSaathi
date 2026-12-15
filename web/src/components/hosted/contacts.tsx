@@ -435,7 +435,7 @@ export function Contacts({ trial }: { trial: boolean }) {
                 </p>
               )}
 
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 sm:grid-cols-[minmax(0,1.5fr)_minmax(0,0.5fr)]">
                 <div>
                   <label htmlFor="contact-phone" className="h-label">
                     Phone <span className="font-normal text-[var(--h-ink-soft)]">(optional)</span>
@@ -552,7 +552,7 @@ export function Contacts({ trial }: { trial: boolean }) {
             {trial ? (
               <p className="h-notice">Trial workspaces cannot set an outbound owner number.</p>
             ) : (
-              <form onSubmit={saveOwner} noValidate className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_8.5rem_auto] sm:items-end">
+              <form onSubmit={saveOwner} noValidate className="grid gap-3 sm:grid-cols-[minmax(0,1.5fr)_minmax(0,0.5fr)] sm:items-end">
                 <div className="min-w-0">
                   <label htmlFor="owner-phone" className="h-label">
                     Phone
@@ -580,7 +580,7 @@ export function Contacts({ trial }: { trial: boolean }) {
                     autoComplete="off"
                   />
                 </div>
-                <button type="submit" className="h-btn h-btn-primary" disabled={busy}>
+                <button type="submit" className="h-btn h-btn-primary sm:col-span-2 sm:justify-self-start" disabled={busy}>
                   Save owner contact
                 </button>
               </form>

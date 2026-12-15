@@ -188,10 +188,13 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
       )}
 
 {isOwner && (
-        <section className="h-card space-y-3 p-4 sm:p-5" aria-labelledby="new-enquiry-title">
-          <h2 id="new-enquiry-title" className="text-lg font-bold text-[var(--h-navy)]">New enquiry</h2>
-          <p className="h-help">Creates the enquiry in this workspace and queues the agent to cost it with the engine.</p>
-          <form onSubmit={(ev) => void createEnquiry(ev)} className="grid gap-3 sm:grid-cols-2">
+        <details className="h-card h-create-enquiry p-4 sm:p-5">
+          <summary className="flex cursor-pointer items-center justify-between gap-2">
+            <h2 id="new-enquiry-title" className="text-base font-bold text-[var(--h-navy)]">New enquiry</h2>
+            <span className="h-help">Open form</span>
+          </summary>
+          <p className="h-help mt-3">Creates the enquiry in this workspace and queues the agent to cost it with the engine.</p>
+          <form onSubmit={(ev) => void createEnquiry(ev)} className="mt-3 grid gap-3 sm:grid-cols-2">
             <div>
               <label htmlFor="new-buyer" className="h-label">Buyer (optional)</label>
               <select id="new-buyer" className="h-select" value={newBuyer} onChange={(ev) => setNewBuyer(ev.target.value)}>
@@ -231,7 +234,7 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
               {createNote && <p role="status" className="h-help mt-2">{createNote}</p>}
             </div>
           </form>
-        </section>
+        </details>
       )}
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.45fr)]">
