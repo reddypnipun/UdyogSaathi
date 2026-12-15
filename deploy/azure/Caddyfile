@@ -1,0 +1,9 @@
+{
+  # Keep only bounded metadata in access logs; do not log request bodies, cookies or credentials.
+  admin off
+}
+
+{$UDYOG_HOSTNAME} {
+  encode zstd gzip
+  reverse_proxy web:3000
+}

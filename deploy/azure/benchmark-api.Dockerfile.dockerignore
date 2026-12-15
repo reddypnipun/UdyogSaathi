@@ -1,0 +1,5 @@
+**
+!api/
+!api/tests/
+!api/tests/__init__.py
+!api/tests/hosted_test_server.py

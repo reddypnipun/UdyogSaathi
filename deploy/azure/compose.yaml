@@ -1,0 +1,144 @@
+# Azure for Students single-VM staging candidate. Preparation only: api.main:app still refuses hosted startup.
+# Start only after the separate reviewed staging activation gate and operator database setup.
+# The operator supplies prebuilt images from a verified Git checkpoint; builds and migrations never run here.
+name: udyogsaathi-azure
+
+x-logs: &logs
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app-hardening: &app-hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: *logs
+
+services:
+  proxy:
+    image: "${UDYOG_CADDY_IMAGE:?set a reviewed Caddy image digest}"
+    restart: unless-stopped
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      UDYOG_HOSTNAME: "${UDYOG_HOSTNAME:?set the Azure public-IP DNS hostname}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - type: bind
+        source: /srv/udyog/caddy-data
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/udyog/caddy-config
+        target: /config
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/udyog/.managed-disk-sentinel
+        target: /run/udyog-managed-disk-sentinel
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      web: {condition: service_healthy}
+    networks: [edge, front]
+    stop_grace_period: 30s
+    logging: *logs
+
+  web:
+    <<: *app-hardening
+    image: "${UDYOG_WEB_IMAGE:?set a verified hosted web image reference}"
+    environment:
+      UDYOG_API_INTERNAL_URL: http://api:8000/
+      UDYOG_TRUST_EDGE_FORWARDED_FOR: "0"
+    tmpfs: ["/tmp", "/app/.next/cache:uid=1000,gid=1000"]
+    depends_on:
+      api: {condition: service_healthy}
+    networks: [front, app]
+    stop_grace_period: 30s
+
+  api:
+    <<: *app-hardening
+    image: "${UDYOG_API_IMAGE:?set a verified API image reference}"
+    env_file:
+      - path: "${UDYOG_API_ENV_FILE:?set the root-protected API env-file path}"
+        required: true
+    environment:
+      STORAGE_MODE: hosted
+      USE_FAKE_LLM: "1"
+      WHATSAPP_DRY_RUN: "1"
+      WHATSAPP_OUTBOUND_MODE: manual
+      SIMULATE_ENABLED: "0"
+      ASSISTED_ENABLED: "0"
+      LOCAL_MEDIA_ENABLED: "0"
+      STT_PROVIDER: fake
+      MARKET_FX_SOURCE: "off"
+    tmpfs: ["/tmp"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      pgbouncer: {condition: service_started}
+    networks: [app, data]
+    stop_grace_period: 60s
+
+  pgbouncer:
+    image: edoburu/pgbouncer@sha256:488422e38cff912895d0d65d8963fcd306e6ac589a724398b6eb8e294e94d624
+    entrypoint: ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    volumes:
+      - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - type: bind
+        source: /etc/udyog/pgbouncer_userlist.txt
+        target: /etc/pgbouncer/userlist.txt
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [data]
+    stop_grace_period: 30s
+    logging: *logs
+
+  postgres:
+    image: "${UDYOG_POSTGRES_IMAGE:?set a reviewed PostgreSQL 16 image digest}"
+    restart: unless-stopped
+    shm_size: 128mb
+    environment:
+      POSTGRES_USER: udyog_operator
+      POSTGRES_DB: udyog
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets: [postgres_password]
+    volumes:
+      - type: bind
+        source: /srv/udyog/postgres
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false}
+      - type: bind
+        source: /srv/udyog/.managed-disk-sentinel
+        target: /run/udyog-managed-disk-sentinel
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U udyog_operator -d udyog"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    networks: [data]
+    stop_grace_period: 60s
+    logging: *logs
+
+secrets:
+  postgres_password:
+    file: "${UDYOG_PG_PASSWORD_FILE:?set the root-protected PostgreSQL password-file path}"
+
+networks:
+  edge: {}
+  front: {internal: true}
+  app: {internal: true}
+  data: {internal: true}
