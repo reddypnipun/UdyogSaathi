@@ -35,6 +35,20 @@ export class ApiError extends Error {
 // Long agent work (an imported message or an owner instruction: 11-41 s observed with live Gemini).
 export const AGENT_TIMEOUT_MS = 180_000;
 
+// Set by AuthProvider when sign-in is on: the bearer token for every call, and what to do on a 401.
+type AuthHooks = { token: () => Promise<string | null>; unauthorized: () => void };
+let authHooks: AuthHooks | null = null;
+export function setAuthHooks(h: AuthHooks | null) {
+  authHooks = h;
+}
+async function authHeader(): Promise<Record<string, string>> {
+  const t = authHooks ? await authHooks.token() : null;
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+function checkAuth(res: Response) {
+  if (res.status === 401) authHooks?.unauthorized();
+}
+
 async function readError(res: Response): Promise<string> {
   try {
     const body = await res.json();
@@ -54,7 +68,7 @@ async function request<T>(method: string, path: string, body?: unknown, timeoutM
   try {
     res = await fetch(`${API_URL}${path}`, {
       method,
-      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      headers: { ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(await authHeader()) },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: "no-store",
       signal: abort?.signal,
@@ -66,6 +80,7 @@ async function request<T>(method: string, path: string, body?: unknown, timeoutM
   } finally {
     if (timer) clearTimeout(timer);
   }
+  checkAuth(res);
   if (!res.ok) throw new ApiError(res.status, await readError(res));
   return (await res.json()) as T;
 }
@@ -91,7 +106,7 @@ async function postAudio<T>(partyId: string, requestId: string, file: Blob): Pro
   try {
     res = await fetch(`${API_URL}/assisted/import-audio?${q}`, {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: { "Content-Type": "application/octet-stream", ...(await authHeader()) },
       body: file,
       cache: "no-store",
       signal: abort.signal,
@@ -102,6 +117,7 @@ async function postAudio<T>(partyId: string, requestId: string, file: Blob): Pro
   } finally {
     clearTimeout(timer);
   }
+  checkAuth(res);
   if (!res.ok) throw new ApiError(res.status, await readError(res));
   return (await res.json()) as T;
 }

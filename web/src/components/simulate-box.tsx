@@ -75,7 +75,7 @@ function SimulateBoxPanel() {
         type="button"
         onClick={() => setOpen(true)}
         title="Open the Simulate box (Alt+S or `)"
-        className="fixed bottom-3 right-3 z-50 rounded-full border bg-card/80 px-3 py-1.5 text-xs text-muted-foreground opacity-60 shadow-sm hover:opacity-100"
+        className="fixed bottom-20 right-5 z-30 rounded-full border bg-card/80 px-3 py-1.5 text-xs text-muted-foreground opacity-60 shadow-sm hover:opacity-100"
       >
         Simulate
       </button>

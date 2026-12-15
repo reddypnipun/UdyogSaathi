@@ -54,6 +54,9 @@ services:
         # The browser calls the API directly, so this is the API address as seen FROM YOUR BROWSER (baked in at build).
         NEXT_PUBLIC_API_URL: "http://localhost:${UDYOG_API_PORT:-8000}"
         NEXT_PUBLIC_USE_MOCKS: "0"
+        # Sign-in: from your shell or .env next to compose.yaml; empty = no login.
+        NEXT_PUBLIC_SUPABASE_URL: "${NEXT_PUBLIC_SUPABASE_URL:-}"
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: "${NEXT_PUBLIC_SUPABASE_ANON_KEY:-}"
     image: udyogsaathi-web:local
     # next start writes its image/fetch cache under .next/cache
     tmpfs: ["/tmp", "/app/.next/cache:uid=1000,gid=1000"]
