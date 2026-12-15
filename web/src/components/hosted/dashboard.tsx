@@ -26,7 +26,7 @@ import { HostedAvailabilityNotice } from "./availability";
 import { errorText } from "./shared";
 
 const NAV: Record<Tab, { label: string; mobileLabel: string; icon: typeof Sparkles }> = {
-  activity: { label: "AI Assistant", mobileLabel: "Assistant", icon: Sparkles },
+  activity: { label: "AI Agent", mobileLabel: "AI Agent", icon: Sparkles },
   rates: { label: "Rates", mobileLabel: "Rates", icon: BookOpen },
   enquiries: { label: "Enquiries", mobileLabel: "Costing", icon: Calculator },
   contacts: { label: "Contacts", mobileLabel: "Contacts", icon: Users },

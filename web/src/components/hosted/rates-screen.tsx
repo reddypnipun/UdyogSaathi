@@ -178,7 +178,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
       {!loading && !error && rows.length === 0 && (
         <div className="h-card border-dashed p-6 text-sm text-[var(--h-ink-soft)]">
           <p className="font-semibold text-[var(--h-navy)]">No rates found</p>
-          <p className="mt-1">Ask the AI Assistant to read a supplier message and save the quotation for your confirmation.</p>
+          <p className="mt-1">Ask the AI Agent to read a supplier message and save the quotation for your confirmation.</p>
         </div>
       )}
 

@@ -294,7 +294,7 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
   return (
     <div className="space-y-6">
       <header className="space-y-1.5">
-        <h1 className="h-title">AI Assistant</h1>
+        <h1 className="h-title">AI Agent</h1>
         <p className="h-subtitle">
           Ask in plain language. The agent reads, uses tools for facts and numbers, and prepares outbound messages for
           your approval. Nothing is sent to an outside party from this box.
