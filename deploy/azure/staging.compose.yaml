@@ -1,0 +1,7 @@
+# Only for the separately built, release-marked staging image. Never use with the normal API image.
+services:
+  api:
+    image: "${UDYOG_API_STAGING_IMAGE:?set the reviewed staging-only image reference}"
+    environment:
+      UDYOG_STAGING_ONLY: "1"
+      UDYOG_STAGING_RELEASE: "${UDYOG_STAGING_RELEASE:?set the full reviewed Git SHA}"

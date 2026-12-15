@@ -190,29 +190,39 @@ create a new role, move the URL, drop the old role (pooler credential caching ma
 services; `DROP DATABASE udyog` and `DROP ROLE` the three roles in Supabase, or pause/delete the staging project.
 Application rollback never touches the database; dump `udyog` before any migration.
 
-## 6. Activation boundary (proposed, not implemented)
+## 6. Activation boundary (implemented; image-scoped, not a production switch)
 
 Today: `HOSTED_ACTIVATION_ENABLED = False` (code constant) and `api.main.lifespan` calls `refuse_hosted_startup()`
 whenever `STORAGE_MODE=hosted`. The test-only `api.tests.hosted_test_server` is excluded from the image
 (`**/tests/` in `docker/api.Dockerfile.dockerignore`; the smoke test checks no tests are inside).
 
-**Staging gate (one small reviewed commit, after E0-E4 pass):**
-1. `api/workspace_context.py`: a second code constant `HOSTED_STAGING_RELEASE = "<release id>"` (empty = closed)
-   and `require_staging_activation(env)` that passes only if **all** hold: `STORAGE_MODE=hosted`;
-   `UDYOG_STAGING_ACTIVATION` equals that constant exactly; `USE_FAKE_LLM=1`; `WHATSAPP_DRY_RUN=1`;
-   `WHATSAPP_OUTBOUND_MODE=manual`; `SIMULATE_ENABLED`, `ASSISTED_ENABLED`, `LOCAL_MEDIA_ENABLED` are `0`;
-   `STT_PROVIDER=fake`; `UDYOG_PUBLIC_ORIGINS` is exactly one non-loopback `https://` origin; registration and agent
-   caps are explicit and at or below staging maxima defined next to the constant.
-2. `api/main.py` lifespan: if hosted and the staging gate passes, run
-   `workspace_context.hosted_lifespan(app, hosted_bootstrap.build_from_environment)` with a local flag that opens
-   `require_hosted_activation` for this process only; otherwise `refuse_hosted_startup()` as today. No environment
-   variable alone can open it: the release id must also be compiled into the image.
-3. Tests: the gate refuses each missing condition; the production constant stays `False`; a CI check asserts both
-   the image has no `api/tests` and `HOSTED_ACTIVATION_ENABLED is False`.
+**Implemented staging gate** (`api/staging_activation.py`, `api/staging_main.py`; Dockerfile `staging` target):
+1. `docker/api.Dockerfile` has a named `staging` target that writes the full Git SHA into a root-owned `0444`
+   `/opt/udyog/staging-release` marker, refuses any value that is not exactly 40 lowercase hex characters, and runs
+   `uvicorn api.staging_main:app --lifespan on --workers 1`. The **last** stage is `FROM runtime AS production` with
+   `api.main:app`, no marker and the closed guard, so it remains the default build target.
+2. `staging_lifespan` refuses a second open gate, reads the marker, runs `validate_staging` **before** any engine,
+   worker or listener exists, and only then opens `HOSTED_ACTIVATION_ENABLED` for this process and delegates to
+   `workspace_context.hosted_lifespan`.
+3. `validate_staging` requires `STORAGE_MODE=hosted`, `UDYOG_STAGING_ONLY=1`, `UDYOG_STAGING_RELEASE` equal to the
+   marker, one exact `https://<UDYOG_HOSTNAME>.cloudapp.azure.com` origin, the ingress allowlist (one operator
+   `/32` plus a bounded `<UDYOG_TESTER_CIDRS>` list of public `/32` hosts), three distinct `udyog` URLs
+   (`owner@postgres:5432`; `control`/`workspace@pgbouncer:6432`; never `postgres`/`udyog_operator`),
+   `USE_FAKE_LLM=1`, `WHATSAPP_DRY_RUN=1`, manual outbound, simulation/assisted/media off, fake STT, market off,
+   no provider credential, explicit registration caps and the bounded agent policy.
+4. `build_from_environment(start_workers=False)` verifies control v3, control-role privileges, workspace-role
+   exclusion, the provisioning boundary and the atomic authorization functions; then the workspace runtime role and
+   **every** workspace directory entry are checked, and only then does exactly one worker start. Any failure closes
+   the runtime (engines and workers) and the process exits without a listener.
+5. `python -m api.staging_activation --check-ingress` is the operator preflight for the allowlist only: no database,
+   no provider, no application startup.
+6. Tests: `api/tests/test_staging_activation.py` covers rows 1-10 (and 14) of the matrix in
+   `deploy/azure/README.md`, plus the Dockerfile entry point, startup ordering, worker cleanup and the Caddy
+   direct-peer/403 boundary. The production constant stays `False`; no environment variable alone can open it.
 
 **Public-release gate (separate later commit and decision):** set `HOSTED_ACTIVATION_ENABLED = True` only after the
-staging acceptance below passes, Supabase Pro backups exist, quotas and isolation are re-verified, and you authorize
-it. Real Gemini (`USE_FAKE_LLM=0`) and any non-dry-run delivery each need their own explicit authorization after that.
+staging acceptance below passes, backups exist, quotas and isolation are re-verified, and the owner authorizes it.
+Real Gemini (`USE_FAKE_LLM=0`) and any non-dry-run delivery each need their own explicit authorization after that.
 
 ## 7. Hosted acceptance plan (staging, FakeLLM, fictional data, no WhatsApp)
 
@@ -387,14 +397,52 @@ remain preserved pending a zero-cost architecture decision.
   B-series CPU credits, host overhead and backup/restore on this VM. No application container, public web port,
   cloud credential, external provider call or message has been created or used by this preparation.
 
-### Proposed 5.11 preparation checkpoint allowlist (not staged)
+### 5.11-5.12 checkpoint allowlist (staged and committed)
 
 Azure preparation: `deploy/azure/compose.yaml`, `Caddyfile`, `pgbouncer.ini`, `README.md`,
 `verify-managed-disk.sh`, `docker.service.d/udyog-managed-disk.conf`, `BENCHMARK_5_11.md`,
 `bench_local.py`, `benchmark_proxy.py`, `benchmark-api.Dockerfile`,
 `benchmark-api.Dockerfile.dockerignore`. Accepted benchmark support:
 `api/tests/auth_pg_provision.py`, `api/tests/test_azure_benchmark_pg.py`. Deployment handover:
-`docs/deploy/STAGING_5_11_5_12.md`. These are **14 explicit files**; stage by path only after checkpoint
-acceptance. Exclude the pre-existing `deploy/render.yaml` and `docs/deploy/RUNBOOK.md` changes from this
-Azure checkpoint unless separately reviewed. Never stage `.claude/`, `.test_tmp/`, `docs/MASTER_PLAN.md`,
-`docs/Tarang.md`, environment/credential files, images, tars or build output.
+`docs/deploy/STAGING_5_11_5_12.md`.
+
+5.11/5.12 activation checkpoint (this commit): `api/staging_activation.py`, `api/staging_main.py`,
+`api/hosted_bootstrap.py`, `docker/api.Dockerfile`, `deploy/azure/compose.yaml`,
+`deploy/azure/staging.compose.yaml`, `deploy/azure/Caddyfile`, `api/tests/test_staging_activation.py`,
+`deploy/azure/README.md`, `docs/deploy/STAGING_5_11_5_12.md`. These are **10 explicit paths**; stage by path only.
+Exclude the pre-existing `deploy/render.yaml` and `docs/deploy/RUNBOOK.md` changes from this checkpoint. Never stage
+`.claude/`, `.test_tmp/`, `docs/MASTER_PLAN.md`, `docs/Tarang.md`, environment/credential files, images, tars or
+build output.
+
+## 10. 5.12 restricted teammate testing (implemented checkpoint)
+
+Owner of record for the ingress change: Tarang (backend/hosted boundary); the Azure runbook, `deploy/azure/` files
+and operator commands remain Nipun's, completed on his behalf with his attribution preserved. No cloud resource,
+credential, provider call or message was created or used for this checkpoint, and nothing was deployed.
+
+- **Ingress boundary.** `deploy/azure/Caddyfile` keeps one direct-peer matcher, `@approved remote_ip
+  {$UDYOG_OPERATOR_CIDR} {$UDYOG_TESTER_CIDRS}`. Caddy's default is the TCP peer address only, so a client-supplied
+  forwarding header is never consulted and cannot widen access. The operator `/32` is unchanged. Testers are a
+  separate bounded allowlist: `0..20` public `/32` hosts, space- or comma-separated, present but empty for
+  operator-only. `api.staging_activation.ingress_allowlist` refuses a missing value, any range (`/0`, `/8`, `/16`,
+  `/24`), a wildcard, IPv6, loopback/private/link-local/CGNAT, duplicates and the operator address repeated in the
+  list; `validate_staging` calls it at API startup too, so an unsafe list fails closed. Automatic HTTPS and ACME are
+  untouched (a real DNS site address, no `auto_https`/`tls internal`), SSH stays operator-only, and an admitted
+  tester still passes application login, Origin/CSRF, workspace isolation, quotas and the route allowlist.
+- **No image rebuild for access changes.** `UDYOG_OPERATOR_CIDR` and `UDYOG_TESTER_CIDRS` are Compose interpolation
+  values in root-only `/etc/udyog/compose.env`; changing them recreates the `proxy` and `api` containers from the
+  same reviewed images. The documented sequence is preflight
+  (`python -m api.staging_activation --check-ingress`) then `up -d --no-build proxy api`. Every Caddy 403 and API
+  refusal is the only failure mode; there is no fallback to unrestricted access.
+- **Ordering reconciled.** PostgreSQL initialization, the three runtime roles with interactive `\password`, and the
+  SCRAM userlist export all precede PgBouncer, whose `create_host_path: false` userlist bind and per-login
+  authentication make a missing or wrongly-owned file a hard failure. Control v3 and workspace v2 migrations follow
+  PgBouncer, then API/web/proxy. Migrations are never startup hooks.
+- **Evidence.** `pytest -q api/tests/test_staging_activation.py` → 100 passed (previously 81; the 19 new cases are
+  the tester/ingress boundary, the preflight and the Caddy direct-peer assertions). The combined focused suite stayed
+  green at 197 passed with 3 PostgreSQL-dependent skips, unchanged.
+- **Remaining gates.** Unchanged and still operator actions: credit/P6 billing confirmation, commit-pinned staging
+  image build with a recorded SHA and archive hashes, host daemon-guard restart evidence, database init and
+  migrations, fresh-cluster backup recovery plus encrypted off-VM copy, trusted TLS/NSG verification, and the
+  section 7 hosted acceptance on the VM. The hosted voice/market notice and the 5.12 UI/UX redesign are the next
+  milestone and are deliberately **not** part of this checkpoint.

@@ -50,3 +50,20 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
 # it stops accepting connections, finishes in-flight requests (up to 20 s), runs the lifespan shutdown (store close).
 STOPSIGNAL SIGTERM
 CMD ["sh", "-c", "exec uvicorn api.main:app --host 0.0.0.0 --port \"${PORT}\" --workers 1 --timeout-graceful-shutdown 20 --no-server-header"]
+
+# Explicit staging artifact. The normal (last) production target below contains no marker and retains
+# api.main:app's closed hosted guard. Build this target only from a reviewed commit, with its full Git SHA.
+FROM runtime AS staging
+USER root
+ARG STAGING_RELEASE
+RUN printf '%s\n' "$STAGING_RELEASE" | grep -Eq '^[0-9a-f]{40}$' \
+ && install -d -m 0755 -o root -g root /opt/udyog \
+ && printf '%s\n' "$STAGING_RELEASE" > /opt/udyog/staging-release \
+ && chmod 0444 /opt/udyog/staging-release
+LABEL org.opencontainers.image.title="UdyogSaathi staging-only API" \
+      org.opencontainers.image.revision="${STAGING_RELEASE}" \
+      org.opencontainers.image.description="FakeLLM and dry-run only; never use as a production image"
+USER app
+CMD ["sh", "-c", "exec uvicorn api.staging_main:app --host 0.0.0.0 --port \"${PORT}\" --workers 1 --lifespan on --timeout-graceful-shutdown 20 --no-server-header"]
+
+FROM runtime AS production

@@ -13,7 +13,7 @@ from api import workspace_storage as ws
 from agent.llm import FakeLLM, GeminiLLM
 
 
-def build_from_environment():
+def build_from_environment(*, start_workers: bool = True):
     names = ("CONTROL_ADMIN_DATABASE_URL", "CONTROL_RUNTIME_DATABASE_URL", "WORKSPACE_RUNTIME_DATABASE_URL")
     urls = [os.environ.get(name, "") for name in names]
     if not all(urls) or len(set(urls)) != len(urls):
@@ -51,7 +51,7 @@ def build_from_environment():
                                         execution=execution, llm_factory=llm_factory)
     try:
         az.ensure_ready(runtime._owner.runtime)
-        if execution is not None:
+        if execution is not None and start_workers:
             runtime.execution.start(execution.max_concurrent)
     except BaseException:
         runtime.close()

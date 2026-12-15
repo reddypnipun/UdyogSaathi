@@ -1,10 +1,11 @@
-# Azure for Students single-VM preparation (5.11)
+# Azure for Students single-VM preparation (5.11) and restricted staging activation (5.12)
 
 Owner: Nipun (infrastructure), with Tarang's hosted security boundary and Priyanshu's same-origin web proxy.
-This extends the Docker packaging without changing `compose.yaml`. **Preparation only:** normal
-`api.main:app` still refuses hosted mode (`HOSTED_ACTIVATION_ENABLED = False`). Do not run this deployment until a
-separate reviewed staging gate and genuine hosted acceptance are authorized. The VM is prepared, but no application
-container has been deployed and no HTTP/HTTPS port is open.
+This extends the Docker packaging without changing `compose.yaml`. **The staging activation gate is now implemented**
+in `api/staging_activation.py` + `api/staging_main.py` and only a separately built, release-marked staging image runs
+it; the normal `api.main:app` image still refuses hosted mode (`HOSTED_ACTIVATION_ENABLED = False`). The VM is
+prepared. No application container has been deployed and no HTTP/HTTPS port is open, so every remaining item in
+[Remaining deployment gates](#remaining-deployment-gates-512) is still an operator action.
 
 ## Provisioned VM (operator-reported, 2026-12-15)
 
@@ -120,25 +121,35 @@ sessions. [Azure public-IP DNS](https://learn.microsoft.com/en-us/azure/virtual-
    **not** compile Next.js.
    Build provenance, the SHA, image IDs and tar checksums belong in the release record. No credential or internal URL
    is a `NEXT_PUBLIC_*` variable.
-5. Place `compose.yaml`, `Caddyfile` and `pgbouncer.ini` from this directory at the same verified checkpoint on
-   the VM. Create root-protected files `/etc/udyog/postgres_password`, `/etc/udyog/api.env`,
+5. Place `compose.yaml`, `staging.compose.yaml`, `Caddyfile` and `pgbouncer.ini` from this directory at the same
+   verified checkpoint on the VM. Create root-protected files `/etc/udyog/postgres_password`, `/etc/udyog/api.env`,
    `/etc/udyog/pgbouncer_userlist.txt`, and `/etc/udyog/compose.env`; never put real values in the repository,
-   shell history, chat or logs. `compose.env` contains only `UDYOG_HOSTNAME`, the four verified image references
-   (`UDYOG_API_IMAGE`, `UDYOG_WEB_IMAGE`, `UDYOG_POSTGRES_IMAGE`, `UDYOG_CADDY_IMAGE`), and paths
+   shell history, chat or logs. `compose.env` contains only `UDYOG_HOSTNAME`, `UDYOG_OPERATOR_CIDR`,
+   `UDYOG_TESTER_CIDRS`, the four verified image references
+   (`UDYOG_API_IMAGE`, `UDYOG_WEB_IMAGE`, `UDYOG_POSTGRES_IMAGE`, `UDYOG_CADDY_IMAGE`), the staging image reference
+   and release (`UDYOG_API_STAGING_IMAGE`, `UDYOG_STAGING_RELEASE`), and paths
    `UDYOG_API_ENV_FILE=/etc/udyog/api.env`, `UDYOG_PG_PASSWORD_FILE=/etc/udyog/postgres_password`.
+   `UDYOG_OPERATOR_CIDR` is the operator's single public `/32`; `UDYOG_TESTER_CIDRS` is the bounded tester allowlist
+   (space- or comma-separated public `/32` hosts, or an empty value for operator-only). Both are runtime
+   interpolation only, so changing them never rebuilds an API or web image.
    `api.env` needs three **distinct** URLs: `CONTROL_ADMIN_DATABASE_URL` uses the non-superuser owner directly at
    `postgres:5432`; `CONTROL_RUNTIME_DATABASE_URL` and `WORKSPACE_RUNTIME_DATABASE_URL` use separate restricted
    roles at `pgbouncer:6432`. Use the internal database name `udyog`. Also set exact
    `UDYOG_PUBLIC_ORIGINS=https://<Azure-DNS-name>`, explicit `REGISTRATION_KINDS` and all three registration caps,
    `AGENT_EXECUTION_ENABLED=1` and every required `AGENT_*_BUDGET_*`, concurrency and queue cap. Keep
-   `USE_FAKE_LLM=1`, `WHATSAPP_DRY_RUN=1`, manual outbound, no simulation/media, fake STT and market off. Review
+   `USE_FAKE_LLM=1`, `WHATSAPP_DRY_RUN=1`, manual outbound, no simulation/media, fake STT and market off. Never put a
+   provider credential (`GEMINI_API_KEY`, `GROQ_API_KEY`, `WHATSAPP_*` token/secret/id) in `api.env`: the staging gate
+   refuses startup if any of them is set. Review
    `api/hosted_execution.py::ExecutionPolicy.from_env` for the exact current variable list before filling the file.
    Protect `/etc/udyog` with root-only permissions. The PgBouncer userlist is a narrow exception: its file must be
    readable by the pinned image's non-root `postgres` UID (mode 0400, owned by that UID), while its parent stays
    root-only on the host. A root-owned 0600 userlist would prevent PgBouncer from starting. Docker administrators
    are trusted operators.
-6. Bring up **PostgreSQL alone** with `sudo docker compose --env-file /etc/udyog/compose.env -f
-   deploy/azure/compose.yaml up -d postgres`. As the database operator, verify `password_encryption=scram-sha-256`, revoke
+6. Bring up **PostgreSQL alone** — nothing else yet:
+   `sudo docker compose --env-file /etc/udyog/compose.env -f deploy/azure/compose.yaml up -d postgres`.
+   PostgreSQL initializes its cluster and the bootstrap `udyog_operator` login with `POSTGRES_DB=udyog`
+   (`pg_isready` healthy) before any role exists. As the database operator loading **only** `api.env`'s password
+   variables into that shell, verify `password_encryption=scram-sha-256`, revoke
    `CONNECT,TEMPORARY` on `udyog` from PUBLIC and `CREATE` on `public` from PUBLIC. Create three distinct login
    roles: a non-superuser owner with database CREATE, a restricted control role and a restricted workspace role.
    Each has `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT` and empty search path;
@@ -163,9 +174,13 @@ sessions. [Azure public-IP DNS](https://learn.microsoft.com/en-us/azure/virtual-
 
    Then use `\password udyog_owner`, `\password udyog_control`, `\password udyog_workspace` **interactively**.
    Write the exact SCRAM verifiers for `udyog_control` and `udyog_workspace` to the protected userlist via a
-   root-owned output redirect, never to terminal output. Check `pg_authid` access, role flags, memberships,
-   effective TEMP and PgBouncer login before proceeding. Never grant the application the `udyog_operator` role.
-7. Bring up PgBouncer. From the verified API image, run `python -m api.auth_admin migrate` (control schema v3),
+   root-owned output redirect, never to terminal output. **Checkpoint:** do not start PgBouncer before this step is
+   finished — its userlist bind uses `create_host_path: false` and it authenticates every runtime login against that
+   file, so a missing, root-owned-0600 or one-line userlist is a hard failure. Check `pg_authid` access, role flags,
+   memberships, effective TEMP and PgBouncer login before proceeding. Never grant the application the
+   `udyog_operator` role.
+7. Now bring up PgBouncer: `sudo docker compose --env-file /etc/udyog/compose.env -f deploy/azure/compose.yaml up -d
+   pgbouncer`. Then, from the verified API image, run `python -m api.auth_admin migrate` (control schema v3),
    `grant-control-role --role <control-role>`, `install-authorization --runtime-role <workspace-role>`, and
    `check-privileges` using the protected API environment. Run `verify_authorization` through the restricted
    workspace URL. Use `provision-workspace --kind trial|business --runtime-role <workspace-role>` for fictional
@@ -173,13 +188,30 @@ sessions. [Azure public-IP DNS](https://learn.microsoft.com/en-us/azure/virtual-
    credential never enters the API environment. These commands are **operator steps**, never startup hooks. The
    Compose invocation for each CLI command is `sudo docker compose --env-file /etc/udyog/compose.env -f
    deploy/azure/compose.yaml run --rm --no-deps api python -m api.auth_admin <command>`. It runs the CLI directly,
-   without starting the production API. Use `docker compose config --quiet` with the same `--env-file` before it.
-8. Only after a separately reviewed staging activation gate: run `sudo docker compose --env-file
-   /etc/udyog/compose.env -f deploy/azure/compose.yaml config --quiet`, verify mounts and all private ports, then
-   `up -d --no-build` with the verified image refs and the same `--env-file`.
-   Check Caddy's trusted certificate, `/api/health`, exact Origin refusal, Secure `__Host-` cookie, CSRF,
-   workspace header, quotas, role restrictions and browser acceptance. The normal production activation constant
-   remains False. An unactivated API must fail startup; do not bypass that refusal.
+   without starting the application API. Use `docker compose config --quiet` with the same `--env-file` before it.
+   The full order is therefore: **PostgreSQL init → runtime role creation (with interactive passwords) → SCRAM
+   userlist → PgBouncer → control `migrate`/`grant-control-role`/`install-authorization` → workspace
+   `provision-workspace`/`migrate-workspace` → API/web/proxy**. Never run migrations as a startup hook.
+8. Start the release-marked staging stack. First run the ingress preflight (no database, no provider, no
+   application startup) and the Compose validation with **both** files:
+
+   ```bash
+   cd /opt/udyogsaathi/release
+   sudo docker compose --env-file /etc/udyog/compose.env \
+     -f deploy/azure/compose.yaml -f deploy/azure/staging.compose.yaml \
+     run --rm --no-deps api python -m api.staging_activation --check-ingress
+   sudo docker compose --env-file /etc/udyog/compose.env \
+     -f deploy/azure/compose.yaml -f deploy/azure/staging.compose.yaml config --quiet
+   sudo docker compose --env-file /etc/udyog/compose.env \
+     -f deploy/azure/compose.yaml -f deploy/azure/staging.compose.yaml up -d --no-build
+   ```
+
+   The staging overlay is the only place `UDYOG_STAGING_ONLY=1` and `UDYOG_STAGING_RELEASE=<full Git SHA>` are
+   supplied; the image's root-owned `/opt/udyog/staging-release` marker must carry the same SHA. Verify mounts and
+   private ports, then check Caddy's trusted certificate, `/api/health`, exact Origin refusal, Secure `__Host-`
+   cookie, CSRF, workspace header, quotas, role restrictions and browser acceptance. The normal production target
+   (`FROM runtime AS production`, `api.main:app`) keeps `HOSTED_ACTIVATION_ENABLED = False`; an image started
+   without the marker must fail startup, and that refusal must never be bypassed.
 
 ## Backup, restore, monitoring and shutdown
 
@@ -551,25 +583,43 @@ trusted TLS certificate path, Origin, costs and backup/restore are proven. Durin
 the NSG after the release check; never publish 3000/8000/5432/6432. To stop, disable ingress first, let web
 and API drain under their grace periods, then stop PgBouncer and PostgreSQL; never use `down -v`.
 
-### Proposed staging activation gate — design only, not implemented
+### Staging activation gate — implemented, image-scoped
 
-A separate reviewed **staging-only code release** may permit `STORAGE_MODE=hosted` when an explicit staging
-marker in that release and a runtime staging flag are both present. Its startup check must require the exact
-HTTPS Origin and hostname, three distinct DB roles/URLs, successful control/workspace/authorization verification,
-bounded registration/agent quotas, `USE_FAKE_LLM=1`, `WHATSAPP_DRY_RUN=1`, manual outbound mode and disabled
-live provider/media/market features. Reject provider keys and an absent/mismatched marker. Environment variables
-alone must never activate the current production image; its `HOSTED_ACTIVATION_ENABLED = False` remains intact.
-Review the proposed patch and failure tests separately before any activation or public port change.
+The reviewed staging-only release is `api/staging_activation.py` (preflight + lifespan) and `api/staging_main.py`
+(entry point). Both modules ship in every image but can only open hosted mode from a **release-marked staging
+artifact**: `docker/api.Dockerfile`'s `staging` target writes the full Git SHA to a root-owned `0444`
+`/opt/udyog/staging-release` marker and runs `uvicorn api.staging_main:app --lifespan on --workers 1`. The default
+(and last) `production` target keeps `api.main:app`, `HOSTED_ACTIVATION_ENABLED = False` and no marker, so
+environment variables alone can never activate it. A second open gate in one process is refused.
 
-#### Proposed activation contract for separate approval
+Startup order in the staging artifact (each step refuses startup, leaving no listener and no worker):
 
-The normal image retains `HOSTED_ACTIVATION_ENABLED = False` and cannot be opened by environment settings.
-A future **distinct staging image** may carry a code-reviewed, release-specific staging marker that is absent
-from normal builds. A startup flag must name the **same** release marker; both are required, and unknown or
-empty values refuse startup. The marker is a deployment identity, not a secret or an authentication bypass.
-This is a proposal only: no marker, flag or alternate startup path exists in the current release.
+1. `image_release()` — marker must be a root-owned, read-only, 41-byte lowercase SHA line, then
+   `validate_staging` checks `STORAGE_MODE=hosted`, `UDYOG_STAGING_ONLY=1`, `UDYOG_STAGING_RELEASE` equal to the
+   marker, one exact `https://<UDYOG_HOSTNAME>` origin, the ingress allowlist, three distinct `udyog` database URLs
+   (`owner@postgres:5432`, `control`/`workspace@pgbouncer:6432`, no `postgres`/`udyog_operator` login), the disabled
+   live providers, the registration caps and the agent bounds.
+2. `wc.HOSTED_ACTIVATION_ENABLED` is opened for this process only, and `hosted_lifespan` builds the runtime:
+   control schema v3, exact control-role privileges, workspace-role exclusion, the provisioning boundary and the
+   atomic authorization functions (`az.ensure_ready`), **with the worker pool not started**.
+3. The workspace runtime role is re-checked and every workspace directory entry is resolved (version, layout and
+   stamp), so an incompatible schema is found before any request or job.
+4. Exactly one bounded worker starts (`runtime.execution.start(1)`); any earlier failure closes everything,
+   including the engines and any started worker. On shutdown the runtime closes before disposal and the activation
+   flag is reset.
 
-Before binding the API socket, that image must check all of the following and fail startup on any deviation:
+Affected files: `api/staging_activation.py`, `api/staging_main.py`, `api/hosted_bootstrap.py`
+(`build_from_environment(*, start_workers: bool = True)`), `docker/api.Dockerfile`, `deploy/azure/compose.yaml`,
+`deploy/azure/staging.compose.yaml`, `deploy/azure/Caddyfile`, `api/tests/test_staging_activation.py`.
+
+#### Activation contract
+
+The normal image retains `HOSTED_ACTIVATION_ENABLED = False` and cannot be opened by environment settings. The
+distinct staging image carries a code-reviewed, release-specific staging marker that is absent from normal builds;
+a startup flag must name the **same** release marker, and unknown or empty values refuse startup. The marker is a
+deployment identity, not a secret or an authentication bypass.
+
+Before the API socket is bound, the staging image checks all of the following and fails startup on any deviation:
 
 | Boundary | Required staging value or verification |
 |---|---|
@@ -579,8 +629,8 @@ Before binding the API socket, that image must check all of the following and fa
 | Execution | Explicit finite registration and agent budgets, one bounded worker pool, FakeLLM only, no external LLM key, `WHATSAPP_DRY_RUN=1`, manual outbound, simulation/assisted/media/live market disabled. |
 | Deployment | Verified managed-disk daemon gate and sentinel, pinned images, exact network topology, trusted TLS, UTC sync, restorable paired backup and bounded shutdown. |
 
-The separate activation patch must include at least this negative test matrix. Assert **startup refusal**, not
-just a warning, for rows 1-10; assert the runtime policy in rows 11-13:
+The activation patch is covered by this negative test matrix. The suite asserts **startup refusal**, not just a
+warning, for rows 1-10; rows 11-13 are the runtime policy asserted by the accepted hosted suites:
 
 | # | Negative or boundary case | Expected result |
 |---:|---|---|
@@ -597,6 +647,7 @@ just a warning, for rows 1-10; assert the runtime policy in rows 11-13:
 | 11 | Trial workspace requests outbound action | Deny; no link or delivery. |
 | 12 | Stale approval revision, absent permission, or member delivery attempt | Deny without side effect. |
 | 13 | Process death during a durable job, then restart | Lease/fencing recovery; no duplicate admitted job or unsafe effect. |
+| 14 | Proxy allowlist empty/malformed, wider than `/32`, wildcard, duplicated or containing the operator address; spoofed forwarding header | Preflight and API startup refuse; Caddy config fails or answers 403; the direct peer address is the only match. |
 
 #### Staging rollback contract
 
@@ -614,3 +665,63 @@ just a warning, for rows 1-10; assert the runtime policy in rows 11-13:
    verification before any API restart. Record which admitted jobs are pending, cancelled or fenced.
 5. Verify Docker/systemd disk guard, shutdown and resource cleanup. Reopening ingress is a separate release
    decision after genuine browser acceptance; a rollback does not silently reactivate staging.
+
+### Team tester access (5.12)
+
+Caddy admits the direct peer only, and only when its address is either the operator `/32` or an entry in the
+bounded tester allowlist. Nothing else changes: SSH stays operator-only, application login, workspace isolation,
+Origin/CSRF checks, quotas and the route allowlist all still apply to an admitted tester. A tester reaches the same
+login page as the operator and needs their own fictional staging account; proxy admission is not authentication.
+
+- `UDYOG_OPERATOR_CIDR` — exactly one public `/32`. Retained unchanged.
+- `UDYOG_TESTER_CIDRS` — `0..20` public `/32` hosts, space- or comma-separated, present but empty for operator-only.
+  `api.staging_activation.ingress_allowlist` refuses a missing value, a range (`/0`, `/8`, `/16`, `/24`), a
+  wildcard, IPv6, a loopback/private/link-local/CGNAT address, a duplicate, or the operator address repeated in the
+  list. The same validation runs at API startup, so an unsafe list fails closed.
+
+Grant access (all commands as the operator on the VM, from `/opt/udyogsaathi/release`). Collect each tester's
+current public IPv4 address, confirm with the person that it is stable for the test session, and edit the root-only
+file with `sudoedit /etc/udyog/compose.env`:
+
+```bash
+# /etc/udyog/compose.env (root-owned 0600) — restart is not needed for a value-only change
+UDYOG_OPERATOR_CIDR=<operator-public-IPv4>/32
+UDYOG_TESTER_CIDRS='<tester-1-public-IPv4>/32 <tester-2-public-IPv4>/32'
+```
+
+Then re-run the preflight and recreate only the proxy and API containers from the **same** images; no image is
+rebuilt and PostgreSQL/PgBouncer/web are untouched:
+
+```bash
+cd /opt/udyogsaathi/release
+dc=(sudo docker compose --env-file /etc/udyog/compose.env \
+  -f deploy/azure/compose.yaml -f deploy/azure/staging.compose.yaml)
+"${dc[@]}" run --rm --no-deps api python -m api.staging_activation --check-ingress || exit 1
+"${dc[@]}" up -d --no-build proxy api
+"${dc[@]}" ps
+curl -fsS -o /dev/null -w '%{http_code}\n' "https://$UDYOG_HOSTNAME/api/health"   # from the operator's address
+```
+
+Revoke one tester by deleting that address from `UDYOG_TESTER_CIDRS` and repeating the three commands. Revoke
+everyone with `UDYOG_TESTER_CIDRS=''`; the proxy then admits only the operator. Treat the file as an access boundary:
+never commit it, never paste real addresses into chat or logs, and remove a tester's address when the test session
+ends. A tester's ISP may change their address mid-session; the failure mode is a 403 from Caddy, never wider access.
+
+### Remaining deployment gates (5.12)
+
+1. **Credit and continuity.** Confirm remaining Azure for Students credit, both P6 billing lines and the full
+   duration estimate (section "Budget and sizing gate"). Spending limit stays **On**.
+2. **Release record.** Build the staging API target and the hosted web image from a clean, commit-pinned context;
+   record the full Git SHA, tar SHA-256 hashes and loaded image IDs. `UDYOG_STAGING_RELEASE` must equal the marker.
+3. **Host guards.** Install and restart-verify the `docker.service` drop-in and sentinel; produce actual reboot /
+   auto-restart evidence on this VM.
+4. **Database.** PostgreSQL init, three roles, SCRAM userlist **before** PgBouncer, then control v3 and workspace v2
+   migrations plus `check-privileges` and restricted `verify_authorization`.
+5. **Backup proof.** Paired globals/database backup, fresh-cluster recovery and an encrypted off-VM copy, all
+   checksummed, before 80/443 opens.
+6. **Ingress proof.** Trusted ACME certificate, exact DNS name, NSG 80/443 only, SSH operator-only, Caddy 403 for a
+   non-approved peer, and no internal port published.
+7. **Acceptance.** The section 7 hosted acceptance table in `docs/deploy/STAGING_5_11_5_12.md` on the real VM, then
+   granted/revoked tester access evidence.
+8. **UI.** The hosted voice/market-unavailable notice and the 5.12 UI/UX redesign are **out of scope** for this
+   checkpoint and are the next milestone.

@@ -25,6 +25,10 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       UDYOG_HOSTNAME: "${UDYOG_HOSTNAME:?set the Azure public-IP DNS hostname}"
+      UDYOG_OPERATOR_CIDR: "${UDYOG_OPERATOR_CIDR:?set only the operator CIDR}"
+      # Approved testers: space- or comma-separated public /32 hosts. Set it to an empty value for operator-only.
+      # Changing it recreates only this proxy container; no API or web image is rebuilt.
+      UDYOG_TESTER_CIDRS: "${UDYOG_TESTER_CIDRS?set the tester allowlist (empty for operator-only)}"
     ports:
       - "80:80"
       - "443:443"
@@ -63,12 +67,17 @@ services:
 
   api:
     <<: *app-hardening
+    container_name: udyogsaathi-azure-api  # Docker Compose cannot scale a service with container_name.
     image: "${UDYOG_API_IMAGE:?set a verified API image reference}"
     env_file:
       - path: "${UDYOG_API_ENV_FILE:?set the root-protected API env-file path}"
         required: true
     environment:
       STORAGE_MODE: hosted
+      UDYOG_HOSTNAME: "${UDYOG_HOSTNAME:?set the Azure public-IP DNS hostname}"
+      UDYOG_OPERATOR_CIDR: "${UDYOG_OPERATOR_CIDR:?set only the operator CIDR}"
+      # The API re-validates the same allowlist at startup, so an unsafe list fails closed before it can serve.
+      UDYOG_TESTER_CIDRS: "${UDYOG_TESTER_CIDRS?set the tester allowlist (empty for operator-only)}"
       USE_FAKE_LLM: "1"
       WHATSAPP_DRY_RUN: "1"
       WHATSAPP_OUTBOUND_MODE: manual
