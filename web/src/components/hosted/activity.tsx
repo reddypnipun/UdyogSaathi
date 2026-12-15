@@ -22,6 +22,7 @@ import type { Job, JobState } from "@/lib/hosted/types";
 import type { AgentRun, AgentStep } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AgentComposer } from "./composer";
+import { ImportMessage } from "./import-message";
 import { errorText, scoped } from "./shared";
 
 const TONE_BADGE: Record<StatusTone, string> = {
@@ -50,7 +51,7 @@ function JobStateIcon({ state }: { state: JobState }) {
   return <AlertTriangle aria-hidden />;
 }
 
-export function Activity({ userId, workspaceId, voiceEnabled = false }: { userId: string; workspaceId: string; voiceEnabled?: boolean }) {
+export function Activity({ userId, workspaceId, voiceEnabled = false, canImport = false }: { userId: string; workspaceId: string; voiceEnabled?: boolean; canImport?: boolean }) {
   const [text, setText] = useState("");
   const [submission, setSubmission] = useState<{ text: string | null; key: string } | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -247,8 +248,8 @@ export function Activity({ userId, workspaceId, voiceEnabled = false }: { userId
   };
 
   const transcribeVoice = async (file: File) => {
-    if (file.size > 2 * 1024 * 1024) {
-      setError("Voice note is too large. Choose an audio file under 2 MB.");
+    if (file.size > 16 * 1024 * 1024) {
+      setError("Voice note is too large. Choose an audio file under 16 MB.");
       return;
     }
     const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
@@ -329,6 +330,8 @@ export function Activity({ userId, workspaceId, voiceEnabled = false }: { userId
           </p>
         )}
       </section>
+
+      {canImport && <ImportMessage voiceEnabled={voiceEnabled} onDone={() => void refreshRuns().catch((e) => setError(errorText(e)))} />}
 
       {error && (
         <p role="alert" className="h-alert">

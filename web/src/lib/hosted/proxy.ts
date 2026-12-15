@@ -34,7 +34,7 @@ export async function proxyHosted(request: Request, segments: string[], internal
   const client = trustedClientAddress(request.headers, options.trustEdgeForwardedFor === true);
   if (client !== null) headers.set("x-forwarded-for", client); // exactly one validated value, never the browser's list
   const bodyLimit = request.method === "POST" && segments.join("/") === "hosted/voice/transcribe"
-    ? 2 * 1024 * 1024 : BODY_LIMIT;
+    ? 16 * 1024 * 1024 : BODY_LIMIT;
   let body: ArrayBuffer | undefined;
   if (!["GET", "HEAD"].includes(request.method)) {
     if (Number(request.headers.get("content-length") ?? 0) > bodyLimit)

@@ -140,6 +140,27 @@ def test_e6_local_mode_still_runs_the_market_tool(monkeypatch):
     assert calls == [market_tools.DEFAULT_SYMBOL] and res.ok is False and "unavailable" in res.error
 
 
+def test_hosted_market_tool_uses_bounded_shared_benchmark(monkeypatch):
+    from api import hosted_provider_routes as providers
+    monkeypatch.setenv("COMMODITY_PRICE_API_KEY", "inert-test-key")
+    calls = []
+    monkeypatch.setattr(providers, "_market_benchmark", lambda: (calls.append(True) or {
+        "symbol": "HRC-STEEL", "rate": "100", "unit": "t", "currency": "USD",
+        "as_of": "2026-12-15T00:00:00Z", "source": "CommodityPriceAPI", "rs_per_kg": "10", "note": "benchmark"}))
+    reg = hx.hosted_registry(build_registry())
+    assert "market_price" in {tool["name"] for tool in reg.claude_tools(["market_price"])}
+    s = InMemoryStore()
+    ctx = ToolContext("run_x", None, s, FakeLLM([]), s.settings(), set())
+    assert reg.run("market_price", {}, ctx).data["symbol"] == "HRC-STEEL"
+    assert reg.run("market_price", {"symbol": "OTHER"}, ctx).ok is False
+    assert calls == [True]
+    llm = FakeLLM([{"tool": "market_price", "input": {}}, {"text": "Benchmark checked."}])
+    run = run_agent(AgentEvent(id="market-event", kind=EventKind.owner_message, text="Check steel market",
+                               created_at=datetime(2026, 12, 15)), s, llm, reg)
+    assert run.status == "done" and "market_price" in llm.calls[0]["tools"]
+    assert len(calls) == 2
+
+
 # ================================================================ Z: atomic authorization (offline guards)
 def test_z1_function_bodies_are_static_schema_qualified_and_return_no_control_data():
     for name, (args, returns, body) in az.FUNCTIONS.items():

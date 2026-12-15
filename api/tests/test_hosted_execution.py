@@ -176,6 +176,21 @@ def test_a_job_runs_the_real_agent_with_the_workspace_identity_and_settles(env):
     assert run.status in ("done", "waiting_approval") and run.final_text
 
 
+def test_imported_voice_transcript_keeps_sender_and_spoken_channel(env):
+    d = env
+    party = d.add_party()
+    job, created = d.repo.admit(workspace_id="wsA", workspace_kind="business", user_id=OWNER_ID,
+                                idempotency_key="voice-import-001", text_="MS angle 12 mm, ninety rupees",
+                                party_id=party.id, channel="manual_voice")
+    assert created and job["kind"] == "inbound_message"
+    assert d.exe.run_once() == "succeeded"
+    with d.store._read() as conn:
+        raw = conn.execute(select(metadata.tables["raw_inputs"])).one()
+    assert raw.party_id == party.id and raw.channel == "manual_voice"
+    assert raw.text == "MS angle 12 mm, ninety rupees"
+    assert budget(d)["used"] == 1
+
+
 def test_a_workspace_without_a_business_name_fails_closed_before_any_effect(tmp_path):
     d = Desk(tmp_path, unit_name=None)
     try:

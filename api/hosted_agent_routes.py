@@ -22,10 +22,11 @@ from api import hosted_execution as hx, workspace_context as wc
 from api.auth import SessionAuth
 from api.auth_routes import _json_body
 from api.consequential import ConsequentialRefused, clock_of, owner_fence
+from shared.models import PartyType
 
 log = logging.getLogger(__name__)
 router = APIRouter()
-JOB_BODY_LIMIT = 4096
+JOB_BODY_LIMIT = 8192
 _STATUS = {hx.QuotaExhausted: 429, hx.QueueFull: 429, hx.IdempotencyConflict: 409, hx.JobNotFound: 404,
            hx.InvalidJob: 422, hx.ExecutionUnavailable: 503}
 
@@ -69,6 +70,35 @@ async def submit(request: Request):
             out = repo.admit(workspace_id=scope.workspace_id, workspace_kind=scope.kind,
                              user_id=scope.principal.user_id, idempotency_key=data["idempotency_key"],
                              text_=data["text"], conn=fence.conn)
+            fence.conn.commit()
+            return out
+
+    job, created = await run_in_threadpool(wc.bind_to_current_context(_run), request, admit)
+    return JSONResponse({**job, "created": created}, status_code=201 if created else 200)
+
+
+@router.post("/hosted/agent/import")
+async def import_message(request: Request):
+    """Owner-reviewed WhatsApp text or transcript, bound to a real workspace contact before durable admission."""
+    _hosted()
+    data = await _json_body(request, JOB_BODY_LIMIT)
+    if (not isinstance(data, dict) or set(data) != {"party_id", "text", "channel", "idempotency_key"}
+            or not isinstance(data.get("party_id"), str) or not data["party_id"] or len(data["party_id"]) > 100
+            or not isinstance(data.get("text"), str) or not isinstance(data.get("idempotency_key"), str)
+            or data.get("channel") not in ("manual_text", "manual_voice")):
+        raise HTTPException(422, "import request invalid")
+
+    def admit(scope, repo, auth):
+        if scope.kind != "business":
+            raise HTTPException(403, "trial workspaces cannot import business messages")
+        with owner_fence(auth.control, scope, capability=wc.DECIDE, clock=clock_of(auth)) as fence:
+            party = scope.store.get_party(data["party_id"])
+            if (party is None or party.type not in (PartyType.supplier, PartyType.transporter, PartyType.buyer)
+                    or (scope.config.owner_phone and party.phone == scope.config.owner_phone)):
+                raise HTTPException(422, "choose a supplier, transporter or buyer contact")
+            out = repo.admit(workspace_id=scope.workspace_id, workspace_kind=scope.kind,
+                             user_id=scope.principal.user_id, idempotency_key=data["idempotency_key"],
+                             text_=data["text"], party_id=party.id, channel=data["channel"], conn=fence.conn)
             fence.conn.commit()
             return out
 

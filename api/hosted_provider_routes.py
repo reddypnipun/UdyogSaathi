@@ -19,7 +19,7 @@ _voice_total = 0
 _voice_by_user: dict[str, int] = {}
 _market_refreshes = 0
 _market_result: tuple[float, dict] | None = None
-VOICE_LIMIT = 2 * 1024 * 1024
+VOICE_LIMIT = 16 * 1024 * 1024  # the original assisted WhatsApp voice-note bound
 VOICE_MIMES = {"audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/wav", "audio/x-wav", "audio/webm"}
 
 
@@ -70,6 +70,10 @@ async def transcribe(request: Request):
             raise HTTPException(413, "voice note is too large")
     if not audio:
         raise HTTPException(422, "voice note is empty")
+    from api.assisted import audio_format
+    ext = audio_format(audio[:16])
+    if ext is None:
+        raise HTTPException(415, "unsupported audio file")
     global _voice_total
     with _lock:
         _roll_day()
@@ -78,9 +82,9 @@ async def transcribe(request: Request):
             raise HTTPException(429, "voice transcription limit reached for today")
         _voice_total += 1  # count before provider call, including failure
         _voice_by_user[user] = _voice_by_user.get(user, 0) + 1
-    from agent.stt import transcribe_bytes
+    from agent.stt import transcribe_groq
     try:
-        result = await run_in_threadpool(transcribe_bytes, bytes(audio), mime)
+        result = await run_in_threadpool(transcribe_groq, bytes(audio), f"voice.{ext}")
     except Exception as exc:  # never expose provider response or credential
         log.warning("hosted transcription failed (%s)", type(exc).__name__)
         raise HTTPException(502, "voice transcription failed") from None

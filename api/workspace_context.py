@@ -134,18 +134,16 @@ HOSTED_ACTIVATION_REQUIREMENTS = (
     "PRIVILEGE (runtime role: SELECT, INSERT and sequence USAGE only) for schemas provisioned or migrated by this "
     "code; grants changed outside those operations must be re-applied by the same migration path",    "5.8: durable agent execution (api.hosted_execution: agent_jobs with leases, fencing tokens, effects marker, "
     "restart recovery without blind replay; atomic per-workspace and global LLM-call quota with a reserve) and "
-    "single-flight cold verification. Implemented and accepted LOCALLY with FakeLLM only; no real provider call has "
-    "been made. Execution stays OFF unless AGENT_EXECUTION_ENABLED=1 and every budget is configured explicitly (no "
+    "single-flight cold verification. Execution stays OFF unless AGENT_EXECUTION_ENABLED=1 and every budget is configured explicitly (no "
     "production value is derived here); the budgets are an operator decision",
     "5.8 (deployment prerequisite): control schema version 3 (operator: auth_admin migrate upgrades 2 -> 3, then "
     "grant_control_runtime again for agent_jobs and quota_budgets); one application instance with NTP-synchronised UTC "
     "(leases and quota periods use the application clock)",
-    "5.8 (initial hosted release): hosted jobs run ONLY the reviewed tools in "
-    "api.hosted_execution.HOSTED_ALLOWED_TOOLS (fail closed: a tool registered later is neither offered nor run "
-    "until reviewed). Voice transcription and live market lookup (market_price with its FX lookup, "
-    "transcribe_voice with its media download and speech-to-text) are UNAVAILABLE in hosted execution, because the "
-    "LLM-call quota does not meter them, pending a separately approved, metered implementation; the hosted MVP has "
-    "no voice support. The /market route is not admitted in hosted mode. Local mode is unchanged",
+    "5.8 (hosted provider boundary): hosted jobs run ONLY reviewed tools. An unreviewed tool is neither offered "
+    "nor run. The configured HRC-STEEL market tool shares the hosted benchmark's one-hour cache and daily refresh "
+    "cap; voice transcription has a separate daily cap and requires review before a durable agent job. Imported "
+    "messages retain sender and spoken/written channel. Meta webhook intake and automatic Cloud API sending remain "
+    "UNAVAILABLE in hosted execution; approved business messages use owner Click-to-Chat. Local mode is unchanged",
     "5.7/5.8 (consistency guarantee, NOT full serializability): decisions and links read ONE snapshot "
     "(REPEATABLE READ, not SERIALIZABLE); a business-value "
     "change committed after that snapshot is ordered after the decision or link, and a later link re-derives "
@@ -994,6 +992,7 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("POST", rf"/hosted/approvals/{_SEG}/manual-sent", WORKSPACE_DECIDE),
     # 5.8 durable agent execution: members may run the agent (OPERATE); status reads are pure reads
     ("POST", r"/hosted/agent/jobs", WORKSPACE_OPERATE),
+    ("POST", r"/hosted/agent/import", WORKSPACE_DECIDE),
     ("GET", rf"/hosted/agent/jobs/{_SEG}", WORKSPACE_READ),
     ("POST", rf"/hosted/agent/jobs/{_SEG}/cancel", WORKSPACE_OPERATE),
     ("GET", r"/quotes", WORKSPACE_DECIDE),

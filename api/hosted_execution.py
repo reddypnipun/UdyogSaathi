@@ -63,8 +63,8 @@ log = logging.getLogger(__name__)
 CLAIM_LOCK_KEY = 0x55445953_5838  # transaction-scoped advisory lock serialising claims (released with the txn)
 JOB_ID_RE = re.compile(r"job_[0-9a-f]{24}\Z")
 IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
-TEXT_MAX = 2000
-JOB_KINDS = ("owner_message",)
+TEXT_MAX = 4096  # matches the original assisted WhatsApp text-import bound
+JOB_KINDS = ("owner_message", "inbound_message")
 
 
 # ---------------------------------------------------------------- errors
@@ -204,6 +204,8 @@ class Claim:
     token: int
     attempt: int
     reserved: int
+    party_id: str | None = None
+    channel: str | None = None
 
 
 _ID_LOCK = threading.Lock()
@@ -309,7 +311,7 @@ class JobRepository:
 
     # -- admission
     def admit(self, *, workspace_id: str, workspace_kind: str, user_id: str, idempotency_key: str,
-              text_: str, conn=None) -> tuple[dict, bool]:
+              text_: str, conn=None, party_id: str | None = None, channel: str | None = None) -> tuple[dict, bool]:
         """(job view, created). A repeat of the same key with the same request returns the same job (created=False);
         the same key with a different request is refused. Quota is reserved in the same transaction.
         conn: an open CONTROL transaction to admit in (the authorization fence's own: then the authority check, the
@@ -318,7 +320,15 @@ class JobRepository:
             raise InvalidJob("idempotency key invalid")
         if not isinstance(text_, str) or not text_.strip() or len(text_) > TEXT_MAX:
             raise InvalidJob("message invalid")
-        kind, payload = "owner_message", {"text": text_}
+        if party_id is None:
+            if channel is not None:
+                raise InvalidJob("message sender invalid")
+            kind, payload = "owner_message", {"text": text_}
+        else:
+            if not isinstance(party_id, str) or not party_id or len(party_id) > 100 \
+                    or channel not in ("manual_text", "manual_voice"):
+                raise InvalidJob("message sender invalid")
+            kind, payload = "inbound_message", {"text": text_, "party_id": party_id, "channel": channel}
         digest = _digest(kind, payload)
         if conn is not None:
             try:
@@ -437,8 +447,10 @@ class JobRepository:
                     fencing_token=cp.agent_jobs.c.fencing_token + 1, lease_owner=worker_id[:64],
                     lease_expires_at=now + timedelta(seconds=self.policy.lease_seconds), updated_at=now))
                 r = conn.execute(select(cp.agent_jobs).where(cp.agent_jobs.c.job_id == job_id)).one()
-                return Claim(r.job_id, r.workspace_id, r.initiated_by, r.kind, json.loads(r.payload)["text"],
-                             int(r.fencing_token), int(r.attempts), int(r.quota_reserved))
+                payload = json.loads(r.payload)
+                return Claim(r.job_id, r.workspace_id, r.initiated_by, r.kind, payload["text"],
+                             int(r.fencing_token), int(r.attempts), int(r.quota_reserved),
+                             payload.get("party_id"), payload.get("channel"))
             return None
 
     def _recover_expired(self, conn, now: datetime) -> int:
@@ -715,10 +727,9 @@ class MeteredLLM:
         return getattr(self._inner, name)
 
 
-# FAIL CLOSED: the ONLY tools a hosted job may see or run, each reviewed (5.8 closure). Every one is local (the
-# workspace store, engine/ maths, the owner outbox, approval requests that are never sent) or calls the LLM through
-# ctx.llm, which is MeteredLLM in hosted jobs. A tool registered later is refused in hosted execution until it is
-# reviewed and added here. Local mode is unaffected (the shared registry is never modified).
+# FAIL CLOSED: reviewed local tools use the workspace store, engine or metered LLM. The optional HRC-STEEL market
+# tool uses the hosted benchmark cache and refresh cap. A tool registered later remains refused in hosted execution;
+# the shared registry and local mode are unchanged.
 HOSTED_ALLOWED_TOOLS = frozenset({
     "extract_quote", "extract_enquiry",                      # LLM extraction via ctx.llm (metered)
     "stage_rate", "lookup_rates", "get_party_profile", "remember_note", "create_enquiry",  # workspace store
@@ -726,11 +737,10 @@ HOSTED_ALLOWED_TOOLS = frozenset({
     "notify_owner",                                          # owner outbox only
     "draft_quote", "request_rates",                          # ApprovalRequest only: never sends
 })
-# Reviewed and deliberately UNAVAILABLE (they call external services the LLM-call quota does not meter), pending a
-# separately approved, metered implementation. The message tells the model what to say to the owner.
+# Market is available only with its credential and separate refresh cap. Direct WhatsApp-media transcription remains
+# unavailable to hosted jobs; owners upload and review audio before importing its transcript.
 HOSTED_UNAVAILABLE_TOOLS = {
-    "market_price": "the live market price is not available in the hosted service yet; tell the owner to check "
-                    "their usual market source. Costing never depends on it.",
+    "market_price": "the live market benchmark is not configured. Costing never depends on it.",
     "transcribe_voice": "voice notes cannot be transcribed in the hosted service yet; ask the owner to type the "
                         "message.",
 }
@@ -744,16 +754,33 @@ class HostedToolRegistry:
 
     def __init__(self, base):
         self._base = base
-        self.specs = {n: s for n, s in base.specs.items() if n in HOSTED_ALLOWED_TOOLS}
+        self._market_enabled = bool(os.getenv("COMMODITY_PRICE_API_KEY"))
+        self._allowed = HOSTED_ALLOWED_TOOLS | ({"market_price"} if self._market_enabled else set())
+        self.specs = {n: s for n, s in base.specs.items() if n in self._allowed}
 
     def claude_tools(self, names):
-        return self._base.claude_tools([n for n in names if n in HOSTED_ALLOWED_TOOLS])
+        return self._base.claude_tools([n for n in names if n in self._allowed])
 
     def run(self, name, raw_input, ctx, prepare=None):
         from shared.models import ToolResult
-        if name not in HOSTED_ALLOWED_TOOLS:
+        if name not in self._allowed:
             log.info("hosted job: tool refused (not admitted in hosted execution)")
             return ToolResult(ok=False, error="tool unavailable: " + HOSTED_UNAVAILABLE_TOOLS.get(name, _UNREVIEWED))
+        if name == "market_price":
+            # Share the frontend's one-hour cache and global refresh cap; never run an unmetered arbitrary symbol.
+            try:
+                args = self._base.specs[name].input_model.model_validate(raw_input)
+                if prepare is not None:
+                    args = prepare(name, args, ctx)
+                    if isinstance(args, ToolResult):
+                        return args
+                if args.symbol not in (None, "HRC-STEEL"):
+                    return ToolResult(ok=False, error="hosted market lookup supports HRC-STEEL only")
+                from api.hosted_provider_routes import _market_benchmark
+                return ToolResult(ok=True, data=_market_benchmark())
+            except Exception as exc:
+                log.warning("hosted market tool unavailable (%s)", type(exc).__name__)
+                return ToolResult(ok=False, error="market benchmark is temporarily unavailable")
         return self._base.run(name, raw_input, ctx, prepare)
 
 
@@ -845,7 +872,7 @@ class HostedExecution:
     def _execute(self, claim: Claim) -> str:
         from agent.business_identity import BusinessIdentity, BusinessIdentityUnavailable, run_with_business_identity
         from agent.loop import run_agent
-        from shared.models import AgentEvent, EventKind
+        from shared.models import AgentEvent, EventKind, RawInput, Channel, PartyType
         lease = _Lease(self.repo, claim)
         deadline = time.monotonic() + self.repo.policy.max_run_seconds
         beat_stop = threading.Event()
@@ -884,8 +911,22 @@ class HostedExecution:
             store = FencedStore.wrap(self._stores.store_for(record), lease)
             identity = BusinessIdentity(record.schema.name, record.config.unit_name)
             llm = MeteredLLM(self._llm_factory(), claim.reserved, should_stop)
-            event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.owner_message,
-                               text=claim.text, created_at=self._clock())
+            if claim.kind == "inbound_message":
+                party = store.get_party(claim.party_id)
+                if party is None or party.type not in (PartyType.supplier, PartyType.transporter, PartyType.buyer) \
+                        or (store.settings().owner_phone and party.phone == store.settings().owner_phone):
+                    raise InvalidJob("message sender invalid")
+                received = self._clock()
+                raw = RawInput(id=store.new_id("raw"), party_id=party.id, channel=Channel(claim.channel),
+                               text=claim.text, received_at=received)
+                store.save_raw_input(raw)
+                event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.inbound_message,
+                                   party_id=party.id, raw_input_id=raw.id, text=claim.text, created_at=received)
+            elif claim.kind == "owner_message":
+                event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.owner_message,
+                                   text=claim.text, created_at=self._clock())
+            else:
+                raise InvalidJob("message kind invalid")
             run = run_with_business_identity(identity, run_agent, event, store, llm,
                                              hosted_registry(self._registry_factory()))
         except BusinessIdentityUnavailable:

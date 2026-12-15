@@ -1546,6 +1546,7 @@ AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ f
     ("POST", "/hosted/agent/jobs"): "operate", ("GET", "/hosted/agent/jobs/{job_id}"): "read",
     ("POST", "/hosted/agent/jobs/{job_id}/cancel"): "operate",
 }
+AUDITED_DECIDE.add(("POST", "/hosted/agent/import"))
 AUDITED_PROVIDERS = {("GET", "/hosted/provider-capabilities"): "read",
                      ("POST", "/hosted/voice/transcribe"): "operate",
                      ("GET", "/hosted/market"): "read"}
@@ -1574,16 +1575,18 @@ def test_hosted_voice_requires_workspace_and_returns_reviewable_transcript(hoste
     monkeypatch.setenv("STT_API_KEY", "inert-test-key")
     monkeypatch.setattr(providers, "_day", "")
     calls = []
-    monkeypatch.setattr(stt, "transcribe_bytes", lambda audio, mime: (calls.append((audio, mime)) or
+    monkeypatch.setattr(stt, "transcribe_groq", lambda audio, filename: (calls.append((audio, filename)) or
                          {"transcript": "MS angle rate ninety", "language": "hi"}))
     headers = {**A, "content-type": "audio/ogg"}
-    assert hosted.client.post("/hosted/voice/transcribe", headers={"content-type": "audio/ogg"}, content=b"voice").status_code == 403
-    assert hosted.client.post("/hosted/voice/transcribe", headers=headers, content=b"voice").json() == {
+    audio = b"OggS" + b"voice"
+    assert hosted.client.post("/hosted/voice/transcribe", headers={"content-type": "audio/ogg"}, content=audio).status_code == 403
+    assert hosted.client.post("/hosted/voice/transcribe", headers=headers, content=audio).json() == {
         "transcript": "MS angle rate ninety", "language": "hi", "source": "owner_uploaded_voice", "review_required": True}
-    assert calls == [(b"voice", "audio/ogg")]
+    assert calls == [(audio, "voice.ogg")]
+    assert hosted.client.post("/hosted/voice/transcribe", headers=headers, content=b"not audio").status_code == 415
     assert hosted.client.post("/hosted/voice/transcribe", headers={**A, "content-type": "text/plain"}, content=b"x").status_code == 415
     assert hosted.client.post("/hosted/voice/transcribe", headers=headers, content=b"x" * (providers.VOICE_LIMIT + 1)).status_code == 413
-    assert calls == [(b"voice", "audio/ogg")]
+    assert calls == [(audio, "voice.ogg")]
 
 
 def test_hosted_market_is_one_cached_benchmark_and_requires_workspace(hosted, monkeypatch):
