@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Calculator,
   ClipboardCheck,
+  Settings as SettingsIcon,
   LogOut,
   Sparkles,
   BookOpen,
@@ -20,6 +21,8 @@ import { Contacts } from "./contacts";
 import { EnquiriesScreen } from "./enquiries-screen";
 import { BrandLockup } from "./logo";
 import { RatesScreen } from "./rates-screen";
+import { SettingsScreen } from "./settings-screen";
+import { HostedAvailabilityNotice } from "./availability";
 import { errorText } from "./shared";
 
 const NAV: Record<Tab, { label: string; mobileLabel: string; icon: typeof Sparkles }> = {
@@ -28,6 +31,7 @@ const NAV: Record<Tab, { label: string; mobileLabel: string; icon: typeof Sparkl
   enquiries: { label: "Enquiries", mobileLabel: "Costing", icon: Calculator },
   contacts: { label: "Contacts", mobileLabel: "Contacts", icon: Users },
   approvals: { label: "Approvals", mobileLabel: "Approvals", icon: ClipboardCheck },
+  settings: { label: "Settings", mobileLabel: "Settings", icon: SettingsIcon },
 };
 
 export function HostedDashboard() {
@@ -240,6 +244,7 @@ export function HostedDashboard() {
 
         <main className="mx-auto w-full max-w-6xl flex-1 p-4 pb-28 sm:p-6 sm:pb-8 lg:p-8" aria-label={NAV[tab].label}>
           <div className="space-y-4">
+            {providers && !providers.voice_transcription && !providers.market_benchmark && <HostedAvailabilityNotice />}
             {error && (
               <p role="alert" className="h-alert flex flex-wrap items-center gap-2">
                 <TriangleAlert className="size-4 shrink-0" aria-hidden />
@@ -267,13 +272,14 @@ export function HostedDashboard() {
             )}
             {active && !switching && (
               <div key={`${active.workspace_id}:${client.epoch}`} className="h-rise">
-                {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} voiceEnabled={providers?.voice_transcription === true} canImport={active.role === "owner"} />}
+                {tab === "activity" && <Activity userId={session.user.user_id} workspaceId={active.workspace_id} voiceEnabled={providers?.voice_transcription === true} canImport={active.role === "owner"} isOwner={active.role === "owner"} />}
                 {tab === "rates" && <RatesScreen marketEnabled={providers?.market_benchmark === true} isOwner={active.role === "owner"} />}
                 {tab === "enquiries" && <EnquiriesScreen isOwner={active.role === "owner"} />}
                 {tab === "contacts" && active.role === "owner" && <Contacts trial={active.kind === "trial"} />}
                 {tab === "approvals" && active.role === "owner" && (
                   <Approvals member={active} onContacts={() => selectTab("contacts")} />
                 )}
+                {tab === "settings" && active.role === "owner" && <SettingsScreen />}
               </div>
             )}
             <p className={cn("h-help md:sr-only", active?.kind !== "trial" && "md:sr-only")}>

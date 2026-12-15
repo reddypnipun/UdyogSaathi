@@ -17,6 +17,9 @@ from shared.models import Enquiry, FreightRate, MemoryNote, Missing, QuoteDraft,
 
 class StageRateIn(BaseModel):
     draft: QuoteDraft = Field(description="the QuoteDraft returned by extract_quote, unchanged")
+    party_id: Optional[str] = Field(default=None, description="the supplier/transporter in the party book when the "
+        "message has no sender (an owner instruction quoting a rate): pass the id found via get_party_profile. "
+        "Leave null for imports, where the sender is the event's party. Never invent an id.")
 
 
 class LookupIn(BaseModel):
@@ -45,7 +48,16 @@ class CreateEnquiryIn(BaseModel):
 
 def stage_rate(args: StageRateIn, ctx: ToolContext) -> ToolResult:
     from engine import normalise
-    party = ctx.store.get_party(ctx.event.party_id)
+    party = ctx.store.get_party(ctx.event.party_id) if ctx.event.party_id else None
+    if party is None and args.party_id:
+        candidate = ctx.store.get_party(args.party_id)
+        if candidate is not None and candidate.type.value in ("supplier", "transporter"):
+            party = candidate
+    if party is None:
+        # No sender on this message (owner instruction) and no party named: never guess whose rate this is.
+        return ToolResult(ok=False, error="missing: party (this message has no sender; pass party_id of the "
+                                           "supplier/transporter in the party book)",
+                          ask_owner="Whose rate is this? Name the supplier/transporter as recorded in contacts.")
     out = normalise(args.draft, ctx.event.created_at.date(), party)
     if isinstance(out, Missing):
         return ToolResult(ok=False, error="missing: " + ", ".join(out.missing),

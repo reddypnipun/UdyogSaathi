@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { hostedClient as client } from "@/lib/hosted/runtime";
 import type { Job } from "@/lib/hosted/types";
 import type { Party } from "@/lib/types";
@@ -7,7 +7,10 @@ import { errorText, scoped } from "./shared";
 
 const AUDIO: Record<string, string> = { ogg: "audio/ogg", opus: "audio/opus", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", webm: "audio/webm" };
 
-export function ImportMessage({ voiceEnabled, onDone }: { voiceEnabled: boolean; onDone: () => void }) {
+const IMPORT_SLOT = (userId: string, workspaceId: string) =>
+  `udyog:hosted-import:v1:${encodeURIComponent(userId)}:${encodeURIComponent(workspaceId)}`;
+
+export function ImportMessage({ userId, workspaceId, voiceEnabled, onDone }: { userId: string; workspaceId: string; voiceEnabled: boolean; onDone: () => void }) {
   const [parties, setParties] = useState<Party[]>([]);
   const [partyId, setPartyId] = useState("");
   const [text, setText] = useState("");
@@ -17,12 +20,29 @@ export function ImportMessage({ voiceEnabled, onDone }: { voiceEnabled: boolean;
   const [pending, setPending] = useState<{ partyId: string; text: string; channel: "manual_text" | "manual_voice"; key: string } | null>(null);
   const [job, setJob] = useState<Job | null>(null);
 
+  const restored = useRef(false);
   useEffect(() => {
+    if (restored.current) return;
+    restored.current = true;
+    const timer = setTimeout(() => {
+    try {
+      const raw = window.sessionStorage.getItem(IMPORT_SLOT(userId, workspaceId));
+      if (raw) {
+        const saved = JSON.parse(raw) as { key?: string; partyId?: string; channel?: "manual_text" | "manual_voice" };
+        if (saved.key && /^[A-Za-z0-9_-]{8,64}$/.test(saved.key)) {
+          setPending({ partyId: saved.partyId ?? "", text: "", channel: saved.channel === "manual_voice" ? "manual_voice" : "manual_text", key: saved.key });
+          if (saved.partyId) setPartyId(saved.partyId);
+          setError("A previous import may have been admitted. Re-enter its exact original text, then retry — the same submission key is kept. Nothing was resubmitted automatically.");
+        }
+      }
+    } catch { /* storage unavailable: import proceeds without reload recovery */ }
+    }, 0);
     const epoch = client.epoch;
     void scoped<Party[]>("GET", "/parties")
       .then((rows) => { if (client.isCurrent(epoch)) setParties(rows.filter((p) => p.type !== "owner")); })
       .catch((e) => { if (client.isCurrent(epoch)) setError(errorText(e)); });
-  }, []);
+    return () => clearTimeout(timer);
+  }, [userId, workspaceId]);
 
   const transcribe = async (file: File) => {
     if (file.size > 16 * 1024 * 1024) { setError("Voice note must be under 16 MB."); return; }
@@ -43,11 +63,12 @@ export function ImportMessage({ voiceEnabled, onDone }: { voiceEnabled: boolean;
   const submit = async () => {
     const trimmed = text.trim();
     if (!partyId || !trimmed || busy || job) return;
-    if (pending && (pending.partyId !== partyId || pending.text !== trimmed || pending.channel !== channel)) {
+    if (pending && pending.text && (pending.partyId !== partyId || pending.text !== trimmed || pending.channel !== channel)) {
       setError("An earlier import may have been admitted. Restore the same sender and text before retrying."); return;
     }
-    const request = pending ?? { partyId, text: trimmed, channel, key: crypto.randomUUID() };
+    const request = pending && pending.text ? pending : { ...pending, partyId, text: trimmed, channel, key: pending?.key ?? crypto.randomUUID() };
     setPending(request); setBusy(true); setError("");
+    try { window.sessionStorage.setItem(IMPORT_SLOT(userId, workspaceId), JSON.stringify({ key: request.key, partyId, channel })); } catch { /* see restore note */ }
     try {
       const result = await scoped<Job>("POST", "/hosted/agent/import", {
         party_id: request.partyId, text: request.text, channel: request.channel, idempotency_key: request.key,
@@ -82,7 +103,7 @@ export function ImportMessage({ voiceEnabled, onDone }: { voiceEnabled: boolean;
     <div className="flex flex-wrap gap-2">
       <button className="h-btn h-btn-primary" type="button" disabled={!partyId || !text.trim() || busy || Boolean(job)} onClick={() => void submit()}>{busy ? "Processing…" : pending ? "Retry same import" : "Process reviewed message"}</button>
       {job && <button className="h-btn h-btn-secondary" type="button" onClick={() => void refresh()}>Check status</button>}
-      {job && <button className="h-btn h-btn-secondary" type="button" onClick={() => { setJob(null); setPending(null); setText(""); setChannel("manual_text"); setError(""); }}>New import</button>}
+      {job && <button className="h-btn h-btn-secondary" type="button" onClick={() => { setJob(null); setPending(null); setText(""); setChannel("manual_text"); setError(""); try { window.sessionStorage.removeItem(IMPORT_SLOT(userId, workspaceId)); } catch { /* noop */ } }}>New import</button>}
     </div>
     {job && <p role="status" className="h-help">Import {job.state}. {job.result_run_id ? "Its agent run is in the activity list." : "Check status to see the result."}</p>}
     {error && <p role="alert" className="h-alert">{error}</p>}

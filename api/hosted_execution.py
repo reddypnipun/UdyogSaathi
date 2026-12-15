@@ -206,6 +206,7 @@ class Claim:
     reserved: int
     party_id: str | None = None
     channel: str | None = None
+    enquiry: dict | None = None
 
 
 _ID_LOCK = threading.Lock()
@@ -311,7 +312,8 @@ class JobRepository:
 
     # -- admission
     def admit(self, *, workspace_id: str, workspace_kind: str, user_id: str, idempotency_key: str,
-              text_: str, conn=None, party_id: str | None = None, channel: str | None = None) -> tuple[dict, bool]:
+              text_: str, conn=None, party_id: str | None = None, channel: str | None = None,
+              enquiry: dict | None = None) -> tuple[dict, bool]:
         """(job view, created). A repeat of the same key with the same request returns the same job (created=False);
         the same key with a different request is refused. Quota is reserved in the same transaction.
         conn: an open CONTROL transaction to admit in (the authorization fence's own: then the authority check, the
@@ -320,7 +322,11 @@ class JobRepository:
             raise InvalidJob("idempotency key invalid")
         if not isinstance(text_, str) or not text_.strip() or len(text_) > TEXT_MAX:
             raise InvalidJob("message invalid")
-        if party_id is None:
+        if enquiry is not None:
+            if party_id is not None or channel is not None or not isinstance(enquiry, dict) or not enquiry:
+                raise InvalidJob("enquiry job invalid")
+            kind, payload = "enquiry_created", {"text": text_, "enquiry": enquiry}
+        elif party_id is None:
             if channel is not None:
                 raise InvalidJob("message sender invalid")
             kind, payload = "owner_message", {"text": text_}
@@ -450,7 +456,7 @@ class JobRepository:
                 payload = json.loads(r.payload)
                 return Claim(r.job_id, r.workspace_id, r.initiated_by, r.kind, payload["text"],
                              int(r.fencing_token), int(r.attempts), int(r.quota_reserved),
-                             payload.get("party_id"), payload.get("channel"))
+                             payload.get("party_id"), payload.get("channel"), payload.get("enquiry"))
             return None
 
     def _recover_expired(self, conn, now: datetime) -> int:
@@ -910,6 +916,11 @@ class HostedExecution:
                 return self.repo.release(claim, units=0, reason="workspace_unavailable") or "lost"
             store = FencedStore.wrap(self._stores.store_for(record), lease)
             identity = BusinessIdentity(record.schema.name, record.config.unit_name)
+            # Refuse before ANY write (RawInput/enquiry rows below are fenced writes): same usability rule
+            # run_with_business_identity applies, checked up front so a nameless workspace fails with no effects.
+            from agent import business_identity as _bi
+            if _bi._checked(identity.unit_name)[1] or not _bi._workspace_ok(identity.workspace):
+                raise BusinessIdentityUnavailable("this workspace has no usable business name; the run was not started")
             llm = MeteredLLM(self._llm_factory(), claim.reserved, should_stop)
             if claim.kind == "inbound_message":
                 party = store.get_party(claim.party_id)
@@ -923,8 +934,22 @@ class HostedExecution:
                 event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.inbound_message,
                                    party_id=party.id, raw_input_id=raw.id, text=claim.text, created_at=received)
             elif claim.kind == "owner_message":
+                # Same provenance as baseline POST /owner/instruction: the instruction is stored unchanged as a
+                # dashboard-channel RawInput first, so writtenness (is_written) and the audit trail match local.
+                received = self._clock()
+                raw = RawInput(id=store.new_id("raw"), party_id=None, channel=Channel.dashboard,
+                               text=claim.text, received_at=received)
+                store.save_raw_input(raw)
                 event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.owner_message,
-                                   text=claim.text, created_at=self._clock())
+                                   raw_input_id=raw.id, text=claim.text, created_at=received)
+            elif claim.kind == "enquiry_created":
+                from shared.models import Enquiry
+                if not claim.enquiry:
+                    raise InvalidJob("enquiry payload missing")
+                enquiry = Enquiry(created_at=self._clock(), **claim.enquiry)
+                store.add_enquiry(enquiry)
+                event = AgentEvent(id=f"evt_{claim.job_id}_{claim.attempt}", kind=EventKind.enquiry_created,
+                                   enquiry_id=enquiry.id, created_at=enquiry.created_at)
             else:
                 raise InvalidJob("message kind invalid")
             run = run_with_business_identity(identity, run_agent, event, store, llm,
@@ -951,6 +976,10 @@ class HostedExecution:
             return self.repo.release(claim, units=units, reason="shutdown") or "lost"
         if reason in ("deadline", "unit_cap"):
             return self._finish(claim, "failed", units, run.id, reason)
+        if run.status in ("error", "budget_exceeded"):
+            # The run itself failed (provider error after retries, or the loop's step/token budget): the job must
+            # not report success. The sanitized reason is the run status; detail stays in the run's stored steps.
+            return self._finish(claim, "failed", units, run.id, run.status)
         return self._finish(claim, "succeeded", units, run.id, None)
 
     def _after_fence(self, claim: Claim, lease: _Lease, llm, reason: str) -> str:

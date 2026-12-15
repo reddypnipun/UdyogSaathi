@@ -26,7 +26,16 @@ def build_from_environment(*, start_workers: bool = True):
         fake = os.environ.get("USE_FAKE_LLM") == "1"
         if not fake and not (os.environ.get("GEMINI_API_KEY") or "").strip():
             raise ValueError("hosted agent credentials are required when FakeLLM is off")
-        llm_factory = (lambda: FakeLLM([{"text": "Noted."}])) if fake else (lambda: GeminiLLM(retries=False))
+        # One shared Gemini client for the process (as in local deps._real_llm): the client carries no tenant
+        # state (workspace, store and identity are bound per attempt by the worker), and HTTP retries stay ON
+        # with the SDK's bounded backoff for transient 429/5xx (agent/llm.py) — the hosted path must ride out
+        # the same provider blips local execution does. Permanent 4xx are not in the retry status list.
+        _shared = {}
+        def _factory():
+            if "client" not in _shared:
+                _shared["client"] = FakeLLM([{"text": "Noted."}]) if fake else GeminiLLM()
+            return _shared["client"]
+        llm_factory = _factory
 
     def engines():
         runtime = ws.make_runtime_engine(urls[2])

@@ -26,7 +26,6 @@ import {
   type RegistrationKind,
 } from "@/lib/hosted/onboarding";
 import type { Registration } from "@/lib/hosted/types";
-import { HostedAvailabilityNotice } from "./availability";
 import { BrandLockup } from "./logo";
 import { problemText } from "./shared";
 
@@ -467,9 +466,6 @@ export function AuthScreen({ onLogin }: { onLogin: () => void }) {
               )}
             </section>
 
-            <div className="mt-4">
-              <HostedAvailabilityNotice />
-            </div>
           </div>
         </main>
       </div>

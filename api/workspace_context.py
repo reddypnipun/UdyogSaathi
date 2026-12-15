@@ -984,6 +984,7 @@ HOSTED_ROUTES: tuple = compile_routes([
     ("GET", rf"/runs/{_SEG}/steps", WORKSPACE_READ),
     ("GET", r"/owner/outbox", WORKSPACE_DECIDE),
     ("GET", r"/settings", WORKSPACE_DECIDE),
+    ("PUT", r"/settings", WORKSPACE_DECIDE),
     ("GET", r"/alerts", WORKSPACE_READ),
     ("GET", r"/approvals", WORKSPACE_DECIDE),
     # 5.7 hosted approvals and manual delivery: owner-only (DECIDE), re-validated inside each committing transaction
@@ -995,6 +996,7 @@ HOSTED_ROUTES: tuple = compile_routes([
     # 5.8 durable agent execution: members may run the agent (OPERATE); status reads are pure reads
     ("POST", r"/hosted/agent/jobs", WORKSPACE_OPERATE),
     ("POST", r"/hosted/agent/import", WORKSPACE_DECIDE),
+    ("POST", r"/hosted/enquiries", WORKSPACE_DECIDE),
     ("GET", rf"/hosted/agent/jobs/{_SEG}", WORKSPACE_READ),
     ("POST", rf"/hosted/agent/jobs/{_SEG}/cancel", WORKSPACE_OPERATE),
     ("GET", r"/quotes", WORKSPACE_DECIDE),

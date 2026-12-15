@@ -51,7 +51,7 @@ function JobStateIcon({ state }: { state: JobState }) {
   return <AlertTriangle aria-hidden />;
 }
 
-export function Activity({ userId, workspaceId, voiceEnabled = false, canImport = false }: { userId: string; workspaceId: string; voiceEnabled?: boolean; canImport?: boolean }) {
+export function Activity({ userId, workspaceId, voiceEnabled = false, canImport = false, isOwner = false }: { userId: string; workspaceId: string; voiceEnabled?: boolean; canImport?: boolean; isOwner?: boolean }) {
   const [text, setText] = useState("");
   const [submission, setSubmission] = useState<{ text: string | null; key: string } | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -331,7 +331,8 @@ export function Activity({ userId, workspaceId, voiceEnabled = false, canImport 
         )}
       </section>
 
-      {canImport && <ImportMessage voiceEnabled={voiceEnabled} onDone={() => void refreshRuns().catch((e) => setError(errorText(e)))} />}
+      {canImport && <ImportMessage userId={userId} workspaceId={workspaceId} voiceEnabled={voiceEnabled} onDone={() => void refreshRuns().catch((e) => setError(errorText(e)))} />}
+      {isOwner && <OwnerOutbox />}
 
       {error && (
         <p role="alert" className="h-alert">
@@ -633,5 +634,42 @@ function TraceStep({ step }: { step: AgentStep }) {
         </div>
       </details>
     </li>
+  );
+}
+
+function OwnerOutbox() {
+  const [messages, setMessages] = useState<string[]>([]);
+  const [note, setNote] = useState("");
+  const load = useCallback(async () => {
+    const epoch = client.epoch;
+    try {
+      const rows = await scoped<string[]>("GET", "/owner/outbox");
+      if (client.isCurrent(epoch)) setMessages(rows);
+    } catch (e) { if (client.isCurrent(epoch)) setNote(errorText(e)); }
+  }, []);
+  useEffect(() => { const timer = setTimeout(() => { void load(); }, 0); return () => clearTimeout(timer); }, [load]);
+  return (
+    <section className="h-card space-y-3 p-4 sm:p-5" aria-labelledby="owner-outbox-title">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="h-kicker">Owner notes</p>
+          <h2 id="owner-outbox-title" className="mt-0.5 text-lg font-bold text-[var(--h-navy)]">Messages to you from the agent</h2>
+          <p className="h-help mt-1">Read-backs and notices the agent left for the owner (also saved in each run&apos;s trace).</p>
+        </div>
+        <button type="button" className="h-btn h-btn-outline h-btn-sm" onClick={() => void load()}>
+          <RefreshCw className="size-3.5" aria-hidden /> Refresh
+        </button>
+      </div>
+      {note && <p role="alert" className="h-alert">{note}</p>}
+      {messages.length === 0 ? (
+        <p className="h-card-quiet p-3 text-sm text-[var(--h-ink-soft)]">No owner notes yet.</p>
+      ) : (
+        <ul className="space-y-2">
+          {messages.map((msg, i) => (
+            <li key={i} className="h-card-quiet whitespace-pre-wrap break-words p-3 text-sm leading-relaxed">{msg}</li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

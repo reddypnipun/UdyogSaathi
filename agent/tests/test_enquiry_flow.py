@@ -136,3 +136,43 @@ def test_fill_keeps_model_values_and_needs_an_extract_in_this_run():
     assert "spec" not in out  # the draft had no spec either: nothing invented
     assert fill_enquiry_args("create_enquiry", args, []) == (args, [])  # e.g. an owner message, no extract
     assert fill_enquiry_args("cost_enquiry", {"enquiry_id": "x"}, [draft]) == ({"enquiry_id": "x"}, [])
+
+
+def test_owner_instruction_stage_rate_with_named_party_stages_for_that_supplier():
+    """Parity fix: an owner instruction quoting a supplier's rate has no sender party on the event; stage_rate
+    must file it for the party_id the model passes (found in the party book), never crash on party=None and
+    never invent a supplier."""
+    s = _seeded_store()
+    msg = "Sharma Steel ka MS angle 84 rupaye kilo, GST excluded, delivered. File it."
+    draft = QuoteDraft(party_kind="supplier", material="MS angle", rate=D("84"), unit="kg",
+                       gst_mode=GstMode.excluded, basis="delivered", valid_until=None, is_written=True)
+    extracted = lambda: next(st.payload["data"] for st in s.steps  # noqa: E731
+                             if st.type == StepType.tool_result and st.name == "extract_quote")
+    llm = LazyLLM([
+        {"tool": "extract_quote", "input": {"text": msg, "party_kind": "supplier"}},
+        {"tool": "stage_rate", "input": {"draft": extracted, "party_id": "s_sharma"}},
+        {"text": "Filed."},
+    ], extractions={"QuoteDraft": [draft]})
+    run = run_agent(AgentEvent(id="ev_owner", kind=EventKind.owner_message, text=msg, created_at=NOW),
+                    s, llm, build_registry())
+    staged = [r for r in s.rates if r.party_id == "s_sharma" and not r.confirmed_by_owner]
+    assert staged, "rate must be staged for Sharma when the owner names the party"
+    assert run.status != "error"
+
+
+def test_owner_instruction_stage_rate_without_party_refuses_cleanly():
+    s = _seeded_store()
+    msg = "MS angle 84 rupaye kilo file kar do"
+    draft = QuoteDraft(party_kind="supplier", material="MS angle", rate=D("84"), unit="kg",
+                       gst_mode=GstMode.excluded, basis="delivered", is_written=True)
+    extracted = lambda: next(st.payload["data"] for st in s.steps  # noqa: E731
+                             if st.type == StepType.tool_result and st.name == "extract_quote")
+    llm = LazyLLM([
+        {"tool": "extract_quote", "input": {"text": msg, "party_kind": "supplier"}},
+        {"tool": "stage_rate", "input": {"draft": extracted}},
+        {"text": "Could not file."},
+    ], extractions={"QuoteDraft": [draft]})
+    run = run_agent(AgentEvent(id="ev_owner2", kind=EventKind.owner_message, text=msg, created_at=NOW),
+                    s, llm, build_registry())
+    assert run.status != "error"  # a clean tool refusal, not a crash
+    assert not [r for r in s.rates if r.material == "MS angle" and r.rate_per_kg_ex_gst == D("84")]

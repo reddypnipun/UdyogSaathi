@@ -396,3 +396,32 @@ def test_job_ids_keep_admission_order_when_created_at_ties():
     ids = [hx.new_job_id() for _ in range(2000)]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
     assert all(hx.JOB_ID_RE.fullmatch(i) for i in ids)
+
+
+class BoomLLM(FakeLLM):
+    """Chat always fails the way a provider outage does (after the SDK's own retries are exhausted)."""
+
+    def chat(self, *a, **kw):
+        raise RuntimeError("provider unavailable")
+
+
+def test_llm_failure_finishes_the_job_failed_not_succeeded(env):
+    """A run that ends in error must not report job success (outcome mapping parity with local run status)."""
+    env.exe._llm_factory = lambda: BoomLLM([])  # noqa: SLF001
+    job, _ = admit(env, key="key-llmfail1", text="What is today's MS angle rate?")
+    assert env.exe.run_once() == "failed"
+    row = job_row(env, job["job_id"])
+    assert row.state == "failed" and row.error == "error" and row.result_run_id
+
+
+def test_enquiry_created_job_stores_the_enquiry(env):
+    """Direct enquiry creation: admit(kind=enquiry_created) stores the row in the worker, then runs the agent."""
+    job, created = env.repo.admit(
+        workspace_id="wsA", workspace_kind="business", user_id=OWNER_ID, idempotency_key="key-enq0001",
+        text_="200 MS brackets", enquiry={"id": "enq_hosted1", "buyer_id": None, "product": "MS brackets",
+                                          "qty": 200, "place": "Pune", "freight_payer": "seller",
+                                          "buyer_price": "126.73"})
+    assert created
+    assert env.exe.run_once() == "succeeded"
+    enquiry = env.store.get_enquiry("enq_hosted1")
+    assert enquiry is not None and enquiry.qty == 200 and enquiry.buyer_id is None

@@ -1455,7 +1455,7 @@ MUST_BE_REFUSED = {  # settlement, recovery, delivery, agent, provider or proces
     ("POST", "/approvals/{approval_id}/whatsapp-link"),   # manual -> record_delivery(refused) -> _settle_quietly
     ("POST", "/approvals/{approval_id}/manual-sent"),     # manual -> record_delivery -> _settle_quietly
     ("POST", "/rates/{rate_id}/confirm"), ("POST", "/rates/{rate_id}/reject"),  # decide_rate -> agent event
-    ("POST", "/enquiries"), ("PUT", "/settings"), ("GET", "/market"), ("GET", "/capabilities"),
+    ("GET", "/market"), ("GET", "/capabilities"),  # POST /enquiries and PUT /settings are admitted hosted (below)
     ("POST", "/simulate/message"), ("POST", "/simulate/button"), ("GET", "/simulate/outbox"),
     ("GET", "/webhook/whatsapp"), ("POST", "/webhook/whatsapp"),
 }
@@ -1547,6 +1547,8 @@ AUDITED_JOBS = {  # 5.8: durable agent jobs (OPERATE to submit or cancel; READ f
     ("POST", "/hosted/agent/jobs/{job_id}/cancel"): "operate",
 }
 AUDITED_DECIDE.add(("POST", "/hosted/agent/import"))
+AUDITED_DECIDE.add(("PUT", "/settings"))
+AUDITED_DECIDE.add(("POST", "/hosted/enquiries"))
 AUDITED_DECIDE.update({("POST", "/hosted/rates/{rate_id}/confirm"),
                        ("POST", "/hosted/rates/{rate_id}/reject")})
 AUDITED_PROVIDERS = {("GET", "/hosted/provider-capabilities"): "read",
@@ -1831,3 +1833,25 @@ def test_c11_no_test_leaves_hosted_state_behind():
     assert wc.active_runtime(main.app) is None and wc.current_scope() is None
     assert wc.execution_mode() is wc.ExecutionMode.LOCAL
     _ = contextvars  # imported for readers: the scope is a ContextVar
+
+
+def test_settings_put_is_owner_only_and_roundtrips(hosted):
+    """Parity: PUT /settings is DECIDE-admitted; the owner saves, a member is refused, GET reflects the save."""
+    before = hosted.client.get("/settings", headers=A)
+    assert before.status_code == 200
+    # price_move_threshold_pct is not a costing field, so no re-cost runs (the seeded rates are stale by now);
+    # it proves admission, owner-only authorization and the roundtrip. Costing-field recost is covered by the
+    # local settings tests (api/tests/test_api.py / smoke) with fresh rates.
+    r = hosted.client.put("/settings", headers=A, json={"price_move_threshold_pct": "0.07"})
+    assert r.status_code == 200 and r.json()["price_move_threshold_pct"] == "0.07"
+    assert hosted.client.get("/settings", headers=A).json()["price_move_threshold_pct"] == "0.07"
+    # B is wsB's owner in this fixture; demote A's principal to member to prove DECIDE refuses members.
+    orig_resolve = hosted.membership.resolve
+    def member_resolve(request):
+        ref = orig_resolve(request)
+        return member_ref(ref.workspace_id, role=wc.MEMBER) if ref else None
+    hosted.membership.resolve = member_resolve
+    assert hosted.client.put("/settings", headers=A, json={"price_move_threshold_pct": "0.09"}).status_code == 403
+    assert hosted.client.get("/settings", headers=A).status_code == 403  # DECIDE read too
+    hosted.membership.resolve = orig_resolve
+    assert hosted.client.get("/settings", headers=A).json()["price_move_threshold_pct"] == "0.07"

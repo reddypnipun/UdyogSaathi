@@ -5,7 +5,8 @@ import { SupplierComparisonList } from "@/components/procurement/supplier-compar
 import { MarketBenchmarkCard } from "@/components/procurement/market-benchmark";
 import { rateStatus } from "@/lib/procurement";
 import { hostedClient as client } from "@/lib/hosted/runtime";
-import type { MarketQuote, Party, RateRow } from "@/lib/types";
+import type { Alert, MarketQuote, Party, RateRow } from "@/lib/types";
+import { dateTimeOf } from "@/lib/format";
 import { errorText, scoped } from "./shared";
 
 function landedKey(r: RateRow): number {
@@ -39,6 +40,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
   const [error, setError] = useState("");
   const [marketQuote, setMarketQuote] = useState<MarketQuote | null>(null);
   const [marketError, setMarketError] = useState("");
+  const [alerts, setAlerts] = useState<Alert[]>([]);
   const [deciding, setDeciding] = useState<Set<string>>(new Set());
   const [decisionNote, setDecisionNote] = useState("");
 
@@ -62,6 +64,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
       scoped<Party[]>("GET", "/parties").catch(() => [] as Party[]),
     ]);
     if (!client.isCurrent(epoch)) return;
+    void scoped<Alert[]>("GET", "/alerts").then((a) => { if (client.isCurrent(epoch)) setAlerts(a); }).catch(() => {});
     setRates(rows);
     setParties(Object.fromEntries(partyRows.map((p) => [p.id, p])));
   }, []);
@@ -111,7 +114,13 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
         </p>
       </header>
 
-      {marketEnabled && <MarketBenchmarkCard quote={marketQuote} unavailableMessage={marketError} />}
+{marketEnabled && <MarketBenchmarkCard quote={marketQuote} unavailableMessage={marketError} />}
+      <AlertsList alerts={alerts} onRefresh={() => {
+        const epoch = client.epoch;
+        void scoped<Alert[]>("GET", "/alerts")
+          .then((rows) => { if (client.isCurrent(epoch)) setAlerts(rows); })
+          .catch((e) => setError(errorText(e)));
+      }} />
 
       <form
         className="h-card flex flex-wrap items-end gap-3 p-4"
@@ -185,5 +194,28 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
           onReject={isOwner ? (rate) => void decide(rate, false) : undefined} />
       )}
     </div>
+  );
+}
+
+function AlertsList({ alerts, onRefresh }: { alerts: Alert[]; onRefresh: () => void }) {
+  if (alerts.length === 0) return null;
+  return (
+    <section className="h-card space-y-2 p-4" aria-labelledby="alerts-title">
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="alerts-title" className="text-sm font-bold text-[var(--h-navy)]">Alerts</h2>
+        <button type="button" className="h-btn h-btn-ghost h-btn-sm" onClick={onRefresh}>Refresh</button>
+      </div>
+      <ul className="space-y-1.5">
+        {alerts.map((a) => (
+          <li key={a.id} className="h-card-quiet flex items-start gap-2 p-2.5 text-sm">
+            <TriangleAlert className="mt-0.5 size-4 shrink-0 text-[var(--h-warn)]" aria-hidden />
+            <span>
+              <span className="font-semibold">{a.kind === "stale_rate" ? "Stale rate" : a.kind === "price_move" ? "Price move" : a.kind}</span>{" "}
+              {a.message} <span className="h-help">· {dateTimeOf(a.created_at)}</span>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

@@ -33,7 +33,7 @@ test("usernames match the API rule after the same lowercasing", () => {
 });
 
 test("only the sections a role may open are reachable through the URL", () => {
-  assert.deepEqual(tabsFor("owner"), ["activity", "rates", "enquiries", "contacts", "approvals"]);
+  assert.deepEqual(tabsFor("owner"), ["activity", "rates", "enquiries", "contacts", "approvals", "settings"]);
   assert.deepEqual(tabsFor("member"), ["activity", "rates", "enquiries"]);
   assert.equal(tabFromSearch("", "owner"), "activity");
   assert.equal(tabFromSearch("?tab=contacts", "owner"), "contacts");

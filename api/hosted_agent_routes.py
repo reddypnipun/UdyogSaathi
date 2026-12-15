@@ -104,6 +104,47 @@ async def import_message(request: Request):
     return JSONResponse({**job, "created": created}, status_code=201 if created else 200)
 
 
+@router.post("/hosted/enquiries")
+async def create_enquiry(request: Request):
+    """Direct enquiry creation (the baseline POST /enquiries workflow, workspace-scoped): the row is stored and
+    costed by a durable enquiry_created job using the same agent + engine path as local. Owner-only (DECIDE)."""
+    _hosted()
+    data = await _json_body(request, JOB_BODY_LIMIT)
+    allowed = {"buyer_id", "product", "qty", "spec", "deadline", "place", "freight_payer",
+               "outbound_freight_per_piece", "buyer_price", "idempotency_key"}
+    if not isinstance(data, dict) or set(data) - allowed or "idempotency_key" not in data             or not {"product", "qty"} <= set(data):
+        raise HTTPException(422, "enquiry request invalid")
+    from decimal import Decimal, InvalidOperation
+    from secrets import token_hex
+    from pydantic import ValidationError
+    from shared.models import Enquiry as EnquiryModel
+    enquiry_fields = {k: v for k, v in data.items() if k != "idempotency_key"}
+    enquiry_id = f"enq_{token_hex(10)}"
+    try:
+        from datetime import datetime, timezone
+        probe = EnquiryModel(id=enquiry_id, created_at=datetime.now(timezone.utc), **enquiry_fields)
+    except (ValidationError, TypeError, ValueError, InvalidOperation):
+        raise HTTPException(422, "enquiry request invalid") from None
+
+    def admit(scope, repo, auth):
+        with owner_fence(auth.control, scope, capability=wc.DECIDE, clock=clock_of(auth)) as fence:
+            if probe.buyer_id is not None:
+                buyer = scope.store.get_party(probe.buyer_id)
+                if buyer is None or buyer.type != PartyType.buyer:
+                    raise HTTPException(422, "choose a buyer contact")
+            payload = probe.model_dump(mode="json", exclude={"created_at"})
+            out = repo.admit(workspace_id=scope.workspace_id, workspace_kind=scope.kind,
+                             user_id=scope.principal.user_id, idempotency_key=data["idempotency_key"],
+                             text_=f"{probe.qty} {probe.product}", conn=fence.conn, enquiry=payload)
+            fence.conn.commit()
+            return out
+
+    job, created = await run_in_threadpool(wc.bind_to_current_context(_run), request, admit)
+    return JSONResponse({**job, "enquiry_id": enquiry_id, "created": created},
+                        status_code=201 if created else 200)
+
+
+
 @router.get("/hosted/agent/jobs/{job_id}")
 async def status(request: Request, job_id: str):
     _hosted()

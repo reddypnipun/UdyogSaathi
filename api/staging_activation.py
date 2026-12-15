@@ -163,7 +163,7 @@ def validate_staging(env, marker: str) -> None:
     if (execution is None or not 1 <= execution.provider_budget_units <= 1000
             or not 1 <= execution.workspace_budget_units <= 100
             or not 1 <= execution.trial_budget_units <= 30
-            or not 1 <= execution.units_per_job <= 10
+            or not 1 <= execution.units_per_job <= 25
             or execution.max_concurrent != 1 or execution.max_concurrent_per_workspace != 1
             or not 1 <= execution.max_queued_per_workspace <= 10
             or execution.reserve_percent < 25 or execution.max_attempts > 2

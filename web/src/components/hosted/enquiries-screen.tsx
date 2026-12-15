@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronRight, Clock, Calculator, Loader2, RefreshCw, TriangleAlert } from "lucide-react";
 import { CostingPanel } from "@/components/procurement/costing-panel";
+import { PriceSlider } from "@/components/enquiries/price-slider";
 import { deliveryLabel } from "@/lib/delivery";
 import { dateTimeOf } from "@/lib/format";
 import { hostedClient as client } from "@/lib/hosted/runtime";
@@ -31,6 +32,15 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
   const [priceError, setPriceError] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [newBuyer, setNewBuyer] = useState("");
+  const [newProduct, setNewProduct] = useState("");
+  const [newQty, setNewQty] = useState("");
+  const [newPlace, setNewPlace] = useState("");
+  const [newFreight, setNewFreight] = useState<"seller" | "buyer">("seller");
+  const [newBuyerPrice, setNewBuyerPrice] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createNote, setCreateNote] = useState("");
+  const createKey = useRef<string | null>(null);
   const priceSeq = useRef(0);
 
   const loadList = useCallback(async () => {
@@ -115,6 +125,30 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
     return () => clearTimeout(t);
   }, [isOwner, price, selectedId]);
 
+  const createEnquiry = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (createBusy || !newProduct.trim() || !newQty.trim()) return;
+    createKey.current ??= crypto.randomUUID();
+    setCreateBusy(true); setCreateNote(""); setError("");
+    try {
+      const created = await scoped<{ enquiry_id: string }>("POST", "/hosted/enquiries", {
+        buyer_id: newBuyer || null,
+        product: newProduct.trim(),
+        qty: Number(newQty),
+        place: newPlace.trim() || null,
+        freight_payer: newFreight,
+        buyer_price: newBuyerPrice.trim() ? newBuyerPrice.trim() : null,
+        idempotency_key: createKey.current,
+      });
+      createKey.current = null;
+      setCreateNote("Enquiry created — the agent is costing it now. It appears in the list below once stored.");
+      await loadList();
+      await open(created.enquiry_id);
+    } catch (err) {
+      setCreateNote(`Could not create enquiry: ${errorText(err)} Retry reuses the same submission key.`);
+    } finally { setCreateBusy(false); }
+  };
+
   const selected = items.find((e) => e.id === selectedId) ?? null;
 
   return (
@@ -151,6 +185,53 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
           <span>{error}</span>
         </p>
+      )}
+
+{isOwner && (
+        <section className="h-card space-y-3 p-4 sm:p-5" aria-labelledby="new-enquiry-title">
+          <h2 id="new-enquiry-title" className="text-lg font-bold text-[var(--h-navy)]">New enquiry</h2>
+          <p className="h-help">Creates the enquiry in this workspace and queues the agent to cost it with the engine.</p>
+          <form onSubmit={(ev) => void createEnquiry(ev)} className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="new-buyer" className="h-label">Buyer (optional)</label>
+              <select id="new-buyer" className="h-select" value={newBuyer} onChange={(ev) => setNewBuyer(ev.target.value)}>
+                <option value="">Not known yet</option>
+                {Object.values(buyers).filter((p) => p.type === "buyer").map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="new-product" className="h-label">Product</label>
+              <input id="new-product" className="h-input" required value={newProduct} onChange={(ev) => setNewProduct(ev.target.value)} placeholder="e.g. MS brackets" />
+            </div>
+            <div>
+              <label htmlFor="new-qty" className="h-label">Quantity (pieces)</label>
+              <input id="new-qty" className="h-input" required inputMode="numeric" value={newQty} onChange={(ev) => setNewQty(ev.target.value)} placeholder="200" />
+            </div>
+            <div>
+              <label htmlFor="new-place" className="h-label">Delivery place (optional)</label>
+              <input id="new-place" className="h-input" value={newPlace} onChange={(ev) => setNewPlace(ev.target.value)} placeholder="Pune" />
+            </div>
+            <div>
+              <label htmlFor="new-freight" className="h-label">Who pays freight</label>
+              <select id="new-freight" className="h-select" value={newFreight} onChange={(ev) => setNewFreight(ev.target.value as "seller" | "buyer")}>
+                <option value="seller">We pay (seller)</option>
+                <option value="buyer">Buyer pays</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="new-price" className="h-label">Buyer&apos;s price per piece, Rs (optional)</label>
+              <input id="new-price" className="h-input" inputMode="decimal" value={newBuyerPrice} onChange={(ev) => setNewBuyerPrice(ev.target.value)} />
+            </div>
+            <div className="sm:col-span-2">
+              <button type="submit" className="h-btn h-btn-primary" disabled={createBusy} aria-busy={createBusy}>
+                {createBusy && <Loader2 className="size-4 animate-spin" aria-hidden />} Create enquiry &amp; cost it
+              </button>
+              {createNote && <p role="status" className="h-help mt-2">{createNote}</p>}
+            </div>
+          </form>
+        </section>
       )}
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,0.85fr)_minmax(0,1.45fr)]">
@@ -246,6 +327,17 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
                     Type any price per piece. The engine prices it through the API; try a price point above to fill it in.
                   </p>
                 </div>
+{(() => {
+                  const floor = result.price_points.find((p) => p.name === "floor");
+                  const stretch = result.price_points.find((p) => p.name === "stretch");
+                  const suggested = result.price_points.find((p) => p.name === "suggested");
+                  if (!floor || !stretch) return null;
+                  return (
+                    <div className="mb-3">
+                      <PriceSlider floor={floor.price} stretch={stretch.price} value={price || suggested?.price || floor.price} onChange={setPrice} />
+                    </div>
+                  );
+                })()}
                 <div className="flex flex-wrap items-end gap-2">
                   <div className="min-w-44 flex-1">
                     <label htmlFor="price-check" className="h-label">
