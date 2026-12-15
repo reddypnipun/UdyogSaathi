@@ -279,6 +279,9 @@ def _costed_result(store, enquiry_id: str):
 @app.get("/enquiries/{enquiry_id}/result")
 def enquiry_result(enquiry_id: str):
     r = _costed_result(get_store(), enquiry_id)
+    if workspace_context.is_hosted() and workspace_context.require_scope().principal.role != workspace_context.OWNER:
+        return r.model_dump(mode="json", exclude={"walk_away"}) | {
+            "price_points": [p.model_dump(mode="json") for p in r.price_points if p.name != "floor"]}
     return r.model_dump(mode="json", exclude={"walk_away"}) | {"walk_away": str(r.walk_away)}
 
 
@@ -295,11 +298,15 @@ def price_at(enquiry_id: str, p: Decimal = Query(gt=0, allow_inf_nan=False)):
 # ---------------- agent trace
 @app.get("/runs")
 def runs():
+    if workspace_context.is_hosted() and workspace_context.require_scope().principal.role != workspace_context.OWNER:
+        return [r.model_dump(mode="json", exclude={"final_text"}) for r in get_store().list_runs()]
     return [r.model_dump(mode="json") for r in get_store().list_runs()]  # newest first
 
 
 @app.get("/runs/{run_id}/steps")
 def run_steps(run_id: str):
+    if workspace_context.is_hosted() and workspace_context.require_scope().principal.role != workspace_context.OWNER:
+        return []  # tool payloads and summaries can contain the owner's pricing floor
     return [st.model_dump(mode="json") for st in get_store().steps_for(run_id)]
 
 

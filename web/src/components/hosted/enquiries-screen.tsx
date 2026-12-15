@@ -90,7 +90,7 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
 
   // Debounced engine price check through the API — no maths in the browser.
   useEffect(() => {
-    if (!selectedId || !price.trim()) return;
+    if (!isOwner || !selectedId || !price.trim()) return;
     const mine = ++priceSeq.current;
     const t = setTimeout(async () => {
       setPriceBusy(true);
@@ -113,7 +113,7 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
       }
     }, 400);
     return () => clearTimeout(t);
-  }, [price, selectedId]);
+  }, [isOwner, price, selectedId]);
 
   const selected = items.find((e) => e.id === selectedId) ?? null;
 
@@ -237,9 +237,9 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
                 activePoint={activePoint}
                 showOwnerPricing={isOwner}
                 supplierName={(id) => (id ? buyers[id]?.name ?? null : null)}
-                onPick={(p) => setPrice(p)}
+                onPick={isOwner ? (p) => setPrice(p) : undefined}
               />
-              <div className="h-card space-y-3 p-4 sm:p-5">
+              {isOwner && <div className="h-card space-y-3 p-4 sm:p-5">
                 <div>
                   <h3 className="text-sm font-bold text-[var(--h-navy)]">Check a price with the engine</h3>
                   <p className="h-help mt-1">
@@ -272,10 +272,7 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
                     Could not check Rs {price.trim()}: {priceError}
                   </p>
                 )}
-                {activePoint && !isOwner && activePoint.name === "floor" && (
-                  <p className="h-help">Owner-only floor pricing is hidden for member accounts.</p>
-                )}
-              </div>
+              </div>}
               {quotes.length > 0 && (
                 <section className="h-card space-y-2 p-4 sm:p-5" aria-labelledby="quotes-title">
                   <h3 id="quotes-title" className="text-sm font-bold text-[var(--h-navy)]">

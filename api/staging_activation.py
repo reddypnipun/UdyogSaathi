@@ -125,15 +125,17 @@ def validate_staging(env, marker: str) -> None:
         raise StagingUnavailable("public demo ingress is not configured")
 
     _database_urls(env)
-    required = {"USE_FAKE_LLM": "0", "WHATSAPP_DRY_RUN": "1", "WHATSAPP_OUTBOUND_MODE": "manual",
+    required = {"WHATSAPP_DRY_RUN": "1", "WHATSAPP_OUTBOUND_MODE": "manual",
                 "SIMULATE_ENABLED": "0", "ASSISTED_ENABLED": "0", "LOCAL_MEDIA_ENABLED": "0",
                 "AGENT_EXECUTION_ENABLED": "1"}
     if any(env.get(key) != value for key, value in required.items()):
         raise StagingUnavailable("staging provider and feature policy is invalid")
+    if env.get("USE_FAKE_LLM") not in {"0", "1"}:
+        raise StagingUnavailable("staging agent mode is invalid")
     if (env.get("STT_PROVIDER") not in {"groq", "off"}
             or env.get("MARKET_FX_SOURCE") not in {"frankfurter", "off"}):
         raise StagingUnavailable("staging provider and feature policy is invalid")
-    if not (env.get("GEMINI_API_KEY") or "").strip():
+    if env["USE_FAKE_LLM"] == "0" and not (env.get("GEMINI_API_KEY") or "").strip():
         raise StagingUnavailable("staging provider credentials are missing")
     if env.get("STT_PROVIDER") == "groq" and not (env.get("STT_API_KEY") or "").strip():
         raise StagingUnavailable("staging voice credential is missing")
@@ -146,9 +148,9 @@ def validate_staging(env, marker: str) -> None:
         raise StagingUnavailable("staging capacity policy is invalid") from None
     caps = registration.capacity
     if (not registration.enabled or registration.kinds != frozenset({"business", "trial"})
-            or not 1 <= caps.max_accounts <= 50
-            or not 1 <= caps.max_workspaces <= 50
-            or not 1 <= caps.max_trial_workspaces <= 25
+            or not 1 <= caps.max_accounts <= 120
+            or not 1 <= caps.max_workspaces <= 120
+            or not 1 <= caps.max_trial_workspaces <= 100
             or caps.max_trial_workspaces > caps.max_workspaces):
         raise StagingUnavailable("staging registration caps are invalid")
     if (execution is None or not 1 <= execution.provider_budget_units <= 1000
@@ -180,7 +182,7 @@ def _verify_all_workspaces(runtime) -> None:
     """Refuse an incompatible directory or schema before serving any workspace or claiming a job."""
     with runtime._owner.control.connect() as conn:
         ids = conn.execute(select(cp.workspaces.c.workspace_id)).scalars().all()
-    if len(ids) > 50 or len(set(ids)) != len(ids):
+    if len(ids) > 120 or len(set(ids)) != len(ids):
         raise StagingUnavailable("staging workspace directory exceeds its reviewed bound")
     for workspace_id in ids:
         record = runtime._directory.lookup(workspace_id)

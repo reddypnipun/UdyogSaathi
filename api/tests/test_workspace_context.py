@@ -1445,15 +1445,10 @@ AUDITED_READ_ONLY = {  # (method, template): what it reads; no settlement, recov
     ("GET", "/parties"),                         # list_parties
     ("GET", "/enquiries"),                       # list_enquiries
     ("GET", "/enquiries/{enquiry_id}/result"),   # get_enquiry, get_result
-    ("GET", "/enquiries/{enquiry_id}/price"),    # get_enquiry, get_result, settings; engine.price_check (pure)
     ("GET", "/runs"),                            # list_runs (no settle-on-read in api/main.py)
     ("GET", "/runs/{run_id}/steps"),             # steps_for
-    ("GET", "/owner/outbox"),                    # owner_messages
-    ("GET", "/settings"),                        # settings (owner phone from the workspace record)
     ("GET", "/alerts"),                          # materials, settings, price_history, rates_for, freight_rates,
                                                  # get_party; engine.cost.price_moves (pure)
-    ("GET", "/approvals"),                       # list_approvals
-    ("GET", "/quotes"),                          # list_approvals, get_enquiry; action_tools pure parsers only
 }
 MUST_BE_REFUSED = {  # settlement, recovery, delivery, agent, provider or process-global paths
     ("POST", "/approvals/{approval_id}/decide"),          # approvals.decide -> record_delivery -> settle_run
@@ -1541,6 +1536,8 @@ AUDITED_CONTACTS = {  # 5.6: owner CONFIGURE, no provider or send path
     ("PUT", "/contacts/{party_id}/permission"),  # 5.7: explicit owner-attested recipient permission
 }
 AUDITED_DECIDE = {  # 5.7: owner-only (DECIDE), every write fenced; never sends
+    ("GET", "/enquiries/{enquiry_id}/price"), ("GET", "/owner/outbox"), ("GET", "/settings"),
+    ("GET", "/approvals"), ("GET", "/quotes"),
     ("GET", "/hosted/approvals/{approval_id}/review"), ("GET", "/hosted/approvals/{approval_id}/audit"),
     ("POST", "/hosted/approvals/{approval_id}/decide"), ("POST", "/hosted/approvals/{approval_id}/whatsapp-link"),
     ("POST", "/hosted/approvals/{approval_id}/manual-sent"),

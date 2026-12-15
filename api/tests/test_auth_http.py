@@ -25,7 +25,7 @@ from api import deps, main
 from api.tests.control_sqlite import Clock, control_engines
 from api.tests.test_workspace_context import (GLOBAL_OWNER, OWNER_A, OWNER_B, SCHEMA_A, SCHEMA_B, DictDirectory,
                                               MemoryStores, TokenMembership, _route_samples, seeded)
-from shared.models import Enquiry
+from shared.models import AgentRun, AgentStep, Enquiry, EnquiryResult
 
 ORIGIN = "https://app.example.test"
 PW = "correct horse battery staple"
@@ -248,6 +248,32 @@ def test_workspace_selection_is_server_side_csrf_protected_and_membership_checke
 
 
 # ================================================================ workspace routes
+def test_member_cannot_read_owner_pricing_or_trace_payloads(hosted):
+    hosted.a.save_result(EnquiryResult(
+        enquiry_id="enq_same", expected_cost="99", worst_cost="101", breakdown=[], walk_away="119",
+        price_points=[{"name": "floor", "price": "119", "profit_per_piece": "18", "margin_pct": "0.15", "light": "amber"},
+                      {"name": "suggested", "price": "127", "profit_per_piece": "26", "margin_pct": "0.20", "light": "green"}]))
+    hosted.a.save_run(AgentRun(id="run_price", event_id="ev_price", status="done", started_at=datetime(2026, 12, 1),
+                               final_text="Owner floor is Rs 119"))
+    hosted.a.add_step(AgentStep(run_id="run_price", idx=0, type="final", summary="Owner floor is Rs 119",
+                                payload={"walk_away": "119"}, at=datetime(2026, 12, 1)))
+    owner, _ = login(hosted, "asha")
+    member, session = login(hosted, "ravi")
+    assert call(hosted, "POST", "/auth/workspace", token=member, csrf=session["csrf_token"],
+                json_body={"workspace_id": "wsA"}).status_code == 200
+    result = call(hosted, "GET", "/enquiries/enq_same/result", token=member, workspace="wsA")
+    assert result.status_code == 200
+    assert "walk_away" not in result.json()
+    assert [p["name"] for p in result.json()["price_points"]] == ["suggested"]
+    assert "walk_away" in call(hosted, "GET", "/enquiries/enq_same/result", token=owner, workspace="wsA").json()
+    for path in ("/enquiries/enq_same/price?p=119", "/owner/outbox", "/settings", "/approvals", "/quotes"):
+        assert call(hosted, "GET", path, token=member, workspace="wsA").status_code == 403, path
+    runs = call(hosted, "GET", "/runs", token=member, workspace="wsA").json()
+    assert "final_text" not in runs[0]
+    assert call(hosted, "GET", "/runs/run_price/steps", token=member, workspace="wsA").json() == []
+    assert call(hosted, "GET", "/runs/run_price/steps", token=owner, workspace="wsA").json()[0]["payload"]["walk_away"] == "119"
+
+
 def test_workspace_routes_serve_only_the_selected_member_workspace(hosted):
     token, _ = login(hosted)  # asha: owner of wsA only (auto-selected)
     r = call(hosted, "GET", "/enquiries", token=token, workspace="wsA")

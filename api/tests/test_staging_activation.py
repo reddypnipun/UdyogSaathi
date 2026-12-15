@@ -106,7 +106,7 @@ def test_06_missing_or_oversized_capacity_refused(key, value):
         stage.validate_staging(env, SHA)
 
 
-@pytest.mark.parametrize("key,value", [("USE_FAKE_LLM", "1"), ("GEMINI_API_KEY", ""),
+@pytest.mark.parametrize("key,value", [("USE_FAKE_LLM", "fake"), ("GEMINI_API_KEY", ""),
                                        ("STT_PROVIDER", "fake"), ("MARKET_FX_SOURCE", "live"),
                                        ("LOCAL_MEDIA_ENABLED", "1"), ("SIMULATE_ENABLED", "1")])
 def test_07_live_provider_or_feature_refused(key, value):
@@ -227,6 +227,16 @@ def test_ingress_preflight_refuses_an_unsafe_allowlist(monkeypatch, capsys):
 def test_valid_configuration_is_accepted_without_opening_the_gate():
     stage.validate_staging(good_env(), SHA)
     assert wc.HOSTED_ACTIVATION_ENABLED is False
+
+
+def test_interim_public_fake_llm_needs_no_provider_key_and_allows_roughly_100_registrations():
+    env = good_env()
+    env.update({"USE_FAKE_LLM": "1", "GEMINI_API_KEY": "", "REGISTRATION_MAX_ACCOUNTS": "110",
+                "REGISTRATION_MAX_WORKSPACES": "110", "REGISTRATION_MAX_TRIAL_WORKSPACES": "100"})
+    stage.validate_staging(env, SHA)
+    env["REGISTRATION_MAX_ACCOUNTS"] = "121"
+    with pytest.raises(stage.StagingUnavailable, match="registration caps"):
+        stage.validate_staging(env, SHA)
 
 
 def test_public_demo_accepts_real_optional_providers_without_ip_allowlist():
@@ -407,7 +417,7 @@ def test_upper_boundaries_are_accepted():
     ("AGENT_WORKSPACE_BUDGET_UNITS", "101"), ("AGENT_TRIAL_BUDGET_UNITS", "31"), ("AGENT_UNITS_PER_JOB", "11"),
     ("AGENT_PROVIDER_RESERVE_PERCENT", "24"), ("AGENT_MAX_ATTEMPTS", "3"), ("AGENT_MAX_RUN_SECONDS", "301"),
     ("AGENT_MAX_CONCURRENT_PER_WORKSPACE", "2"), ("AGENT_EXECUTION_ENABLED", "0"),
-    ("REGISTRATION_MAX_WORKSPACES", "51"), ("REGISTRATION_KINDS", "business"), ("AGENT_UNITS_PER_JOB", ""),
+        ("REGISTRATION_MAX_WORKSPACES", "121"), ("REGISTRATION_KINDS", "business"), ("AGENT_UNITS_PER_JOB", ""),
 ])
 def test_capacity_boundaries_refused(key, value):
     env = good_env()
