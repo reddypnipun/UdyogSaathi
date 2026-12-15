@@ -144,7 +144,7 @@ export function AuthScreen({ onLogin }: { onLogin: () => void }) {
             </div>
             <div className="mt-8 max-w-xl sm:mt-12 lg:mt-16">
               <p className="h-mono text-[0.68rem] uppercase tracking-[0.12em] text-[#a9c0ff]">
-                Deal desk for steel fabrication units
+                Deal desk for Small Businesses
               </p>
               <h1 className="mt-3 text-[clamp(1.85rem,4.2vw,3.5rem)] font-bold leading-[1.04] tracking-[-0.035em] text-[var(--h-paper)]">
                 AI reads. Code calculates. You decide.
