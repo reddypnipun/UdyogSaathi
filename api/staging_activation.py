@@ -160,9 +160,11 @@ def validate_staging(env, marker: str) -> None:
             or not 1 <= caps.max_trial_workspaces <= 100
             or caps.max_trial_workspaces > caps.max_workspaces):
         raise StagingUnavailable("staging registration caps are invalid")
+    # Team-testing/judging ceilings (raised from 100/30): the global provider budget (<=1000/day, reserve held
+    # back) stays the hard aggregate cap, so a higher per-workspace allowance cannot raise total provider spend.
     if (execution is None or not 1 <= execution.provider_budget_units <= 1000
-            or not 1 <= execution.workspace_budget_units <= 100
-            or not 1 <= execution.trial_budget_units <= 30
+            or not 1 <= execution.workspace_budget_units <= 500
+            or not 1 <= execution.trial_budget_units <= 100
             or not 1 <= execution.units_per_job <= 25
             or execution.max_concurrent != 1 or execution.max_concurrent_per_workspace != 1
             or not 1 <= execution.max_queued_per_workspace <= 10

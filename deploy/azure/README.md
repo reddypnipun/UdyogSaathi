@@ -136,7 +136,13 @@ sessions. [Azure public-IP DNS](https://learn.microsoft.com/en-us/azure/virtual-
    `postgres:5432`; `CONTROL_RUNTIME_DATABASE_URL` and `WORKSPACE_RUNTIME_DATABASE_URL` use separate restricted
    roles at `pgbouncer:6432`. Use the internal database name `udyog`. Also set exact
    `UDYOG_PUBLIC_ORIGINS=https://<Azure-DNS-name>`, explicit `REGISTRATION_KINDS` and all three registration caps,
-   `AGENT_EXECUTION_ENABLED=1` and every required `AGENT_*_BUDGET_*`, concurrency and queue cap. Keep
+   `AGENT_EXECUTION_ENABLED=1` and every required `AGENT_*_BUDGET_*`, concurrency and queue cap.
+   Staging ceilings enforced at startup (api/staging_activation.py): provider budget ≤1000 units/day (global
+   hard cap, reserve % held back), business workspace ≤500/day, trial workspace ≤100/day, ≤25 units per job.
+   For team testing/judging, setting a workspace to its ceiling does not raise total provider spend: the
+   global 1000/day budget (minus reserve) still binds, and unused units from other workspaces are not lent
+   across tenants — each workspace/day budget is accounted independently and resets daily. Keep these values
+   in mind against free-tier provider quotas (~1000 LLM calls/day global is the operative limit). Keep
    `USE_FAKE_LLM=1`, `WHATSAPP_DRY_RUN=1`, manual outbound, no simulation/media, fake STT and market off. Never put a
    provider credential (`GEMINI_API_KEY`, `GROQ_API_KEY`, `WHATSAPP_*` token/secret/id) in `api.env`: the staging gate
    refuses startup if any of them is set. Review
