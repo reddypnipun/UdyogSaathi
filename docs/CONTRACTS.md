@@ -26,7 +26,7 @@ Money/weight: `Decimal`, serialised as strings in JSON.
 ## 2. Engine API - `engine/__init__.py` (Nipun)
 ```
 normalise(draft: QuoteDraft, quoted_on: date, party: Party, kg_per_piece=None) -> Rate | FreightRate | Missing
-cost_enquiry(enquiry, rates, freight_rates, recipe, settings, today) -> EnquiryResult | Missing
+cost_enquiry(enquiry, rates, freight_rates, recipe, settings, today, supplier_cities=None) -> EnquiryResult | Missing
 price_check(result: EnquiryResult, price: Decimal, settings) -> PricePoint
 is_price_allowed(result, price) -> bool
 ```
@@ -34,6 +34,11 @@ Formulas:
 ```
 freight_per_kg = (trip + loading + unloading + waiting) / actual_load_kg
 landed_per_kg  = rate_ex_gst + freight_per_kg (ex_works only) + loading_per_kg + terms(=0) (+GST if not claimable)
+Inbound transporter quotes are eligible only from the supplier's recorded city to the workshop city. Seller-paid outbound
+freight uses an explicitly entered per-piece amount when present; otherwise a current transporter quote must match from
+the workshop city to the buyer's place. The workshop city comes from the workspace directory initially and can be
+corrected in Settings; older workspaces without a city must supply it or an explicit freight amount. Delivered supplier
+rates never take an additional inbound transporter charge. Unknown locations or routes return Missing rather than a guess.
 best_landed: over each supplier's LATEST rate only (a newer quote replaces the older one), stale rates skipped
 C = kg_per_piece * best_landed + conversion + outbound_freight_per_piece
 W = material*(1+buf_mat) + freight*(1+buf_freight) + conversion + outbound   buf_mat = 3% unless firm & written
@@ -339,6 +344,7 @@ Manual outbound mode (Assisted WhatsApp batch 2, approved by Nipun; `api/manual.
 | GET /freight-rates?include_unconfirmed=&include_rejected= | FreightRate[] (transporter quotations) + `party_name`, `reliability`, `stale`, `additional_charges`, `total_trip_cost` (engine.freight.all_in_trip) and `per_kg_at_capacity` (comparison only: trip cost ÷ capacity, not a shipment cost) | Live-MVP fixes: confirmed/rejected through the same authorized endpoints as material rates (`POST /rates/{id}/confirm|reject`, hosted `/hosted/rates/{id}/...`) |
 | POST /rates/{id}/gst-treatment {gst_claimable} (hosted: POST /hosted/rates/{id}/gst-treatment) | The owner's explicit GST-recoverability correction for ONE material rate; returns the previous value. 404 unknown/freight, 409 rejected. Historical values are never changed silently; already-saved enquiry results are not rewritten (recost to apply). Hosted `POST /hosted/rates/{id}/confirm` additionally REQUIRES `{gst_claimable}` when confirming a new material rate (422 without it, written atomically with the confirmation; freight confirmations must not carry it) | Live-MVP fixes |
 | draft_quote stale-costing guard | Before drafting, the enquiry is re-costed dry with today's rates/GST treatments/settings (agent cost tool, no LLM); the fresh result is persisted and the price must clear BOTH the stored and fresh walk-away/stale checks (G5/G8) and both confidential inventories (G7). A GST correction after costing therefore cannot let a quote proceed on outdated numbers | Gap-review fixes |
+| costing result and price reads | Re-cost deterministically on each read with current rates, GST treatment, recipe, workshop route and settings. The read does not persist a result. If current inputs are missing or a potentially best rate is stale, result/price return 409 so old profitability lights are not displayed; costing-diagnosis explains what is needed. The agent price-check tool refreshes through its existing cost tool, without an LLM call | Current work |
 | GET /enquiries/{id}/costing-diagnosis | {state: costed\|costable\|missing, missing: [engine fields], message}: why an enquiry has no result. Read-only dry cost, saves nothing. 404 unknown | Live-MVP fixes |
 | POST /enquiries/{id}/recost {outbound_freight_per_piece?, freight_payer?, buyer_price?, place?, product?, qty?} | Recalculates ONE existing enquiry in place (upsert by id, never a duplicate) through the agent's cost_enquiry tool and persists the result. 422 with the still-missing fields when not yet costable; supplied details are kept on the enquiry | Live-MVP fixes |
 | POST /rates/{id}/confirm | {ok}; 200 also when already confirmed, 409 if rejected, 404 unknown | Day 2 |

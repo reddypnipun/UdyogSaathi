@@ -16,6 +16,7 @@ export function SettingsScreen() {
   const [floor, setFloor] = useState("");
   const [cushion, setCushion] = useState("");
   const [threshold, setThreshold] = useState("");
+  const [workshopCity, setWorkshopCity] = useState("");
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -26,6 +27,7 @@ export function SettingsScreen() {
     setFloor(toPct(s.floor_pct));
     setCushion(toPct(s.cushion_pct));
     setThreshold(s.price_move_threshold_pct != null ? toPct(s.price_move_threshold_pct) : "");
+    setWorkshopCity(s.workshop_city ?? "");
   }
 
   useEffect(() => {
@@ -46,6 +48,7 @@ export function SettingsScreen() {
     if (differs(cushion, current.cushion_pct)) changed.cushion_pct = toFrac(cushion);
     if (current.price_move_threshold_pct != null && differs(threshold, current.price_move_threshold_pct))
       changed.price_move_threshold_pct = toFrac(threshold);
+    if (workshopCity.trim() !== (current.workshop_city ?? "")) changed.workshop_city = workshopCity.trim();
     setError("");
     setSaved(false);
     if (Object.keys(changed).length === 0) {
@@ -88,6 +91,13 @@ export function SettingsScreen() {
       {current && (
         <section className="h-card p-4 sm:p-5" aria-label="Pricing settings form">
           <form onSubmit={(e) => void save(e)} noValidate className="space-y-5">
+            <div>
+              <label htmlFor="workshop-city" className="h-label">Workshop city</label>
+              <input id="workshop-city" className="h-input" maxLength={80} value={workshopCity}
+                onChange={(e) => { setWorkshopCity(e.target.value); setSaved(false); }}
+                placeholder="Where incoming material is delivered" />
+              <p className="h-help mt-1">Used to match inbound supplier freight and outbound buyer freight. Enter it for older workspaces if missing.</p>
+            </div>
             <PctField id="floor" label="Floor margin" help="The lowest margin you accept at worst-case cost. Below it the light is red: Do not quote." value={floor} onChange={(v) => { setFloor(v); setSaved(false); }} />
             <PctField id="cushion" label="Cushion above the floor" help="Margins inside this band show amber: Proceed with care." value={cushion} onChange={(v) => { setCushion(v); setSaved(false); }} />
             {current.price_move_threshold_pct != null && (

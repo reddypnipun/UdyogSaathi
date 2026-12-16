@@ -322,6 +322,7 @@ class WorkspaceConfig:
     hosted mode. Owner PRIVILEGES in hosted mode come from authentication (5.4), never from matching this phone."""
     owner_phone: str = ""
     unit_name: Optional[str] = None
+    city: Optional[str] = None  # self-declared workshop city from the directory row (never from the client)
 
 
 ACTIVE = "active"
@@ -467,7 +468,8 @@ class SqlStoreResolver:
                         self._verified[ws] = key
             finally:
                 gate.release()
-        return SqlStore.for_workspace(self._engine, ws, owner_phone=record.config.owner_phone)
+        return SqlStore.for_workspace(self._engine, ws, owner_phone=record.config.owner_phone,
+                                      workshop_city=record.config.city)
 
     def _verify_once(self, record: WorkspaceRecord, ws: WorkspaceSchema) -> None:
         self.verifications += 1

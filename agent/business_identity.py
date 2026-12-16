@@ -80,6 +80,7 @@ class BusinessIdentity:
     (None or blank = not configured). Built by trusted server code, never from client input."""
     workspace: str
     unit_name: Optional[str] = None
+    city: Optional[str] = None  # the workshop's self-declared city (inbound-freight route matching)
 
 
 class _Binding:

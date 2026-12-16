@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, RefreshCw, Search, TriangleAlert } from "lucide-react";
 import { FreightComparisonList, SupplierComparisonList } from "@/components/procurement/supplier-comparison";
 import { MarketBenchmarkCard } from "@/components/procurement/market-benchmark";
-import { rateStatus } from "@/lib/procurement";
+import { bestLandedIds, rateStatus } from "@/lib/procurement";
 import { hostedClient as client } from "@/lib/hosted/runtime";
 import type { Alert, FreightRow, MarketQuote, Party, RateRow } from "@/lib/types";
 import { dateTimeOf } from "@/lib/format";
@@ -99,9 +99,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
     return route || pa - pb;
   }), [freightRates]);
   const replaced = useMemo(() => replacedRateIds(live), [live]);
-  const best = rows.find(
-    (r) => rateStatus(r) === "confirmed" && !replaced.has(r.id) && landedKey(r) !== Number.POSITIVE_INFINITY
-  );
+  const bestIds = useMemo(() => bestLandedIds(rows, replaced), [rows, replaced]);
 
   const materials = useMemo(
     () => Array.from(new Set(rates.map((r) => r.material))).sort(),
@@ -265,7 +263,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
             <h2 className="text-base font-bold text-[var(--h-navy)]">Supplier quotations</h2>
             <p className="h-help">Quoted prices, GST and engine calculated landed costs, grouped by material</p>
           </div>
-          <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced}
+          <SupplierComparisonList rows={rows} parties={parties} bestIds={bestIds} replacedIds={replaced}
             confirming={deciding} onConfirm={isOwner ? (rate) => setConfirmingRate(rate) : undefined}
             onReject={isOwner ? (rate) => void decide(rate.id, false) : undefined}
             onGstTreatment={isOwner ? (rate, claimable) => void setGstTreatment(rate, claimable) : undefined} />

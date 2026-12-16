@@ -172,7 +172,8 @@ class _Review:
             self.contact_revision = cm.revision(self.party)
             txstore = _InTransactionStore(scope.store, conn)
             from agent.business_identity import BusinessIdentity, bind_business_identity
-            with bind_business_identity(BusinessIdentity(scope.schema.name, scope.config.unit_name)):
+            with bind_business_identity(BusinessIdentity(scope.schema.name, scope.config.unit_name,
+                                                        scope.store.settings().workshop_city)):
                 refused = approvals._refusal(txstore, approval)  # noqa: SLF001 - same quote/rate guardrails
             if refused:
                 self.refusal = "approval business values changed or failed a guardrail"
@@ -200,7 +201,8 @@ class _Review:
         # The guardrails re-render the outbound template with THIS workspace's business name (never the process
         # environment): bind the trusted identity from the directory record for exactly this check.
         from agent.business_identity import BusinessIdentity, bind_business_identity
-        with bind_business_identity(BusinessIdentity(scope.schema.name, scope.config.unit_name)):
+        with bind_business_identity(BusinessIdentity(scope.schema.name, scope.config.unit_name,
+                                                    scope.store.settings().workshop_city)):
             refused = approvals._refusal(txstore, approval)  # noqa: SLF001 - the existing read-only guardrail checks
         if refused:
             self.refusal = "approval business values changed or failed a guardrail"

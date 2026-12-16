@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
@@ -29,6 +30,10 @@ from api import auth, control_plane as cp, workspace_context as wc
 from api.tests import auth_pg_env as ae
 from api.tests.test_hosted_pg import seed_rate_request
 from api.tests.test_lifecycle_pg import _guarded, _module_isolation, adopt_all, env, ready  # noqa: F401
+from agent.business_identity import BusinessIdentity, bind_business_identity
+from agent.registry import ToolContext
+from agent.tools.action_tools import DraftQuoteIn, draft_quote, check_quote_approval
+from shared.models import AgentEvent, EventKind
 from sqlalchemy import text
 
 
@@ -158,6 +163,7 @@ def test_real_browser_through_restricted_pooler(env, monkeypatch):
                         store = runtime._stores.store_for(record)
                         party = next((p for p in store.list_parties() if p.name == "Fictional Supplier"), None)
                         if party is not None:
+                            store.seed()  # fictional rate book and recipe for live costing and slider checks
                             seed_rate_request(store, party.model_dump(), "appr_browser_1", "Fictional Fasteners Works")
                             seeded.set()
                             admin.create_user(auth.new_user_id(), "fictionalmember510",
@@ -205,6 +211,27 @@ def test_real_browser_through_restricted_pooler(env, monkeypatch):
             assert result.returncode == 0, f"browser acceptance failed: {result.stdout[-2000:]} {result.stderr[-2000:]}"
             assert seeded.is_set() and not seed_error, f"test approval fixture failed: {seed_error}"
             assert member_ready.is_set(), "test member workspace fixture did not finish"
+            with env.owner.connect() as conn:
+                wid = conn.execute(text("SELECT workspace_id FROM udyog_control.workspaces "
+                                        "WHERE unit_name = 'Fictional Fasteners Works'")).scalar_one()
+            record = wc.active_runtime(app)._directory.lookup(wid)
+            store = wc.active_runtime(app)._stores.store_for(record)
+            enquiry = next(e for e in store.list_enquiries() if e.product == "steel bracket" and e.qty == 100)
+            costing = store.get_result(enquiry.id)
+            suggested = next(p.price for p in costing.price_points if p.name == "suggested")
+            ctx = ToolContext(run_id="browser_quote", event=AgentEvent(id="browser_quote", kind=EventKind.owner_message,
+                               created_at=datetime.now(timezone.utc)), store=store, llm=None,
+                               settings=store.settings(), seen_numbers=set())
+            with bind_business_identity(BusinessIdentity(store.schema, record.config.unit_name,
+                                                         store.settings().workshop_city)):
+                low = draft_quote(DraftQuoteIn(enquiry_id=enquiry.id,
+                                               price_per_piece=costing.walk_away - Decimal("1")), ctx)
+                assert not low.ok and "G5" in (low.error or "")
+                quote = draft_quote(DraftQuoteIn(enquiry_id=enquiry.id, price_per_piece=suggested), ctx)
+                assert quote.ok, quote.error
+                approval = store.get_approval(quote.pending_approval_id)
+                assert approval.action == "send_quote" and approval.status == "pending"
+                assert check_quote_approval(store, approval) is None
     finally:
         seed_stop.set()
         if seed_thread.ident is not None:

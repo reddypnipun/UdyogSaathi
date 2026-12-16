@@ -85,7 +85,7 @@ def test_seed_loads_into_inmemory_store():
 
 @pytest.mark.parametrize("fn, params", [
     ("normalise", ["draft", "quoted_on", "party", "kg_per_piece"]),
-    ("cost_enquiry", ["enquiry", "rates", "freight_rates", "recipe", "settings", "today"]),
+    ("cost_enquiry", ["enquiry", "rates", "freight_rates", "recipe", "settings", "today", "supplier_cities"]),
     ("price_check", ["result", "price", "settings"]),
     ("is_price_allowed", ["result", "price"]),
 ])

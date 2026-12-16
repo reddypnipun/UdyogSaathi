@@ -208,6 +208,7 @@ export function SupplierComparisonList({
   rows,
   parties,
   bestId = null,
+  bestIds,
   replacedIds,
   confirming,
   onConfirm,
@@ -217,6 +218,7 @@ export function SupplierComparisonList({
   rows: RateRow[];
   parties: Record<string, Party>;
   bestId?: string | null;
+  bestIds?: Set<string>;
   replacedIds?: Set<string>;
   confirming?: Set<string>;
   onConfirm?: (rate: RateRow) => void;
@@ -230,7 +232,7 @@ export function SupplierComparisonList({
           key={rate.id}
           rate={rate}
           party={parties[rate.party_id] ?? null}
-          best={rate.id === bestId}
+          best={bestIds?.has(rate.id) ?? rate.id === bestId}
           replaced={replacedIds?.has(rate.id) ?? false}
           confirming={confirming?.has(rate.id) ?? false}
           onConfirm={onConfirm}

@@ -299,6 +299,7 @@ export interface EnquiryCreated {
 
 // GET/PUT /settings
 export interface Settings {
+  workshop_city?: string | null;
   floor_pct: Money;
   cushion_pct: Money;
   target_pct: Money;

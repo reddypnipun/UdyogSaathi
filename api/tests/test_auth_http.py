@@ -25,7 +25,7 @@ from api import deps, main
 from api.tests.control_sqlite import Clock, control_engines
 from api.tests.test_workspace_context import (GLOBAL_OWNER, OWNER_A, OWNER_B, SCHEMA_A, SCHEMA_B, DictDirectory,
                                               MemoryStores, TokenMembership, _route_samples, seeded)
-from shared.models import AgentRun, AgentStep, Enquiry, EnquiryResult
+from shared.models import AgentRun, AgentStep, Enquiry, EnquiryResult, Recipe
 
 ORIGIN = "https://app.example.test"
 PW = "correct horse battery staple"
@@ -249,6 +249,8 @@ def test_workspace_selection_is_server_side_csrf_protected_and_membership_checke
 
 # ================================================================ workspace routes
 def test_member_cannot_read_owner_pricing_or_trace_payloads(hosted):
+    hosted.a.save_recipe(Recipe(product="bracket A", material="MS angle", kg_per_piece="0.8",
+                                conversion_cost_per_piece="32"))
     hosted.a.save_result(EnquiryResult(
         enquiry_id="enq_same", expected_cost="99", worst_cost="101", breakdown=[], walk_away="119",
         price_points=[{"name": "floor", "price": "119", "profit_per_piece": "18", "margin_pct": "0.15", "light": "amber"},
@@ -264,7 +266,7 @@ def test_member_cannot_read_owner_pricing_or_trace_payloads(hosted):
     result = call(hosted, "GET", "/enquiries/enq_same/result", token=member, workspace="wsA")
     assert result.status_code == 200
     assert "walk_away" not in result.json()
-    assert [p["name"] for p in result.json()["price_points"]] == ["suggested"]
+    assert [p["name"] for p in result.json()["price_points"]] == ["suggested", "stretch"]
     assert "walk_away" in call(hosted, "GET", "/enquiries/enq_same/result", token=owner, workspace="wsA").json()
     for path in ("/enquiries/enq_same/price?p=119", "/owner/outbox", "/settings", "/approvals", "/quotes"):
         assert call(hosted, "GET", path, token=member, workspace="wsA").status_code == 403, path

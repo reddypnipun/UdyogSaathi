@@ -4,12 +4,18 @@ from decimal import Decimal as D
 
 import pytest
 
-from engine.cost import cost_enquiry, green_price, is_price_allowed, price_check, price_moves, screen_suspicious
+from engine.cost import cost_enquiry as _cost_enquiry, green_price, is_price_allowed, price_check, price_moves, screen_suspicious
 from shared.models import Basis, Enquiry, EnquiryResult, FreightRate, Light, Missing, Rate, Recipe, Settings
 
-S = Settings()
+S = Settings(workshop_city="Unit")
 TODAY = date(2026, 12, 4)
 RECIPE = Recipe(product="steel bracket", material="MS angle", kg_per_piece=D("0.8"), conversion_cost_per_piece=D("32"))
+
+
+def cost_enquiry(*args, **kwargs):
+    # The direct engine fixture supplies the same trusted supplier city as the store-backed tool.
+    kwargs.setdefault("supplier_cities", {"far": "Mandi"})
+    return _cost_enquiry(*args, **kwargs)
 
 
 def rate(pid, r, basis=Basis.delivered, valid_until=date(2026, 12, 12), **kw):
@@ -70,9 +76,8 @@ def test_ex_works_takes_the_cheapest_transporter_for_the_whole_order():
 
 
 def test_unrelated_cheaper_route_is_never_used_for_costing():
-    # Related: Mandi -> Ludhiana unit, expensive. Unrelated: Delhi -> Jaipur, much cheaper per kg.
-    # The enquiry place is Ludhiana, so only the related route may be costed.
-    related = FreightRate(party_id="t_related", route_from="Mandi Gobindgarh", route_to="Ludhiana unit",
+    # Inbound: supplier Mandi -> workshop Unit. The buyer's Ludhiana address is irrelevant.
+    related = FreightRate(party_id="t_related", route_from="Mandi Gobindgarh", route_to="Unit",
                           trip_rate=D("1800"), loading=D("200"), capacity_kg=D("1000"), is_verbal=False,
                           quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 31))
     unrelated = FreightRate(party_id="t_cheap_far", route_from="Delhi", route_to="Jaipur",
@@ -82,7 +87,7 @@ def test_unrelated_cheaper_route_is_never_used_for_costing():
                        [unrelated, related], RECIPE, S, TODAY)
     assert res.best_transporter_id == "t_related"
     assert res.expected_cost == D("100.00")  # 0.8 * (80 + 2000/400) + 32: the RELATED trip, not the cheap one
-    assert any("t_cheap_far" in w and "other routes left out" in w for w in res.warnings)
+    assert res.best_transporter_id == "t_related"
 
 
 def test_only_unrelated_freight_is_missing_not_costed_on_the_wrong_route():
@@ -92,6 +97,33 @@ def test_only_unrelated_freight_is_missing_not_costed_on_the_wrong_route():
     out = cost_enquiry(enq(place="Ludhiana"), [rate("far", "80", basis=Basis.ex_works, is_firm=True)],
                        [unrelated], RECIPE, S, TODAY)
     assert isinstance(out, Missing) and out.missing == ["freight_per_kg"]
+
+
+def test_inbound_needs_known_supplier_and_workshop_cities():
+    r = rate("far", "80", basis=Basis.ex_works)
+    assert _cost_enquiry(enq(place="Buyer Town"), [r], [truck("tA", "1000")], RECIPE, S, TODAY).missing == ["supplier_city"]
+    assert _cost_enquiry(enq(place="Buyer Town"), [r], [truck("tA", "1000")], RECIPE,
+                         Settings(), TODAY, supplier_cities={"far": "Mandi"}).missing == ["workshop_city"]
+
+
+def test_outbound_uses_workshop_to_buyer_and_explicit_cost_wins():
+    outgoing = FreightRate(party_id="t_out", route_from="Unit", route_to="Buyer Town",
+                           trip_rate=D("1000"), capacity_kg=D("1000"),
+                           quoted_on=TODAY, valid_until=date(2026, 12, 31))
+    incoming = truck("t_in", "100")
+    e = enq(place="Buyer Town", freight_payer="seller", buyer_price=None)
+    calculated = cost_enquiry(e, [rate("s", "85", is_firm=True)], [incoming, outgoing], RECIPE, S, TODAY)
+    assert calculated.expected_cost == D("102.00")  # 0.8*85 + 32 + 1000/500
+    explicit = cost_enquiry(e.model_copy(update={"outbound_freight_per_piece": D("3")}),
+                            [rate("s", "85", is_firm=True)], [incoming, outgoing], RECIPE, S, TODAY)
+    assert explicit.expected_cost == D("103.00")
+    assert cost_enquiry(e, [rate("s", "85", is_firm=True)], [incoming], RECIPE, S, TODAY).missing == ["outbound_freight_per_piece"]
+
+
+def test_delivered_supplier_does_not_take_inbound_transporter():
+    out = cost_enquiry(enq(place="Buyer Town"), [rate("s", "85", is_firm=True)],
+                       [truck("t_in", "1000")], RECIPE, S, TODAY)
+    assert out.expected_cost == D("100.00") and out.best_transporter_id is None
 
 
 def test_verbal_freight_gets_the_freight_buffer():

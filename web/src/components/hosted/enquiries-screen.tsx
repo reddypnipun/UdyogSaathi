@@ -177,7 +177,19 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
       });
       createKey.current = null;
       setCreateNote("Enquiry created — the agent is costing it now. It appears in the list below once stored.");
+      // Hosted creation queues the agent. The enquiry row can appear after the 201 response, so wait for
+      // that row before opening its result; a premature 404 would otherwise look like an unknown enquiry.
+      let stored = false;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const all = await scoped<Enquiry[]>("GET", "/enquiries");
+        if (all.some((item) => item.id === created.enquiry_id)) { stored = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       await loadList();
+      if (!stored) {
+        setCreateNote("Enquiry queued. It is still being processed; use Refresh to open it when it appears.");
+        return;
+      }
       await open(created.enquiry_id);
     } catch (err) {
       setCreateNote(`Could not create enquiry: ${errorText(err)} Retry reuses the same submission key.`);
@@ -431,7 +443,8 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
               </div>
               <CostingPanel
                 result={result}
-                activePoint={activePoint}
+                activePoint={!priceBusy && !priceError && activePoint && Number(activePoint.price) === Number(price)
+                  ? activePoint : null}
                 showOwnerPricing={isOwner}
                 supplierName={(id) => (id ? buyers[id]?.name ?? null : null)}
                 onPick={isOwner ? (p) => setPrice(p) : undefined}

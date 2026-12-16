@@ -212,6 +212,8 @@ class Recipe(BaseModel):
 
 
 class Settings(BaseModel):
+    # Trusted workspace directory value; absent for older workspaces and local stores.
+    workshop_city: Optional[str] = None
     floor_pct: Decimal = Decimal("0.15")
     cushion_pct: Decimal = Decimal("0.02")
     target_pct: Decimal = Decimal("0.20")
@@ -232,6 +234,11 @@ class Settings(BaseModel):
             v = getattr(self, name)
             if not Decimal("0") <= v <= Decimal(hi):
                 raise ValueError(f"{name} must be between 0 and {Decimal(hi) * 100:.0f}% (0 to {hi}), got {v}")
+        if self.workshop_city is not None:
+            city = self.workshop_city.strip()
+            if not city or len(city) > 80 or any(ord(c) < 32 for c in city):
+                raise ValueError("workshop_city must be a city name of at most 80 characters")
+            self.workshop_city = city
         within("floor_pct", "0.60")
         within("cushion_pct", "0.10")
         for b in ("buffer_volatile", "buffer_verbal_freight", "draft_wastage"):

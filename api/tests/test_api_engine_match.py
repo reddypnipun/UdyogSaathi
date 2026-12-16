@@ -64,10 +64,12 @@ def test_price_below_walk_away_is_red_through_the_api():
     assert c.get(f"/enquiries/{eid}/price", params={"p": "110"}).json()["light"] == "red"
 
 
-def test_demo_numbers_through_the_api_after_sharma_voice_note():
+def test_demo_numbers_through_the_api_after_sharma_voice_note(monkeypatch):
     """N3.3 runbook check: Sharma's new voice-note rate (not firm) confirmed through the API replaces his old firm
     seed rate, and the API serves the demo numbers: W 101.38, walk-away 119.28, suggested 126.73, amber at 120."""
     from shared.models import Basis, Rate
+    import api.main
+    monkeypatch.setattr(api.main, "_today", lambda: TODAY)
     s = get_store()
     voice = Rate(id="rate_voice_test", party_id="s_sharma", material="MS angle", rate_per_kg_ex_gst=D("84.20"),
                  gst_pct=D("18"), basis=Basis.delivered, quoted_on=TODAY, valid_until=date(2026, 12, 11),

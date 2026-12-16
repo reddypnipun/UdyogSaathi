@@ -343,7 +343,16 @@ def _costed_result(store, enquiry_id: str):
     r = store.get_result(enquiry_id)
     if r is None or r.enquiry_id != enquiry_id:
         raise HTTPException(409, "not costed yet: the agent is still working on it or is waiting for the owner")
-    return r
+    # Display and slider checks always use today's deterministic costing. A changed rate, GST treatment,
+    # recipe, route or setting must never leave yesterday's profitability light on screen.
+    current = recost_enquiries(store, [enquiry_id], _today())
+    if enquiry_id not in current["results"]:
+        raise HTTPException(409, "costing needs recalculation: " +
+                            current["failed"].get(enquiry_id, "current inputs are incomplete"))
+    fresh = current["results"][enquiry_id]
+    if fresh.stale_rate_ids:
+        raise HTTPException(409, "costing needs fresh supplier rates before profitability can be shown")
+    return fresh
 
 
 @app.get("/enquiries/{enquiry_id}/result")
@@ -394,7 +403,12 @@ def costing_diagnosis(enquiry_id: str):
     if s.get_enquiry(enquiry_id) is None:
         raise HTTPException(404, f"unknown enquiry {enquiry_id}")
     if s.get_result(enquiry_id) is not None:
-        return {"state": "costed", "missing": [], "message": "This enquiry has a costing result."}
+        current = recost_enquiries(s, [enquiry_id], _today())
+        if enquiry_id in current["results"]:
+            if current["results"][enquiry_id].stale_rate_ids:
+                return {"state": "missing", "missing": ["fresh_rates"],
+                        "message": "Fresh supplier rates are needed before profitability can be shown."}
+            return {"state": "costed", "missing": [], "message": "This enquiry has a current costing result."}
     res, _view = _dry_cost(s, enquiry_id)
     if res.ok:
         return {"state": "costable", "missing": [],
@@ -490,7 +504,7 @@ def get_settings():
 
 
 # Settings the engine reads when it costs an enquiry (engine/cost.py). cost_of_money is not used yet (terms cost 0).
-COSTING_FIELDS = ("floor_pct", "cushion_pct", "target_pct", "stretch_pct", "buffer_volatile",
+COSTING_FIELDS = ("workshop_city", "floor_pct", "cushion_pct", "target_pct", "stretch_pct", "buffer_volatile",
                   "buffer_verbal_freight", "draft_wastage")
 
 

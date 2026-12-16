@@ -19,3 +19,16 @@ const BASIS_WORDS: Record<Basis, string> = {
 export function basisLabel(basis: string): string {
   return BASIS_WORDS[basis as Basis] ?? basis;
 }
+
+/** Each material label includes its quoted specification; normalized rate amounts are all Rs/kg. */
+export function bestLandedIds(rows: RateRow[], replaced: Set<string>): Set<string> {
+  const winners = new Map<string, RateRow>();
+  for (const rate of rows) {
+    const cost = rate.landed_per_kg == null ? NaN : Number(rate.landed_per_kg);
+    if (rateStatus(rate) !== "confirmed" || replaced.has(rate.id) || !Number.isFinite(cost)) continue;
+    const group = `${rate.material.trim().replace(/\s+/g, " ").toLocaleLowerCase()}|kg`;
+    const prior = winners.get(group);
+    if (!prior || cost < Number(prior.landed_per_kg)) winners.set(group, rate);
+  }
+  return new Set(Array.from(winners.values(), (rate) => rate.id));
+}

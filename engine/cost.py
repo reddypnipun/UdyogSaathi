@@ -132,7 +132,8 @@ def latest_per_supplier(rates: list[Rate]) -> list[Rate]:
 
 
 def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[FreightRate],
-                 recipe: Recipe, settings: Settings, today: date) -> EnquiryResult | Missing:
+                 recipe: Recipe, settings: Settings, today: date,
+                 supplier_cities: dict[str, str | None] | None = None) -> EnquiryResult | Missing:
     """Cost one enquiry from the rate book. Returns Missing instead of guessing.
 
     Stale rate = valid_until < today: skipped. Listed in stale_rate_ids (which blocks a quote, G8) only if it would
@@ -153,64 +154,73 @@ def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[Freigh
         warnings.append(f"draft recipe: {_pct(s.draft_wastage)} extra wastage added")
     total_kg = kg * enquiry.qty
 
-    # --- outbound freight (seller pays it, so it must be known)
+    fresh_freight = [f for f in freight_rates if f.valid_until >= today]
+    workshop = _norm_place(s.workshop_city or "")
+
+    def route_cost(origin: str, destination: str) -> tuple[Optional[FreightRate], Optional[Decimal]]:
+        matches = [f for f in fresh_freight if _route_matches(f.route_from, origin)
+                   and _route_matches(f.route_to, destination)]
+        return min(((f, _order_freight_per_kg(f, total_kg)) for f in matches), key=lambda x: x[1]) \
+            if matches else (None, None)
+
+    # --- outbound freight: an explicit owner cost takes precedence over a matching route quote.
     if enquiry.freight_payer == "seller":
-        if enquiry.outbound_freight_per_piece is None:
-            return Missing(missing=["outbound_freight_per_piece"])
-        outbound = enquiry.outbound_freight_per_piece
+        if enquiry.outbound_freight_per_piece is not None:
+            outbound = enquiry.outbound_freight_per_piece
+        else:
+            if not workshop:
+                return Missing(missing=["outbound_freight_per_piece"])
+            if not enquiry.place:
+                return Missing(missing=["outbound_freight_per_piece"])
+            outbound_tr, outbound_kg = route_cost(workshop, _norm_place(enquiry.place))
+            if outbound_tr is None or outbound_kg is None:
+                return Missing(missing=["outbound_freight_per_piece"],
+                               reason="no current transporter quote from workshop to buyer")
+            outbound = outbound_kg * total_kg / enquiry.qty
     else:
         outbound = ZERO
-
-    # --- inbound freight: cheapest fresh transporter for the whole order, on a MATCHING route only.
-    # Route relevance: when the enquiry states its place, only quotes whose destination is that place
-    # are eligible (normalised equality, or the place as a whole phrase inside the destination, e.g.
-    # place "Ludhiana" matches route_to "Ludhiana unit"). A cheaper quote for an unrelated route is
-    # NEVER used for costing; excluded fresh quotes are named in warnings. With no place stated every
-    # fresh quote is eligible (the historical behaviour, kept for enquiries that carry no place).
-    fresh_freight = [f for f in freight_rates if f.valid_until >= today]
-    if enquiry.place:
-        place_norm = _norm_place(enquiry.place)
-        related = [f for f in fresh_freight if _route_matches(f.route_to, place_norm)]
-        unrelated = [f for f in fresh_freight if not _route_matches(f.route_to, place_norm)]
-        if unrelated:
-            names = ", ".join(f"{f.party_id} ({f.route_from} to {f.route_to})" for f in unrelated)
-            warnings.append(f"transporter quotes for other routes left out for {enquiry.place}: {names}")
-        fresh_freight = related
-    best_tr: Optional[FreightRate] = None
-    tr_per_kg: Optional[Decimal] = None
-    if fresh_freight:
-        best_tr, tr_per_kg = min(((f, _order_freight_per_kg(f, total_kg)) for f in fresh_freight),
-                                 key=lambda x: x[1])
 
     # --- suppliers: landed cost of every rate for this material
     mine = [r for r in rates if r.material.lower() == recipe.material.lower()]
     if not mine:
         return Missing(missing=["rates"], reason=f"no rate in the rate book for {recipe.material}")
-    priced: list[tuple[Rate, Decimal]] = []
+    priced: list[tuple[Rate, Decimal, Optional[FreightRate], Optional[Decimal]]] = []
     missing: set[str] = set()
     for r in mine:
+        tr, tr_per_kg = None, None
+        if r.basis == Basis.ex_works and r.freight_per_kg is None:
+            supplier = _norm_place((supplier_cities or {}).get(r.party_id) or "")
+            if not supplier or not workshop:
+                missing.add("supplier_city" if not supplier else "workshop_city")
+                warnings.append(f"rate {_rid(r)} skipped: supplier or workshop city not given")
+                continue
+            tr, tr_per_kg = route_cost(supplier, workshop)
+            if tr is None:
+                missing.add("freight_per_kg")
+                warnings.append(f"rate {_rid(r)} skipped: no current inbound route from {supplier} to {workshop}")
+                continue
         res = landed_per_kg(r, tr_per_kg)
         if isinstance(res, Missing):
             missing.update(res.missing)
             warnings.append(f"rate {_rid(r)} skipped: missing {', '.join(res.missing)}")
         else:
-            priced.append((r, res[0]))
+            priced.append((r, res[0], tr, tr_per_kg))
     priced.sort(key=lambda x: x[1])
-    fresh = [(r, v) for r, v in priced if r.valid_until >= today]
-    stale = [(r, v) for r, v in priced if r.valid_until < today]
+    fresh = [(r, v, tr, tr_kg) for r, v, tr, tr_kg in priced if r.valid_until >= today]
+    stale = [(r, v, tr, tr_kg) for r, v, tr, tr_kg in priced if r.valid_until < today]
 
     stale_ids: list[str] = []
     if fresh:
-        best, _ = fresh[0]
-        stale_ids = [_rid(r) for r, v in stale if v < fresh[0][1]]
-        other_stale = [_rid(r) for r, v in stale if v >= fresh[0][1]]
+        best, _, best_tr, tr_per_kg = fresh[0]
+        stale_ids = [_rid(r) for r, v, _, _ in stale if v < fresh[0][1]]
+        other_stale = [_rid(r) for r, v, _, _ in stale if v >= fresh[0][1]]
         if other_stale:
             warnings.append(f"stale rates skipped: {', '.join(other_stale)}")
         if len(fresh) == 1:
             warnings.append("single quote, no comparison")
     elif stale:
-        best, _ = stale[0]
-        stale_ids = [_rid(r) for r, _ in stale]
+        best, _, best_tr, tr_per_kg = stale[0]
+        stale_ids = [_rid(r) for r, _, _, _ in stale]
         warnings.append("every rate is stale; ask suppliers for fresh rates before quoting")
     else:
         return Missing(missing=sorted(missing) or ["rates"])
@@ -222,6 +232,10 @@ def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[Freigh
     freight_kg = lines["freight"]
     material_kg = landed[0] - freight_kg
     freight_from_transporter = best.basis == Basis.ex_works and best.freight_per_kg is None
+    if best.basis == Basis.ex_works and not freight_from_transporter:
+        supplier = _norm_place((supplier_cities or {}).get(best.party_id) or "")
+        if supplier and workshop:
+            best_tr, tr_per_kg = route_cost(supplier, workshop)
 
     buf_mat = ZERO if (best.is_firm or not best.is_volatile) else s.buffer_volatile
     buf_fr = (s.buffer_verbal_freight

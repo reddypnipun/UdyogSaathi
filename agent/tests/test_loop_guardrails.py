@@ -1,6 +1,6 @@
 """Agent loop + guardrail tests. Run with NO API key: pytest agent -q
 OWNERS: Pallavi (loop) and Nipun (guardrails)."""
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal as D
 
 import pytest
@@ -10,8 +10,8 @@ from agent.llm import FakeLLM
 from agent.loop import run_agent
 from agent.registry import build_registry
 from agent.store import InMemoryStore
-from shared.models import (AgentEvent, CostLine, Enquiry, EnquiryResult, EventKind, Light, Party, PartyType,
-                           PricePoint, Recipe, StepType)
+from shared.models import (AgentEvent, Basis, CostLine, Enquiry, EnquiryResult, EventKind, Light, Party, PartyType,
+                           PricePoint, Rate, Recipe, StepType)
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +63,10 @@ def test_quote_below_walk_away_is_blocked_G5():
 def test_quote_creates_approval_never_sends_G3():
     s = store()
     s.add_enquiry(Enquiry(id="enq_x", buyer_id="b1", product="steel bracket", qty=500, freight_payer="seller",
-                          created_at=datetime.now()))
+                          outbound_freight_per_piece=D("0"), created_at=datetime.now()))
+    s.add_rate(Rate(id="rate_current", party_id="s1", material="MS angle", rate_per_kg_ex_gst=D("84"),
+                    basis=Basis.delivered, quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 31),
+                    confirmed_by_owner=True))
     s.save_result(fake_result())
     llm = FakeLLM([{"tool": "notify_owner", "input": {"text": "Enquiry costed; telling you before the quote."}},
                    {"tool": "draft_quote", "input": {"enquiry_id": "enq_x", "price_per_piece": "120"}},

@@ -972,7 +972,8 @@ class ControlPlane:
             log.error("directory record refused: its schema name is not a workspace schema")
             raise ControlIntegrityError("refused: a directory record violates its invariants") from None
         return WorkspaceRecord(row.workspace_id, schema,
-                               WorkspaceConfig(owner_phone=row.owner_phone or "", unit_name=row.unit_name),
+                               WorkspaceConfig(owner_phone=row.owner_phone or "", unit_name=row.unit_name,
+                                               city=row.city),
                                row.state, schema_version=int(row.schema_version), generation=int(row.generation),
                                kind=row.kind)
 

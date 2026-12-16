@@ -24,6 +24,13 @@ def test_per_kg_excluded_delivered():
     assert r.rate_per_kg_ex_gst == D("84") and r.basis == Basis.delivered and r.party_id == "s1"
 
 
+def test_grade_and_size_remain_in_comparable_material_key():
+    specified = normalise(q(grade="IS 2062", size="40x40x5"), TODAY, SUP)
+    assert specified.material == "MS angle IS 2062 40x40x5"
+    already_named = normalise(q(material="MS angle 40x40x5", size="40x40x5"), TODAY, SUP)
+    assert already_named.material == "MS angle 40x40x5"
+
+
 def test_per_tonne():
     r = normalise(q(rate=D("78500"), unit="tonne"), TODAY, SUP)
     assert r.rate_per_kg_ex_gst == D("78.5")

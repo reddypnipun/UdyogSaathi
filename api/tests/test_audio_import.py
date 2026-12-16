@@ -235,7 +235,8 @@ def test_a_confirmed_voice_freight_rate_stays_verbal_and_keeps_the_freight_buffe
                                        "valid_until": date.today() + timedelta(days=5)})
                   for r in s.rates_for("MS angle")][:1]
     enq = Enquiry(id="enq_f", buyer_id="b_auto", product="steel bracket", qty=500, created_at=fr.quoted_on)
-    res = cost_enquiry(enq, firm_steel, [fr], recipe, Settings(), date.today())
+    res = cost_enquiry(enq, firm_steel, [fr], recipe, Settings(workshop_city="Unit"), date.today(),
+                       supplier_cities={firm_steel[0].party_id: "Mandi"})
     freight = next(c for c in res.breakdown if c.label == "inbound freight")
     assert res.best_transporter_id == "t_b" and freight.buffer_pct == Settings().buffer_verbal_freight > 0
 

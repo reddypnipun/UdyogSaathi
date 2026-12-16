@@ -62,9 +62,15 @@ def _material(d: QuoteDraft, quoted_on: date, party: Party, kg_per_piece) -> Rat
         per_kg = per_kg / (Decimal("1") + Decimal(d.gst_pct) / Decimal("100"))
 
     valid_until = d.valid_until or quoted_on + timedelta(days=MATERIAL_VALIDITY_DAYS)
+    # Keep the quoted specification in the comparable material key. Every normalized rate uses Rs/kg;
+    # a recipe must name the same specified material before this rate can be used in costing.
+    material = d.material.strip()
+    for detail in (d.grade, d.size):
+        if detail and detail.strip() and detail.strip().casefold() not in material.casefold().split():
+            material += " " + detail.strip()
     return Rate(
         party_id=party.id,
-        material=d.material.strip(),
+        material=material,
         rate_per_kg_ex_gst=per_kg,
         gst_pct=d.gst_pct,
         # Recoverability is the OWNER's tax choice, not something the quote says: a freshly read rate

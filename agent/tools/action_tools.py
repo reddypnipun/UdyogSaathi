@@ -322,12 +322,15 @@ def draft_quote(args: DraftQuoteIn, ctx: ToolContext) -> ToolResult:
     e, r = s.get_enquiry(args.enquiry_id), s.get_result(args.enquiry_id)
     if not e or not r:
         return ToolResult(ok=False, error="cost_enquiry must run first")
-    fresh, stale_problem = _fresh_result(s, e.id, ctx)
-    if stale_problem:
-        return ToolResult(ok=False, error=stale_problem)
     price, problem = _selling_price(args.price_per_piece)
     if problem:
         return ToolResult(ok=False, error=problem)
+    stored_block = guardrails.check_quote(r, price)
+    if stored_block:
+        return ToolResult(ok=False, error=f"[{stored_block.guardrail}] {stored_block.reason}")
+    fresh, stale_problem = _fresh_result(s, e.id, ctx)
+    if stale_problem:
+        return ToolResult(ok=False, error=stale_problem)
     block = guardrails.check_quote(r, price) or guardrails.check_quote(fresh, price)  # G5/G8 on BOTH
     if block:
         return ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")

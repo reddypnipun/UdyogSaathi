@@ -81,7 +81,9 @@ def cost_enquiry_tool(args: CostIn, ctx: ToolContext) -> ToolResult:
     flagged: list[str] = []
     if callable(history_fn):
         rates, flagged = screen_suspicious(rates, history_fn(), recipe.material)
-    out = cost_enquiry(e, rates, s.freight_rates(), recipe, s.settings(), ctx.event.created_at.date())
+    supplier_cities = {r.party_id: party.city if (party := s.get_party(r.party_id)) else None for r in rates}
+    out = cost_enquiry(e, rates, s.freight_rates(), recipe, s.settings(), ctx.event.created_at.date(),
+                       supplier_cities=supplier_cities)
     if isinstance(out, Missing):
         return ToolResult(ok=False, error="missing: " + ", ".join(out.missing))
     out.warnings = flagged + out.warnings
@@ -95,6 +97,12 @@ def price_check_tool(args: PriceIn, ctx: ToolContext) -> ToolResult:
     r = ctx.store.get_result(args.enquiry_id)
     if not r:
         return ToolResult(ok=False, error="run cost_enquiry first")
+    refreshed = cost_enquiry_tool(CostIn(enquiry_id=args.enquiry_id), ctx)
+    if not refreshed.ok:
+        return ToolResult(ok=False, error="current costing unavailable: " + (refreshed.error or "missing inputs"))
+    r = ctx.store.get_result(args.enquiry_id)
+    if r.stale_rate_ids:
+        return ToolResult(ok=False, error="fresh supplier rates are needed before checking profitability")
     return ToolResult(ok=True, data=price_check(r, args.price_per_piece, ctx.store.settings()).model_dump(mode="json"))
 
 

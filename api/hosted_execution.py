@@ -915,7 +915,8 @@ class HostedExecution:
             if record is None or record.state != cp.ACTIVE:
                 return self.repo.release(claim, units=0, reason="workspace_unavailable") or "lost"
             store = FencedStore.wrap(self._stores.store_for(record), lease)
-            identity = BusinessIdentity(record.schema.name, record.config.unit_name)
+            identity = BusinessIdentity(record.schema.name, record.config.unit_name,
+                                        store.settings().workshop_city)
             # Refuse before ANY write (RawInput/enquiry rows below are fenced writes): same usability rule
             # run_with_business_identity applies, checked up front so a nameless workspace fails with no effects.
             from agent import business_identity as _bi

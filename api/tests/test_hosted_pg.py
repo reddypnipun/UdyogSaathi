@@ -332,8 +332,9 @@ def test_t1_a_trial_with_a_real_format_number_gets_no_permission_and_no_approval
             scope.store.add_approval(ApprovalRequest(id="appr_t", run_id="r", action="request_rates", args={},
                                                      preview_text="x", to_party_id=party["id"],
                                                      created_at=datetime.now(timezone.utc)))
+            # Fictional trial approvals are allowed, but this fabricated review never authorizes one.
             assert _call(c, "POST", "/hosted/approvals/appr_t/decide", **h,
-                         json_body={"approved": True, "expected_review": "a" * 64}).status_code == 403
+                         json_body={"approved": True, "expected_review": "a" * 64}).status_code == 409
             assert _call(c, "POST", "/hosted/approvals/appr_t/whatsapp-link", **h).status_code == 403
             assert _call(c, "POST", "/hosted/approvals/appr_t/decide", **h,
                          json_body={"approved": False}).status_code == 200

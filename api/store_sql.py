@@ -217,8 +217,8 @@ recipes = Table(
 # Settings added after T3.1 live in `meta` (key "settings.<field>"), not as settings columns, so databases created
 # before them (Supabase included) open unchanged; a missing key = the model's default.
 META_SETTINGS = ("price_move_threshold_pct",)
-SETTINGS_FIELDS = [f for f in Settings.model_fields  # owner number: config, never stored
-                   if f != "owner_phone" and f not in META_SETTINGS]
+SETTINGS_FIELDS = [f for f in Settings.model_fields  # identity fields: config, never stored
+                   if f not in ("owner_phone", "workshop_city") and f not in META_SETTINGS]
 settings_t = Table(
     "settings", metadata,
     Column("id", Integer, primary_key=True, autoincrement=False),  # one row, id = 1
@@ -628,9 +628,10 @@ class SqlStore:
     schema: Optional[str] = None  # the workspace schema name (str), or None for a legacy single-database store
     _owns_engine = True
 
-    def __init__(self, url: str, owner_phone: str = ""):
+    def __init__(self, url: str, owner_phone: str = "", workshop_city: str | None = None):
         self.url = url
         self._owner_phone = owner_phone
+        self._workshop_city = workshop_city
         self.engine = _make_engine(url)  # an unknown driver or bad URL fails here, loudly; no fallback to memory
         dialect = self.engine.dialect.name
         self._insert = pg.insert if dialect == "postgresql" else sqlite_d.insert
@@ -644,7 +645,8 @@ class SqlStore:
             raise
 
     @classmethod
-    def for_workspace(cls, engine, workspace: WorkspaceSchema, owner_phone: str = "") -> "SqlStore":
+    def for_workspace(cls, engine, workspace: WorkspaceSchema, owner_phone: str = "",
+                      workshop_city: str | None = None) -> "SqlStore":
         """A store for ONE workspace schema on a SHARED runtime engine (PostgreSQL). Borrows the engine: no connection,
         no DDL, no initialisation, no seeding here (that is api.workspace_storage.provision_workspace_schema, on the
         admin engine), and close() never disposes it. Every connection gets a fresh {None: schema} translate map."""
@@ -657,6 +659,7 @@ class SqlStore:
         store.url = None  # never holds a URL
         store.engine = engine
         store._owner_phone = owner_phone
+        store._workshop_city = workshop_city
         store._insert = pg.insert
         store._owns_engine = False
         store.workspace, store.schema = workspace, workspace.name
@@ -668,6 +671,7 @@ class SqlStore:
         no engine at all, so it cannot open, commit or close anything by itself."""
         store = cls.__new__(cls)
         store.url, store.engine, store._owner_phone, store._insert = None, None, "", pg.insert
+        store._workshop_city = None
         store._owns_engine = False
         store.workspace, store.schema = workspace, workspace.name
         return store
@@ -868,18 +872,21 @@ class SqlStore:
         row = c.execute(q.with_for_update() if lock else q).first()  # FOR UPDATE: PostgreSQL row lock; SQLite: no-op
         extra = {r.key.removeprefix("settings."): Decimal(r.value) for r in c.execute(
             select(meta).where(meta.c.key.in_([f"settings.{f}" for f in META_SETTINGS]))).all()}
+        city_row = c.execute(select(meta.c.value).where(meta.c.key == "settings.workshop_city")).first()
+        city = (city_row.value or None) if city_row is not None else self._workshop_city
         if row is None:
-            return Settings(owner_phone=self._owner_phone, **extra)
-        return _model(Settings, row, owner_phone=self._owner_phone, **extra)
+            return Settings(owner_phone=self._owner_phone, workshop_city=city, **extra)
+        return _model(Settings, row, owner_phone=self._owner_phone, workshop_city=city, **extra)
 
     def settings(self):
         with self._read() as c:
             return self._settings_in(c)
 
     def _write_settings(self, c: Connection, settings: Settings) -> None:
-        self._upsert(c, settings_t, {"id": 1, **_values(settings, exclude=("owner_phone", *META_SETTINGS))}, "id")
+        self._upsert(c, settings_t, {"id": 1, **_values(settings, exclude=("owner_phone", "workshop_city", *META_SETTINGS))}, "id")
         for f in META_SETTINGS:
             self._upsert(c, meta, {"key": f"settings.{f}", "value": str(getattr(settings, f))}, "key")
+        self._upsert(c, meta, {"key": "settings.workshop_city", "value": settings.workshop_city or ""}, "key")
 
     def save_settings(self, settings: Settings) -> None:
         """The business settings, row id 1 (+ META_SETTINGS in meta). settings.owner_phone is ignored: the owner
@@ -1091,7 +1098,7 @@ class SqlStore:
             for r in s["recipes"]:
                 self._insert_ignore(c, recipes, _values(r), "product")
             self._insert_ignore(c, settings_t, {"id": 1, **_values(
-                s["settings"], exclude=("owner_phone", *META_SETTINGS))}, "id")
+                s["settings"], exclude=("owner_phone", "workshop_city", *META_SETTINGS))}, "id")
             self._seed_rates(c, s["rates"])
             self._seed_freight(c, s["freight"])
             c.execute(meta.insert().values(key=s["marker"], value=datetime.now().isoformat()))

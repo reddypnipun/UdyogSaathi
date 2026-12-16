@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { basisLabel, rateStatus } from "./procurement.ts";
+import { basisLabel, bestLandedIds, rateStatus } from "./procurement.ts";
 import type { RateRow } from "./types.ts";
 
 function rate(overrides: Partial<RateRow> = {}): RateRow {
@@ -34,4 +34,17 @@ test("basisLabel uses plain words and preserves unknown contract values", () => 
   assert.equal(basisLabel("delivered"), "Delivered");
   assert.equal(basisLabel("ex_works"), "Ex-works");
   assert.equal(basisLabel("future_basis"), "future_basis");
+});
+
+test("best landed is selected separately for each material specification", () => {
+  const rows = [
+    rate({ id: "a", material: "TMT 12mm", landed_per_kg: "65", confirmed_by_owner: true }),
+    rate({ id: "b", material: "TMT 12mm", landed_per_kg: "62", confirmed_by_owner: true }),
+    rate({ id: "c", material: "TMT 16mm", landed_per_kg: "70", confirmed_by_owner: true }),
+    rate({ id: "d", material: "TMT 16mm", landed_per_kg: "50", confirmed_by_owner: false }),
+    rate({ id: "e", material: "TMT 12mm", landed_per_kg: "40", confirmed_by_owner: true, stale: true }),
+    rate({ id: "f", material: "TMT 16mm", landed_per_kg: "45", confirmed_by_owner: true, rejected_by_owner: true }),
+  ];
+  assert.deepEqual([...bestLandedIds(rows, new Set())].sort(), ["b", "c"]);
+  assert.deepEqual([...bestLandedIds(rows, new Set(["b"]))].sort(), ["a", "c"]);
 });

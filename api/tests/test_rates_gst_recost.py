@@ -222,6 +222,43 @@ def test_gst_flip_after_costing_blocks_draft_on_stale_result(store):
     assert ok.ok is True, ok
 
 
+def test_result_and_slider_recost_current_inputs_without_llm(store, monkeypatch):
+    _enquiry(store)
+    assert client.post("/enquiries/enq_acc/recost", json={}).status_code == 200
+    def no_llm(*args, **kwargs):
+        raise AssertionError("a costing read called an LLM")
+    monkeypatch.setattr(api.deps, "get_llm", no_llm)
+    store.rates[0].rate_per_kg_ex_gst = D("90")
+    assert client.get("/enquiries/enq_acc/result").json()["expected_cost"] == "104.00"
+    store.save_recipe(Recipe(product="steel bracket", material="MS angle", kg_per_piece=D("1"),
+                             conversion_cost_per_piece=D("32")))
+    assert client.get("/enquiries/enq_acc/result").json()["expected_cost"] == "122.00"
+    store.save_settings(store.settings().model_copy(update={"floor_pct": D("0.20")}))
+    assert client.get("/enquiries/enq_acc/price?p=155").json()["light"] == "amber"
+    assert store.get_result("enq_acc").expected_cost == D("100.00")  # read-only recost
+
+
+def test_agent_price_check_refreshes_stale_saved_result(store):
+    from agent.tools.math_tools import PriceIn, price_check_tool
+    _enquiry(store)
+    assert client.post("/enquiries/enq_acc/recost", json={}).status_code == 200
+    _fix_gst_non_recoverable()
+    ctx = ToolContext(run_id="price_current", event=AgentEvent(id="price_current", kind=EventKind.owner_message,
+                      created_at=datetime.now(timezone.utc)), store=store, llm=None, settings=store.settings(),
+                      seen_numbers=set())
+    out = price_check_tool(PriceIn(enquiry_id="enq_acc", price_per_piece=D("120")), ctx)
+    assert out.ok and out.data["light"] == "red"
+    assert store.get_result("enq_acc").expected_cost == D("112.24")
+
+
+def test_unavailable_current_rate_hides_old_profitability(store, monkeypatch):
+    _enquiry(store)
+    assert client.post("/enquiries/enq_acc/recost", json={}).status_code == 200
+    monkeypatch.setattr(api.main, "_today", lambda: TODAY + timedelta(days=60))
+    assert client.get("/enquiries/enq_acc/result").status_code == 409
+    assert client.get("/enquiries/enq_acc/price?p=140").status_code == 409
+
+
 def test_recost_works_without_any_llm(store, monkeypatch):
     """Deterministic recosting is independent of FakeLLM/Gemini: no LLM is constructed or called."""
     _enquiry(store, eid="enq_nollm", freight_payer="seller")
@@ -250,6 +287,22 @@ def test_set_gst_claimable_on_sql_store(tmp_path):
         assert s.set_gst_claimable("rate_nope", True) is None
     finally:
         s.close()
+
+
+def test_workshop_city_uses_directory_default_and_persisted_owner_change(tmp_path):
+    from api.store_sql import SqlStore
+    url = f"sqlite:///{(tmp_path / 'city.db').as_posix()}"
+    s = SqlStore(url, workshop_city="Pune")
+    try:
+        assert s.settings().workshop_city == "Pune"
+        s.save_settings(s.settings().model_copy(update={"workshop_city": "Ludhiana"}))
+    finally:
+        s.close()
+    reopened = SqlStore(url, workshop_city="Pune")
+    try:
+        assert reopened.settings().workshop_city == "Ludhiana"
+    finally:
+        reopened.close()
 
 
 def test_recost_unknown_enquiry_404(store):
