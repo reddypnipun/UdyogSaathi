@@ -108,15 +108,27 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
     [rates]
   );
 
-  const decide = async (id: string, confirm: boolean) => {
+  const decide = async (id: string, confirm: boolean, gstClaimable?: boolean) => {
     setDeciding((current) => new Set(current).add(id));
     setDecisionNote("");
     try {
-      await scoped("POST", `/hosted/rates/${encodeURIComponent(id)}/${confirm ? "confirm" : "reject"}`);
+      await scoped("POST", `/hosted/rates/${encodeURIComponent(id)}/${confirm ? "confirm" : "reject"}`,
+        gstClaimable === undefined ? undefined : { gst_claimable: gstClaimable });
       await load(material, includeRejected);
       setDecisionNote(confirm ? "Rate confirmed for costing." : "Rate rejected; it will not be used for costing.");
     } catch (e) { setDecisionNote(`Could not decide rate: ${errorText(e)}`); }
     finally { setDeciding((current) => { const next = new Set(current); next.delete(id); return next; }); }
+  };
+
+  // Confirming a NEW supplier rate needs the owner's explicit GST-recoverability choice (the API
+  // refuses without it, 422 — recoverability is never assumed). The choice panel below sends it with
+  // the confirmation in one request; the treatment is written in the same transaction as the confirm.
+  const [confirmingRate, setConfirmingRate] = useState<RateRow | null>(null);
+  const confirmWithGst = async (claimable: boolean) => {
+    if (!confirmingRate) return;
+    const rate = confirmingRate;
+    setConfirmingRate(null);
+    await decide(rate.id, true, claimable);
   };
 
   // Guarded GST correction: the owner confirms the change first; the API returns the previous treatment
@@ -211,6 +223,29 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
         </p>
       )}
       {decisionNote && <p role="status" className="h-info-note">{decisionNote}</p>}
+      {confirmingRate && (
+        <section className="h-card space-y-3 border-[var(--h-info-line)] p-4" aria-labelledby="gst-choice-title">
+          <h2 id="gst-choice-title" className="text-base font-bold text-[var(--h-navy)]">
+            Confirm {confirmingRate.party_name ?? confirmingRate.party_id}&apos;s {confirmingRate.material} rate — is its GST recoverable?
+          </h2>
+          <p className="h-help">
+            Base Rs {confirmingRate.rate_per_kg_ex_gst}/kg{confirmingRate.gst_pct != null ? `, GST ${confirmingRate.gst_pct}% (Rs ${confirmingRate.gst_per_kg ?? "?"}/kg)` : ""}.
+            Recoverable GST is excluded from costing rates; GST that is not recoverable is included in them.
+            This choice is required to confirm the rate and can be corrected later.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="h-btn h-btn-primary h-btn-sm" onClick={() => void confirmWithGst(true)}>
+              Confirm — GST recoverable
+            </button>
+            <button type="button" className="h-btn h-btn-secondary h-btn-sm" onClick={() => void confirmWithGst(false)}>
+              Confirm — GST not recoverable
+            </button>
+            <button type="button" className="h-btn h-btn-ghost h-btn-sm" onClick={() => setConfirmingRate(null)}>
+              Cancel
+            </button>
+          </div>
+        </section>
+      )}
       {loading && (
         <p role="status" className="h-help flex items-center gap-2">
           <Loader2 className="size-4 animate-spin" aria-hidden /> Loading rates from the workspace…
@@ -231,7 +266,7 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
             <p className="h-help">Quoted prices, GST and engine calculated landed costs, grouped by material</p>
           </div>
           <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced}
-            confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate.id, true) : undefined}
+            confirming={deciding} onConfirm={isOwner ? (rate) => setConfirmingRate(rate) : undefined}
             onReject={isOwner ? (rate) => void decide(rate.id, false) : undefined}
             onGstTreatment={isOwner ? (rate, claimable) => void setGstTreatment(rate, claimable) : undefined} />
         </section>

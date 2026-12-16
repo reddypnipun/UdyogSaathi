@@ -22,14 +22,45 @@ def test_owner_can_confirm_once_and_member_cannot_decide(tmp_path):
         rate_id = desk.store.add_rate(rate)
         desk.add_member()
         with pytest.raises(ConsequentialRefused):
-            decide_rate(desk.scope(member=True), desk.cp, rate_id, True, clock=desk.clock)
+            decide_rate(desk.scope(member=True), desk.cp, rate_id, True, gst_claimable=False, clock=desk.clock)
         assert not desk.store.get_rate(rate_id).confirmed_by_owner
-        assert decide_rate(desk.scope(), desk.cp, rate_id, True, clock=desk.clock)["status"] == "confirmed"
+        # Confirming a NEW material rate without the owner's explicit GST choice is refused (422) and
+        # confirms nothing: recoverability is never silently assumed from the model default.
+        with pytest.raises(HTTPException) as no_choice:
+            decide_rate(desk.scope(), desk.cp, rate_id, True, clock=desk.clock)
+        assert no_choice.value.status_code == 422
+        assert not desk.store.get_rate(rate_id).confirmed_by_owner
+        out = decide_rate(desk.scope(), desk.cp, rate_id, True, gst_claimable=False, clock=desk.clock)
+        assert out["status"] == "confirmed" and out["gst_claimable"] is False
+        assert desk.store.get_rate(rate_id).gst_claimable is False  # written in the same transaction
         assert decide_rate(desk.scope(), desk.cp, rate_id, True, clock=desk.clock)["status"] == "already_confirmed"
+        # A GST choice bundled with a re-confirm must not silently change the stored treatment.
+        with pytest.raises(HTTPException) as re_choice:
+            decide_rate(desk.scope(), desk.cp, rate_id, True, gst_claimable=True, clock=desk.clock)
+        assert re_choice.value.status_code == 409
+        assert desk.store.get_rate(rate_id).gst_claimable is False
         with pytest.raises(HTTPException) as conflict:
             decide_rate(desk.scope(), desk.cp, rate_id, False, clock=desk.clock)
         assert conflict.value.status_code == 409
         assert desk.store.get_rate(rate_id).confirmed_by_owner
+    finally:
+        desk.close()
+
+
+def test_freight_confirmation_needs_no_gst_choice(tmp_path):
+    from shared.models import FreightRate
+    desk = Desk(tmp_path)
+    try:
+        party = desk.add_party()
+        freight = FreightRate(party_id=party.id, route_from="A", route_to="B", trip_rate=Decimal("1000"),
+                              capacity_kg=Decimal("500"), quoted_on=date(2026, 12, 15),
+                              valid_until=date(2027, 1, 15))
+        freight_id = desk.store.add_rate(freight)
+        with pytest.raises(HTTPException) as wrong:
+            decide_rate(desk.scope(), desk.cp, freight_id, True, gst_claimable=True, clock=desk.clock)
+        assert wrong.value.status_code == 422
+        assert not desk.store.get_rate(freight_id).confirmed_by_owner
+        assert decide_rate(desk.scope(), desk.cp, freight_id, True, clock=desk.clock)["status"] == "confirmed"
     finally:
         desk.close()
 

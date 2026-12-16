@@ -21,7 +21,14 @@ log = logging.getLogger(__name__)
 RATE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
 
 
-def _decide(request: Request, rate_id: str, confirm: bool):
+class GstChoiceIn(BaseModel):
+    """The owner's explicit GST-recoverability choice, required to CONFIRM a new material rate.
+    Optional in the schema so freight confirmations (which must not carry it) and already-decided
+    replays can omit the body; the handler enforces presence for awaiting material rates."""
+    gst_claimable: bool | None = None
+
+
+def _decide(request: Request, rate_id: str, confirm: bool, gst_claimable: bool | None = None):
     scope = wc.require_scope()
     runtime = wc.active_runtime(request.app)
     if (runtime is None or scope.principal is None or not isinstance(scope.store, SqlStore)
@@ -30,7 +37,7 @@ def _decide(request: Request, rate_id: str, confirm: bool):
     try:
         with runtime.operation():
             result = decide_rate(scope, runtime.authenticator.control, rate_id, confirm,
-                                 clock=clock_of(runtime.authenticator))
+                                 gst_claimable=gst_claimable, clock=clock_of(runtime.authenticator))
             if result["status"] == "rejected" and runtime.execution is not None:
                 try:
                     _queue_rejection_followup(scope, runtime, rate_id)
@@ -46,16 +53,48 @@ def _decide(request: Request, rate_id: str, confirm: bool):
         raise HTTPException(503, "rate decision temporarily unavailable") from None
 
 
-def decide_rate(scope, control, rate_id: str, confirm: bool, *, clock):
-    """One original guarded rate decision inside the hosted atomic owner authorization boundary."""
+def decide_rate(scope, control, rate_id: str, confirm: bool, *, gst_claimable: bool | None = None, clock):
+    """One original guarded rate decision inside the hosted atomic owner authorization boundary.
+
+    Confirming a NEW material rate requires the owner's explicit GST-recoverability choice
+    (`gst_claimable`): recoverability is never silently assumed from the model default. The choice is
+    written in the SAME transaction as the confirmation, so there is no window in which the rate is
+    confirmed with an unchosen treatment. Already-confirmed rates keep their stored treatment (the
+    guarded gst-treatment correction is the only way to change it, and it is never combined with a
+    re-confirm); freight rates have no GST treatment and must not carry the choice."""
     if not isinstance(rate_id, str) or not RATE_ID.fullmatch(rate_id):
         raise HTTPException(404, "rate not found")
     if not isinstance(scope.store, SqlStore) or scope.store.workspace is None:
         raise HTTPException(403, "rate decision unavailable")
+    if not confirm and gst_claimable is not None:
+        raise HTTPException(422, "a GST choice only applies when confirming a material rate")
+    from sqlalchemy import update as sa_update
     with authorized_write(control, scope, scope.store, capability=wc.DECIDE, clock=clock) as conn:
+        material = conn.execute(select(rates.c.gst_claimable, rates.c.confirmed_by_owner,
+                                       rates.c.rejected_by_owner)
+                                .where(rates.c.id == rate_id)).first()
+        if material is not None and confirm and not material.confirmed_by_owner \
+                and not material.rejected_by_owner:
+            if gst_claimable is None:
+                raise HTTPException(422, "choose whether GST on this rate is recoverable before "
+                                         "confirming it; it is not assumed")
+            conn.execute(sa_update(rates).where(rates.c.id == rate_id)
+                         .values(gst_claimable=bool(gst_claimable)))
+        elif material is not None and confirm and material.confirmed_by_owner \
+                and gst_claimable is not None:
+            raise HTTPException(409, "rate already confirmed; change its GST treatment with the "
+                                     "gst-treatment correction instead")
+        if gst_claimable is not None and confirm and material is None:
+            freight_row = conn.execute(select(freight_rates.c.id).where(
+                freight_rates.c.id == rate_id)).first()
+            if freight_row is not None:
+                raise HTTPException(422, "a GST choice only applies to material rates")
         for table in (rates, freight_rates):
             if conn.execute(decide_statement(table, rate_id, confirm)).rowcount == 1:
-                return {"ok": True, "status": "confirmed" if confirm else "rejected"}
+                out = {"ok": True, "status": "confirmed" if confirm else "rejected"}
+                if confirm and gst_claimable is not None and table is rates:
+                    out["gst_claimable"] = bool(gst_claimable)
+                return out
         for table in (rates, freight_rates):
             row = conn.execute(select(table.c.confirmed_by_owner, table.c.rejected_by_owner)
                                .where(table.c.id == rate_id)).first()
@@ -86,10 +125,11 @@ def _queue_rejection_followup(scope, runtime, rate_id: str):
 
 
 @router.post("/hosted/rates/{rate_id}/confirm")
-async def confirm(request: Request, rate_id: str):
+async def confirm(request: Request, rate_id: str, body: GstChoiceIn | None = None):
     if not wc.is_hosted():
         raise HTTPException(404)
-    return await run_in_threadpool(wc.bind_to_current_context(_decide), request, rate_id, True)
+    return await run_in_threadpool(wc.bind_to_current_context(_decide), request, rate_id, True,
+                                   body.gst_claimable if body else None)
 
 
 @router.post("/hosted/rates/{rate_id}/reject")

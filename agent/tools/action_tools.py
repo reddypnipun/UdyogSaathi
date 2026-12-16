@@ -283,15 +283,52 @@ def _selling_price(price: Decimal) -> tuple[Optional[Decimal], Optional[str]]:
     return exact, None
 
 
+class _DryStore:
+    """Store view for a dry re-cost inside draft_quote: reads delegate, save_result is captured, not written."""
+
+    def __init__(self, store):
+        self._store, self.saved = store, {}
+
+    def save_result(self, result):
+        self.saved[result.enquiry_id] = result
+
+    def __getattr__(self, name):
+        return getattr(self._store, name)
+
+
+def _fresh_result(s, enquiry_id: str, ctx: ToolContext):
+    """Re-cost the enquiry NOW (today's confirmed rates, GST treatments and settings), dry, through the
+    agent's own cost_enquiry tool. Returns (fresh EnquiryResult, None) or (None, refusal). A GST-treatment
+    correction, a new/stale rate or a settings change since the stored result was saved therefore cannot
+    let a quote proceed on an outdated costing: draft_quote requires the price to clear BOTH the stored
+    result's floor (existing behaviour) and the fresh one's, and the fresh result replaces the stored one
+    so every later reader (dashboard, price check, approval) agrees with what was drafted."""
+    from agent.tools.math_tools import CostIn, cost_enquiry_tool
+    from dataclasses import replace as dc_replace
+    dry = _DryStore(s)
+    res = cost_enquiry_tool(CostIn(enquiry_id=enquiry_id), dc_replace(ctx, store=dry))
+    if not res.ok:
+        return None, (f"cannot draft a quote on a stale costing: the enquiry cannot be costed now "
+                      f"({res.error}); recost it first")
+    fresh = dry.saved.get(enquiry_id)
+    if fresh is None:
+        return None, "cannot draft a quote: the fresh costing returned no result"
+    s.save_result(fresh)
+    return fresh, None
+
+
 def draft_quote(args: DraftQuoteIn, ctx: ToolContext) -> ToolResult:
     s = ctx.store
     e, r = s.get_enquiry(args.enquiry_id), s.get_result(args.enquiry_id)
     if not e or not r:
         return ToolResult(ok=False, error="cost_enquiry must run first")
+    fresh, stale_problem = _fresh_result(s, e.id, ctx)
+    if stale_problem:
+        return ToolResult(ok=False, error=stale_problem)
     price, problem = _selling_price(args.price_per_piece)
     if problem:
         return ToolResult(ok=False, error=problem)
-    block = guardrails.check_quote(r, price)  # G5/G8 first: a missing UNIT_NAME never hides them
+    block = guardrails.check_quote(r, price) or guardrails.check_quote(fresh, price)  # G5/G8 on BOTH
     if block:
         return ToolResult(ok=False, error=f"[{block.guardrail}] {block.reason}")
     unit, problem = unit_name(s)
@@ -308,7 +345,8 @@ def draft_quote(args: DraftQuoteIn, ctx: ToolContext) -> ToolResult:
     text, spans, problem = _render_quote(s, e, buyer, price, valid_until, unit)
     if problem:
         return ToolResult(ok=False, error=problem)
-    leak = guardrails.check_outbound_fields(text, confidential_values(r), spans)
+    leak = guardrails.check_outbound_fields(
+        text, list(confidential_values(r)) + list(confidential_values(fresh)), spans)
     if leak:
         return ToolResult(ok=False, error=f"[{leak.guardrail}] {leak.reason}")
     a = ApprovalRequest(id=s.new_id("appr"), run_id=ctx.run_id, action="send_quote", to_party_id=buyer.id,

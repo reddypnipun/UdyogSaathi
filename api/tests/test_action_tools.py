@@ -665,7 +665,10 @@ def test_product_is_written_with_its_recipe_name(store, product):
 def test_a_product_without_a_recipe_is_refused(store, product):
     store.add_enquiry(_enquiry("enq_n", product=product))
     store.save_result(_result("enq_n"))
-    assert refused(store, quote(store, enquiry_id="enq_n"), "product")
+    # draft_quote now re-costs first (stale-result guard), so the refusal surfaces as the missing
+    # recipe from the fresh costing rather than the later trusted-name render check. Still refused,
+    # still no approval created (asserted by `refused`).
+    assert refused(store, quote(store, enquiry_id="enq_n"), "recipe")
 
 
 # ================================================================ quote expiry at approval time

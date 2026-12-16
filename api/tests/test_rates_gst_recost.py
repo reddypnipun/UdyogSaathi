@@ -199,6 +199,44 @@ def test_seller_freight_missing_then_recost_without_duplicate(store):
     assert client.get("/enquiries/enq_seller/costing-diagnosis").json()["state"] == "costed"
 
 
+def test_gst_flip_after_costing_blocks_draft_on_stale_result(store):
+    """Cost with GST recoverable (floor ~117.65), then the owner corrects the rate to non-recoverable.
+    A draft at Rs 120 clears the STALE stored floor but not the fresh one (132.05): draft_quote must
+    re-cost first, refuse, and leave the refreshed result stored — never proceed on outdated numbers."""
+    _enquiry(store)
+    store.rates[0].id = "rate_acc"
+    res = client.post("/enquiries/enq_acc/recost", json={}).json()
+    assert res["worst_cost"] == "100.00"  # claimable: GST excluded (0.8*85 + 32)
+
+    _fix_gst_non_recoverable()  # owner correction AFTER the costing was saved
+    ev = AgentEvent(id="ev_stale", kind=EventKind.owner_message, created_at=datetime.now(timezone.utc))
+    ctx = ToolContext(run_id="run_stale", event=ev, store=store, llm=None, settings=store.settings(),
+                      seen_numbers=set())
+    blocked = draft_quote(DraftQuoteIn(enquiry_id="enq_acc", price_per_piece=D("120")), ctx)
+    assert blocked.ok is False and blocked.pending_approval_id is None
+    assert store.list_approvals() == []
+    refreshed = client.get("/enquiries/enq_acc/result").json()
+    assert refreshed["worst_cost"] == "112.24" and refreshed["walk_away"] == "132.05"
+    # And a price that clears the FRESH floor drafts normally.
+    ok = draft_quote(DraftQuoteIn(enquiry_id="enq_acc", price_per_piece=D("140")), ctx)
+    assert ok.ok is True, ok
+
+
+def test_recost_works_without_any_llm(store, monkeypatch):
+    """Deterministic recosting is independent of FakeLLM/Gemini: no LLM is constructed or called."""
+    _enquiry(store, eid="enq_nollm", freight_payer="seller")
+    def boom(*a, **kw):
+        raise AssertionError("an LLM was constructed during recost")
+    monkeypatch.setattr(api.deps, "get_llm", boom)
+    monkeypatch.setattr(api.deps, "require_agent", boom)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("USE_FAKE_LLM", raising=False)
+    diag = client.get("/enquiries/enq_nollm/costing-diagnosis")
+    assert diag.status_code == 200 and diag.json()["missing"] == ["outbound_freight_per_piece"]
+    ok = client.post("/enquiries/enq_nollm/recost", json={"outbound_freight_per_piece": "5"})
+    assert ok.status_code == 200 and ok.json()["worst_cost"] == "105.00"
+
+
 def test_set_gst_claimable_on_sql_store(tmp_path):
     from api.store_sql import SqlStore
     s = SqlStore(f"sqlite:///{(tmp_path / 'gst.db').as_posix()}", owner_phone=OWNER)

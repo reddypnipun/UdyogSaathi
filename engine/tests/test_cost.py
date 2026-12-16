@@ -69,6 +69,31 @@ def test_ex_works_takes_the_cheapest_transporter_for_the_whole_order():
     assert res.worst_cost == D("100.00")  # written freight, firm steel: no buffers
 
 
+def test_unrelated_cheaper_route_is_never_used_for_costing():
+    # Related: Mandi -> Ludhiana unit, expensive. Unrelated: Delhi -> Jaipur, much cheaper per kg.
+    # The enquiry place is Ludhiana, so only the related route may be costed.
+    related = FreightRate(party_id="t_related", route_from="Mandi Gobindgarh", route_to="Ludhiana unit",
+                          trip_rate=D("1800"), loading=D("200"), capacity_kg=D("1000"), is_verbal=False,
+                          quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 31))
+    unrelated = FreightRate(party_id="t_cheap_far", route_from="Delhi", route_to="Jaipur",
+                            trip_rate=D("500"), capacity_kg=D("1000"), is_verbal=False,
+                            quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 31))
+    res = cost_enquiry(enq(place="Ludhiana"), [rate("far", "80", basis=Basis.ex_works, is_firm=True)],
+                       [unrelated, related], RECIPE, S, TODAY)
+    assert res.best_transporter_id == "t_related"
+    assert res.expected_cost == D("100.00")  # 0.8 * (80 + 2000/400) + 32: the RELATED trip, not the cheap one
+    assert any("t_cheap_far" in w and "other routes left out" in w for w in res.warnings)
+
+
+def test_only_unrelated_freight_is_missing_not_costed_on_the_wrong_route():
+    unrelated = FreightRate(party_id="t_cheap_far", route_from="Delhi", route_to="Jaipur",
+                            trip_rate=D("500"), capacity_kg=D("1000"), is_verbal=False,
+                            quoted_on=date(2026, 12, 1), valid_until=date(2026, 12, 31))
+    out = cost_enquiry(enq(place="Ludhiana"), [rate("far", "80", basis=Basis.ex_works, is_firm=True)],
+                       [unrelated], RECIPE, S, TODAY)
+    assert isinstance(out, Missing) and out.missing == ["freight_per_kg"]
+
+
 def test_verbal_freight_gets_the_freight_buffer():
     res = cost_enquiry(enq(), [rate("far", "80", basis=Basis.ex_works, is_firm=True)],
                        [truck("tA", "1800", "200", verbal=True)], RECIPE, S, TODAY)

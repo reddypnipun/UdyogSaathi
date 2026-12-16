@@ -58,6 +58,17 @@ def _rid(r: Rate) -> str:
     return r.id or r.party_id
 
 
+def _norm_place(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _route_matches(route_to: str, place_norm: str) -> bool:
+    """True when a freight quote's destination is the enquiry place: normalised equality, or the place
+    as a whole phrase inside the destination ("Ludhiana" in "Ludhiana unit"). No fuzzy guessing."""
+    dest = f" {_norm_place(route_to)} "
+    return dest == f" {place_norm} " or f" {place_norm} " in dest
+
+
 def _order_freight_per_kg(f: FreightRate, total_kg: Decimal) -> Decimal:
     """Freight per kg for a whole order: as many trips as the load needs, divided by the ACTUAL kg moved."""
     trips = Decimal(math.ceil(total_kg / f.capacity_kg))
@@ -150,8 +161,21 @@ def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[Freigh
     else:
         outbound = ZERO
 
-    # --- inbound freight: cheapest fresh transporter for the whole order
+    # --- inbound freight: cheapest fresh transporter for the whole order, on a MATCHING route only.
+    # Route relevance: when the enquiry states its place, only quotes whose destination is that place
+    # are eligible (normalised equality, or the place as a whole phrase inside the destination, e.g.
+    # place "Ludhiana" matches route_to "Ludhiana unit"). A cheaper quote for an unrelated route is
+    # NEVER used for costing; excluded fresh quotes are named in warnings. With no place stated every
+    # fresh quote is eligible (the historical behaviour, kept for enquiries that carry no place).
     fresh_freight = [f for f in freight_rates if f.valid_until >= today]
+    if enquiry.place:
+        place_norm = _norm_place(enquiry.place)
+        related = [f for f in fresh_freight if _route_matches(f.route_to, place_norm)]
+        unrelated = [f for f in fresh_freight if not _route_matches(f.route_to, place_norm)]
+        if unrelated:
+            names = ", ".join(f"{f.party_id} ({f.route_from} to {f.route_to})" for f in unrelated)
+            warnings.append(f"transporter quotes for other routes left out for {enquiry.place}: {names}")
+        fresh_freight = related
     best_tr: Optional[FreightRate] = None
     tr_per_kg: Optional[Decimal] = None
     if fresh_freight:
