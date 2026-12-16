@@ -33,7 +33,15 @@ def build_from_environment(*, start_workers: bool = True):
         _shared = {}
         def _factory():
             if "client" not in _shared:
-                _shared["client"] = FakeLLM([{"text": "Noted."}]) if fake else GeminiLLM()
+                if fake:
+                    # The local offline LLM, not a plain scripted FakeLLM: a hosted enquiry_created job
+                    # must deterministically call cost_enquiry (engine maths, law 1) instead of ending
+                    # the turn with "Noted." and leaving the enquiry "Not costed yet" forever. Same
+                    # class api.deps uses for USE_FAKE_LLM=1 locally.
+                    from api.deps import _offline_llm_class
+                    _shared["client"] = _offline_llm_class()()
+                else:
+                    _shared["client"] = GeminiLLM()
             return _shared["client"]
         llm_factory = _factory
 

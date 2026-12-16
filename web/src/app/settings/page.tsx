@@ -97,7 +97,7 @@ export default function SettingsPage() {
               <PctField
                 id="cushion"
                 label="Cushion above the floor"
-                help="Margins inside this band show amber: Go with care."
+                help="Margins inside this band show amber: Proceed with care."
                 value={cushion}
                 onChange={(v) => {
                   setCushion(v);

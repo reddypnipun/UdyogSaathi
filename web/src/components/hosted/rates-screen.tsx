@@ -1,11 +1,11 @@
 "use client";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, RefreshCw, Search, TriangleAlert } from "lucide-react";
-import { SupplierComparisonList } from "@/components/procurement/supplier-comparison";
+import { FreightComparisonList, SupplierComparisonList } from "@/components/procurement/supplier-comparison";
 import { MarketBenchmarkCard } from "@/components/procurement/market-benchmark";
 import { rateStatus } from "@/lib/procurement";
 import { hostedClient as client } from "@/lib/hosted/runtime";
-import type { Alert, MarketQuote, Party, RateRow } from "@/lib/types";
+import type { Alert, FreightRow, MarketQuote, Party, RateRow } from "@/lib/types";
 import { dateTimeOf } from "@/lib/format";
 import { errorText, scoped } from "./shared";
 
@@ -31,8 +31,12 @@ export function replacedRateIds(rates: RateRow[]): Set<string> {
   return out;
 }
 
+type KindFilter = "all" | "suppliers" | "transporters";
+
 export function RatesScreen({ marketEnabled = false, isOwner = false }: { marketEnabled?: boolean; isOwner?: boolean }) {
   const [rates, setRates] = useState<RateRow[]>([]);
+  const [freightRates, setFreightRates] = useState<FreightRow[]>([]);
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [parties, setParties] = useState<Record<string, Party>>({});
   const [material, setMaterial] = useState("");
   const [includeRejected, setIncludeRejected] = useState(false);
@@ -59,13 +63,15 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
       include_rejected: rejected ? "true" : "false",
     });
     if (mat.trim()) qs.set("material", mat.trim());
-    const [rows, partyRows] = await Promise.all([
+    const [rows, freightRows, partyRows] = await Promise.all([
       scoped<RateRow[]>("GET", `/rates?${qs.toString()}`),
+      scoped<FreightRow[]>("GET", `/freight-rates?${qs.toString()}`).catch(() => [] as FreightRow[]),
       scoped<Party[]>("GET", "/parties").catch(() => [] as Party[]),
     ]);
     if (!client.isCurrent(epoch)) return;
     void scoped<Alert[]>("GET", "/alerts").then((a) => { if (client.isCurrent(epoch)) setAlerts(a); }).catch(() => {});
     setRates(rows);
+    setFreightRates(freightRows);
     setParties(Object.fromEntries(partyRows.map((p) => [p.id, p])));
   }, []);
 
@@ -81,9 +87,17 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
   }, []);
 
   const live = rates;
+  // Compare like with like: awaiting first, then grouped by material, cheapest effective landed first within it.
   const rows = useMemo(() => [...live].sort((a, b) =>
-    Number(rateStatus(b) === "awaiting") - Number(rateStatus(a) === "awaiting") || landedKey(a) - landedKey(b)
+    Number(rateStatus(b) === "awaiting") - Number(rateStatus(a) === "awaiting") ||
+    a.material.localeCompare(b.material) || landedKey(a) - landedKey(b)
   ), [live]);
+  const freightRowsSorted = useMemo(() => [...freightRates].sort((a, b) => {
+    const route = `${a.route_from}→${a.route_to}`.localeCompare(`${b.route_from}→${b.route_to}`);
+    const pa = a.per_kg_at_capacity != null ? Number(a.per_kg_at_capacity) : Number.POSITIVE_INFINITY;
+    const pb = b.per_kg_at_capacity != null ? Number(b.per_kg_at_capacity) : Number.POSITIVE_INFINITY;
+    return route || pa - pb;
+  }), [freightRates]);
   const replaced = useMemo(() => replacedRateIds(live), [live]);
   const best = rows.find(
     (r) => rateStatus(r) === "confirmed" && !replaced.has(r.id) && landedKey(r) !== Number.POSITIVE_INFINITY
@@ -94,14 +108,29 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
     [rates]
   );
 
-  const decide = async (rate: RateRow, confirm: boolean) => {
-    setDeciding((current) => new Set(current).add(rate.id));
+  const decide = async (id: string, confirm: boolean) => {
+    setDeciding((current) => new Set(current).add(id));
     setDecisionNote("");
     try {
-      await scoped("POST", `/hosted/rates/${encodeURIComponent(rate.id)}/${confirm ? "confirm" : "reject"}`);
+      await scoped("POST", `/hosted/rates/${encodeURIComponent(id)}/${confirm ? "confirm" : "reject"}`);
       await load(material, includeRejected);
       setDecisionNote(confirm ? "Rate confirmed for costing." : "Rate rejected; it will not be used for costing.");
     } catch (e) { setDecisionNote(`Could not decide rate: ${errorText(e)}`); }
+    finally { setDeciding((current) => { const next = new Set(current); next.delete(id); return next; }); }
+  };
+
+  // Guarded GST correction: the owner confirms the change first; the API returns the previous treatment
+  // and historical rows are never rewritten silently. Recost enquiries afterwards to apply it in costing.
+  const setGstTreatment = async (rate: RateRow, claimable: boolean) => {
+    const what = claimable ? "recoverable (excluded from costing rates)" : "not recoverable (included in costing rates)";
+    if (!window.confirm(`Mark GST on ${rate.party_name ?? rate.party_id}'s ${rate.material} rate as ${what}? Enquiries recalculated after this will use the new treatment.`)) return;
+    setDeciding((current) => new Set(current).add(rate.id));
+    setDecisionNote("");
+    try {
+      await scoped("POST", `/hosted/rates/${encodeURIComponent(rate.id)}/gst-treatment`, { gst_claimable: claimable });
+      await load(material, includeRejected);
+      setDecisionNote(`GST treatment updated to ${claimable ? "recoverable" : "not recoverable"}. Recalculate affected enquiries to apply it.`);
+    } catch (e) { setDecisionNote(`Could not update GST treatment: ${errorText(e)}`); }
     finally { setDeciding((current) => { const next = new Set(current); next.delete(rate.id); return next; }); }
   };
 
@@ -109,11 +138,24 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
     <div className="space-y-6">
       <header className="space-y-1.5">
         <p className="h-kicker">Rate book · workspace</p>
-        <h1 className="h-title">Supplier rates &amp; comparison</h1>
+        <h1 className="h-title">Rates &amp; comparison</h1>
         <p className="h-subtitle">
-          Quoted rates exactly as filed, and landed rates calculated by the engine. Only owner-confirmed rates are used
-          for costing; unconfirmed, stale and rejected rates are labelled, never silently used.
+          Supplier and transporter quotations exactly as filed, and landed rates calculated by the engine. Only
+          owner-confirmed rates are used for costing; unconfirmed, stale and rejected rates are labelled, never silently used.
         </p>
+        <div className="flex flex-wrap gap-2 pt-1" role="group" aria-label="Rate kind filter">
+          {([["all", "All rates"], ["suppliers", "Suppliers"], ["transporters", "Transporters"]] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className={kindFilter === value ? "h-btn h-btn-primary h-btn-sm" : "h-btn h-btn-outline h-btn-sm"}
+              aria-pressed={kindFilter === value}
+              onClick={() => setKindFilter(value)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </header>
 
       <form
@@ -175,22 +217,34 @@ export function RatesScreen({ marketEnabled = false, isOwner = false }: { market
         </p>
       )}
 
-      {!loading && !error && rows.length === 0 && (
+      {!loading && !error && rows.length === 0 && freightRowsSorted.length === 0 && (
         <div className="h-card border-dashed p-6 text-sm text-[var(--h-ink-soft)]">
           <p className="font-semibold text-[var(--h-navy)]">No rates found</p>
-          <p className="mt-1">Ask the AI Agent to read a supplier message and save the quotation for your confirmation.</p>
+          <p className="mt-1">Ask the AI Agent to read a supplier or transporter message and save the quotation for your confirmation.</p>
         </div>
       )}
 
-      {rows.length > 0 && (
+      {kindFilter !== "transporters" && rows.length > 0 && (
         <section aria-label="Supplier quotations" className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-base font-bold text-[var(--h-navy)]">Supplier quotations</h2>
-            <p className="h-help">Quoted prices and engine calculated landed costs</p>
+            <p className="h-help">Quoted prices, GST and engine calculated landed costs, grouped by material</p>
           </div>
           <SupplierComparisonList rows={rows} parties={parties} bestId={best?.id ?? null} replacedIds={replaced}
-            confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate, true) : undefined}
-            onReject={isOwner ? (rate) => void decide(rate, false) : undefined} />
+            confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate.id, true) : undefined}
+            onReject={isOwner ? (rate) => void decide(rate.id, false) : undefined}
+            onGstTreatment={isOwner ? (rate, claimable) => void setGstTreatment(rate, claimable) : undefined} />
+        </section>
+      )}
+      {kindFilter !== "suppliers" && freightRowsSorted.length > 0 && (
+        <section aria-label="Transporter quotations" className="space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-base font-bold text-[var(--h-navy)]">Transporter quotations</h2>
+            <p className="h-help">Compared by route; per-kg figures use truck capacity for comparison only</p>
+          </div>
+          <FreightComparisonList rows={freightRowsSorted} parties={parties}
+            confirming={deciding} onConfirm={isOwner ? (rate) => void decide(rate.id, true) : undefined}
+            onReject={isOwner ? (rate) => void decide(rate.id, false) : undefined} />
         </section>
       )}
       {marketEnabled && <MarketBenchmarkCard quote={marketQuote} unavailableMessage={marketError} />}

@@ -209,9 +209,19 @@ def cost_enquiry(enquiry: Enquiry, rates: list[Rate], freight_rates: list[Freigh
     expected = r2(mat_pp + fr_pp + conv + outbound)
     worst = r2(mat_pp * (ONE + buf_mat) + fr_pp * (ONE + buf_fr) + conv + outbound)
 
+    # Display split: when GST is in the landed cost (owner said not claimable), show it as its own line
+    # so the steel line stays the ex-GST base. The costing maths above is unchanged (mat_pp already
+    # includes that GST, and the buffer applies to mat_pp exactly as before).
+    gst_kg = lines.get("GST (not claimable)", ZERO)
+    gst_pp = kg * gst_kg
     breakdown = [
         CostLine(label=f"steel ({best.party_id}, Rs {best.rate_per_kg_ex_gst}/kg {best.basis.value})",
-                 per_piece=r2(mat_pp), buffer_pct=buf_mat),
+                 per_piece=r2(mat_pp - gst_pp), buffer_pct=buf_mat),
+    ]
+    if gst_kg:
+        breakdown.append(CostLine(label=f"GST {best.gst_pct}% (not claimable)", per_piece=r2(gst_pp),
+                                  buffer_pct=buf_mat))
+    breakdown += [
         CostLine(label="inbound freight", per_piece=r2(fr_pp), buffer_pct=buf_fr),
         CostLine(label="conversion", per_piece=r2(conv)),
     ]

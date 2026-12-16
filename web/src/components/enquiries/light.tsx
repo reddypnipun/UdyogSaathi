@@ -5,21 +5,21 @@ import { cn } from "@/lib/utils";
 // Light is always colour + icon + word (plan, design rule 1). Never colour alone.
 export const LIGHT_META: Record<Light, { word: string; hint: string; icon: typeof CheckCircle2; box: string; text: string }> = {
   green: {
-    word: "Go",
+    word: "Green — Good to quote",
     hint: "Safe margin at this price.",
     icon: CheckCircle2,
     box: "border-green-600 bg-green-50",
     text: "text-green-800",
   },
   amber: {
-    word: "Go with care",
+    word: "Amber — Proceed with care",
     hint: "Above the floor, but inside the cushion.",
     icon: TriangleAlert,
     box: "border-amber-500 bg-amber-50",
     text: "text-amber-900",
   },
   red: {
-    word: "Do not quote",
+    word: "Red — Do not quote",
     hint: "Below the floor at worst-case cost.",
     icon: OctagonX,
     box: "border-red-600 bg-red-50",

@@ -1445,6 +1445,8 @@ AUDITED_READ_ONLY = {  # (method, template): what it reads; no settlement, recov
     ("GET", "/parties"),                         # list_parties
     ("GET", "/enquiries"),                       # list_enquiries
     ("GET", "/enquiries/{enquiry_id}/result"),   # get_enquiry, get_result
+    ("GET", "/freight-rates"),                   # freight_rates, get_party; engine.freight.all_in_trip (pure)
+    ("GET", "/enquiries/{enquiry_id}/costing-diagnosis"),  # dry cost on a prospective view; saves nothing
     ("GET", "/runs"),                            # list_runs (no settle-on-read in api/main.py)
     ("GET", "/runs/{run_id}/steps"),             # steps_for
     ("GET", "/alerts"),                          # materials, settings, price_history, rates_for, freight_rates,
@@ -1551,7 +1553,9 @@ AUDITED_DECIDE.add(("PUT", "/settings"))
 AUDITED_DECIDE.add(("POST", "/hosted/enquiries"))
 AUDITED_DECIDE.update({("GET", "/hosted/recipes"), ("POST", "/hosted/recipes")})
 AUDITED_DECIDE.update({("POST", "/hosted/rates/{rate_id}/confirm"),
-                       ("POST", "/hosted/rates/{rate_id}/reject")})
+                       ("POST", "/hosted/rates/{rate_id}/reject"),
+                       ("POST", "/hosted/rates/{rate_id}/gst-treatment"),  # guarded GST correction, fenced write
+                       ("POST", "/enquiries/{enquiry_id}/recost")})  # in-place recost of one existing enquiry
 AUDITED_PROVIDERS = {("GET", "/hosted/provider-capabilities"): "read",
                      ("POST", "/hosted/voice/transcribe"): "operate",
                      ("GET", "/hosted/market"): "read"}

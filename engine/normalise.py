@@ -67,6 +67,11 @@ def _material(d: QuoteDraft, quoted_on: date, party: Party, kg_per_piece) -> Rat
         material=d.material.strip(),
         rate_per_kg_ex_gst=per_kg,
         gst_pct=d.gst_pct,
+        # Recoverability is the OWNER's tax choice, not something the quote says: a freshly read rate
+        # keeps the model default (claimable) until the owner sets it explicitly via the guarded
+        # gst-treatment correction (POST /rates/{id}/gst-treatment), which returns the previous value.
+        # The rate book always shows the GST amount and gross landed cost either way, so the default
+        # is visible, never silent.
         basis=d.basis,
         terms_days=d.payment_terms_days,
         quoted_on=quoted_on,

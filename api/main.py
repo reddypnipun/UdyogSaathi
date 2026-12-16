@@ -161,27 +161,96 @@ def _today() -> date:
 
 
 def _rate_row(rate, store, today: date) -> dict:
-    """A stored Rate plus the four Rate book fields of web/mock/rates.json (T2.4). Nothing is guessed:
-    landed_per_kg is engine.landed.landed_per_kg rounded with r2, or null when the engine says it is Missing
-    (e.g. ex-works with no freight on the rate: freight depends on the order). reliability is the party's stored
-    value, null = new / no data. stale = valid_until before today, the same rule as the engine and lookup_rates."""
-    from engine.landed import landed_per_kg
+    """A stored Rate plus the Rate book fields of web/mock/rates.json (T2.4). Nothing is guessed:
+    landed_per_kg is the EFFECTIVE costing rate (engine.landed.landed_per_kg: GST included only when the
+    owner said it is not claimable), rounded with r2, or null when the engine says it is Missing
+    (e.g. ex-works with no freight on the rate: freight depends on the order). gst_per_kg and
+    gross_landed_per_kg show the GST that sits behind that figure: gross always includes GST (when the
+    percentage is known), so RS 85/kg + 18% GST extra shows base 85.00, GST 15.30, gross 100.30 even
+    while the effective costing rate excludes a claimable GST. freight_per_kg_applied is the freight the
+    engine actually used (0 for delivered: inbound freight is never added twice). reliability is the
+    party's stored value, null = new / no data. stale = valid_until before today."""
+    from engine.landed import gst_per_kg, gross_landed_per_kg, landed_per_kg
     from engine.money import r2
     from shared.models import Missing
     party = store.get_party(rate.party_id)
     landed = landed_per_kg(rate, None)
+    gross = gross_landed_per_kg(rate, None)
+    gst = gst_per_kg(rate)
+    freight_applied = None
+    if not isinstance(landed, Missing):
+        freight_applied = str(r2({c.label: c.per_piece for c in landed[1]}.get("freight")))
     return rate.model_dump(mode="json") | {
         "party_name": party.name if party else None,
         "landed_per_kg": None if isinstance(landed, Missing) else str(r2(landed[0])),
+        "gst_per_kg": None if gst is None else str(r2(gst)),
+        "gross_landed_per_kg": None if isinstance(gross, Missing) else str(r2(gross[0])),
+        "freight_per_kg_applied": freight_applied,
         "reliability": party.model_dump(mode="json")["reliability"] if party else None,
         "stale": rate.valid_until < today,
     }
 
 
 @app.get("/rates")
-def list_rates(material: str = "MS angle", include_unconfirmed: bool = True, include_rejected: bool = False):
+def list_rates(material: str | None = None, include_unconfirmed: bool = True, include_rejected: bool = False):
+    """Material rates. No material (or a blank one) means EVERY stored material: an empty search must
+    never silently default to one material. An explicit material filters case-insensitively (store)."""
     s, today = get_store(), _today()
-    return [_rate_row(r, s, today) for r in s.rates_for(material, include_unconfirmed, include_rejected)]
+    names = s.materials() if material is None or not material.strip() else [material.strip()]
+    return [_rate_row(r, s, today) for name in names
+            for r in s.rates_for(name, include_unconfirmed, include_rejected)]
+
+
+def _freight_row(freight, store, today: date) -> dict:
+    """A stored FreightRate plus display fields. total_trip_cost is engine.freight.all_in_trip (trip +
+    loading + unloading + waiting). per_kg_at_capacity is that total divided by the truck CAPACITY and is
+    labelled as such by the UI: it is NOT the cost of any actual shipment, whose load may be smaller."""
+    from engine.freight import all_in_trip
+    from engine.money import r2
+    party = store.get_party(freight.party_id)
+    total = all_in_trip(freight)
+    return freight.model_dump(mode="json") | {
+        "party_name": party.name if party else None,
+        "reliability": party.model_dump(mode="json")["reliability"] if party else None,
+        "stale": freight.valid_until < today,
+        "additional_charges": str(r2(freight.loading + freight.unloading + freight.waiting)),
+        "total_trip_cost": str(r2(total)),
+        "per_kg_at_capacity": str(r2(total / freight.capacity_kg)) if freight.capacity_kg else None,
+    }
+
+
+@app.get("/freight-rates")
+def list_freight_rates(include_unconfirmed: bool = True, include_rejected: bool = False):
+    """Transporter quotations (the freight half of the rate book), so the Rates & comparison screen can
+    list, compare and let the owner confirm/reject them through the same authorized endpoints as
+    material rates (POST /rates/{id}/confirm|reject locally, /hosted/rates/{id}/... when hosted)."""
+    s, today = get_store(), _today()
+    return [_freight_row(f, s, today)
+            for f in s.freight_rates(include_unconfirmed, include_rejected)]
+
+
+class GstTreatmentIn(BaseModel):
+    """The owner's explicit GST-recoverability choice for one material rate (guarded correction)."""
+    gst_claimable: bool
+
+
+@app.post("/rates/{rate_id}/gst-treatment")
+def set_rate_gst_treatment(rate_id: str, body: GstTreatmentIn):
+    """Owner correction of one rate's GST treatment. Historical stored values are NEVER changed silently:
+    this endpoint is the explicit act, it returns the previous treatment, and only a MATERIAL rate can be
+    corrected (404 unknown/material-mismatch, 409 for a rejected rate). Costing picks the new treatment up
+    on the next recost; already-saved enquiry results are not rewritten by this call."""
+    s = get_store()
+    existing = s.get_rate(rate_id)
+    if existing is None or not hasattr(existing, "rate_per_kg_ex_gst"):
+        raise HTTPException(404, "material rate not found")
+    if existing.rejected_by_owner:
+        raise HTTPException(409, "a rejected rate's GST treatment cannot be changed")
+    previous = s.set_gst_claimable(rate_id, body.gst_claimable)
+    if previous is None:
+        raise HTTPException(404, "material rate not found")
+    return {"ok": True, "rate_id": rate_id, "gst_claimable": body.gst_claimable,
+            "previous_gst_claimable": previous}
 
 
 def _rate_decision(rate_id: str, confirm: bool) -> dict:
@@ -284,6 +353,86 @@ def enquiry_result(enquiry_id: str):
         return r.model_dump(mode="json", exclude={"walk_away"}) | {
             "price_points": [p.model_dump(mode="json") for p in r.price_points if p.name != "floor"]}
     return r.model_dump(mode="json", exclude={"walk_away"}) | {"walk_away": str(r.walk_away)}
+
+
+class RecostIn(BaseModel):
+    """Owner-supplied missing details for recalculating ONE existing enquiry (never a new one). Every field
+    is optional; only the ones sent change. outbound_freight_per_piece is the seller-paid freight per piece
+    (Rs) the engine needs when freight_payer is "seller"."""
+    outbound_freight_per_piece: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    freight_payer: Literal["seller", "buyer"] | None = None
+    buyer_price: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
+    place: str | None = Field(default=None, min_length=1, max_length=120)
+    product: str | None = Field(default=None, min_length=1, max_length=120)
+    qty: int | None = Field(default=None, gt=0)
+
+
+def _dry_cost(store, enquiry_id: str):
+    """Cost one enquiry WITHOUT saving (the _Prospective view recost_enquiries uses for settings changes)."""
+    from agent.registry import ToolContext
+    from agent.tools.math_tools import CostIn, cost_enquiry_tool
+    view = _Prospective(store, store.settings())
+    ev = AgentEvent(id="costing_diagnosis", kind=EventKind.enquiry_created,
+                    created_at=datetime.now())
+    ctx = ToolContext(run_id="costing_diagnosis", event=ev, store=view, llm=None,
+                      settings=view.settings(), seen_numbers=set())
+    return cost_enquiry_tool(CostIn(enquiry_id=enquiry_id), ctx), view
+
+
+def _missing_from_error(error: str | None) -> list[str]:
+    if error and error.startswith("missing:"):
+        return [m.strip() for m in error[len("missing:"):].split(",") if m.strip()]
+    return []
+
+
+@app.get("/enquiries/{enquiry_id}/costing-diagnosis")
+def costing_diagnosis(enquiry_id: str):
+    """Why an enquiry has no result (or that it now costs). {state: "costed"|"missing", missing: [engine
+    field names], message}. Read-only: nothing is saved, so a still-uncosted enquiry stays uncosted until
+    the owner supplies the missing details through POST .../recost. 404 unknown enquiry."""
+    s = get_store()
+    if s.get_enquiry(enquiry_id) is None:
+        raise HTTPException(404, f"unknown enquiry {enquiry_id}")
+    if s.get_result(enquiry_id) is not None:
+        return {"state": "costed", "missing": [], "message": "This enquiry has a costing result."}
+    res, _view = _dry_cost(s, enquiry_id)
+    if res.ok:
+        return {"state": "costable", "missing": [],
+                "message": "This enquiry can be costed now; press Recalculate to save the result."}
+    return {"state": "missing", "missing": _missing_from_error(res.error),
+            "message": res.error or "not costed yet"}
+
+
+@app.post("/enquiries/{enquiry_id}/recost")
+def recost_one(enquiry_id: str, body: RecostIn):
+    """Recalculate ONE existing enquiry in place (no duplicate is ever created): apply the owner's missing
+    details, then cost through the agent's cost_enquiry tool (same recipe lookup, screening and engine as
+    the agent path) and persist the result. 422 with the still-missing fields when it cannot be costed yet
+    (nothing is drafted or sent); the enquiry keeps any details the owner just supplied so the next retry
+    only needs what is still missing."""
+    s = get_store()
+    enquiry = s.get_enquiry(enquiry_id)
+    if enquiry is None:
+        raise HTTPException(404, f"unknown enquiry {enquiry_id}")
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if body.outbound_freight_per_piece is not None and \
+            (body.freight_payer or enquiry.freight_payer) != "seller":
+        raise HTTPException(422, "outbound_freight_per_piece is only for enquiries where we pay freight "
+                                 "(freight_payer 'seller'); leave it out when the buyer pays")
+    if updates.get("freight_payer") == "buyer":
+        updates["outbound_freight_per_piece"] = None
+    if updates:
+        enquiry = enquiry.model_copy(update=updates)
+        s.add_enquiry(enquiry)  # upsert by id in both stores: same row, never a duplicate
+    res, _view = _dry_cost(s, enquiry_id)
+    if not res.ok:
+        missing = _missing_from_error(res.error)
+        detail = res.error or "could not be costed"
+        if missing:
+            detail += f" — still missing: {', '.join(missing)}"
+        raise HTTPException(422, detail)
+    s.save_result(_view.saved[enquiry_id])
+    return s.get_result(enquiry_id).model_dump(mode="json")
 
 
 @app.get("/enquiries/{enquiry_id}/price")

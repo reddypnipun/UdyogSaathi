@@ -13,6 +13,7 @@ from api import workspace_context as wc
 from api.auth import SessionAuth
 from api.consequential import ConcurrentChange, ConsequentialRefused, authorized_write, clock_of, owner_fence
 from api.store_sql import SqlStore, decide_statement, freight_rates, rates
+from pydantic import BaseModel
 from shared.models import FreightRate
 
 router = APIRouter()
@@ -96,3 +97,50 @@ async def reject(request: Request, rate_id: str):
     if not wc.is_hosted():
         raise HTTPException(404)
     return await run_in_threadpool(wc.bind_to_current_context(_decide), request, rate_id, False)
+
+
+class GstTreatmentIn(BaseModel):
+    gst_claimable: bool
+
+
+def _set_gst(request: Request, rate_id: str, claimable: bool):
+    """Guarded GST-treatment correction inside the same atomic owner boundary as confirm/reject:
+    material rates only, never a rejected one, returns the previous treatment (nothing silent)."""
+    from sqlalchemy import update as sa_update
+    scope = wc.require_scope()
+    runtime = wc.active_runtime(request.app)
+    if (runtime is None or scope.principal is None or not isinstance(scope.store, SqlStore)
+            or scope.store.workspace is None or not isinstance(runtime.authenticator, SessionAuth)):
+        raise HTTPException(403, "rate decision unavailable")
+    if not RATE_ID.fullmatch(rate_id):
+        raise HTTPException(404, "rate not found")
+    try:
+        with runtime.operation():
+            with authorized_write(runtime.authenticator.control, scope, scope.store,
+                                  capability=wc.DECIDE, clock=clock_of(runtime.authenticator)) as conn:
+                row = conn.execute(select(rates.c.gst_claimable, rates.c.rejected_by_owner)
+                                   .where(rates.c.id == rate_id)).first()
+                if row is None:
+                    raise HTTPException(404, "material rate not found")
+                if row.rejected_by_owner:
+                    raise HTTPException(409, "a rejected rate's GST treatment cannot be changed")
+                previous = bool(row.gst_claimable)
+                conn.execute(sa_update(rates).where(rates.c.id == rate_id)
+                             .values(gst_claimable=bool(claimable)))
+                return {"ok": True, "rate_id": rate_id, "gst_claimable": bool(claimable),
+                        "previous_gst_claimable": previous}
+    except (ConcurrentChange, ConsequentialRefused):
+        raise HTTPException(409, "authorization changed or unavailable") from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.error("hosted GST treatment failed (%s)", type(exc).__name__)
+        raise HTTPException(503, "rate decision temporarily unavailable") from None
+
+
+@router.post("/hosted/rates/{rate_id}/gst-treatment")
+async def gst_treatment(request: Request, rate_id: str, body: GstTreatmentIn):
+    if not wc.is_hosted():
+        raise HTTPException(404)
+    return await run_in_threadpool(wc.bind_to_current_context(_set_gst), request, rate_id,
+                                   body.gst_claimable)

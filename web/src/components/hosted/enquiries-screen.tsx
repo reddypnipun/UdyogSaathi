@@ -37,7 +37,19 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
   const [newQty, setNewQty] = useState("");
   const [newPlace, setNewPlace] = useState("");
   const [newFreight, setNewFreight] = useState<"seller" | "buyer">("seller");
+  const [newOutbound, setNewOutbound] = useState("");
   const [newBuyerPrice, setNewBuyerPrice] = useState("");
+  // Recovery form for an enquiry the engine could not cost yet (missing information, supplied in place).
+  const [diagMessage, setDiagMessage] = useState("");
+  const [diagMissing, setDiagMissing] = useState<string[]>([]);
+  const [fixFreight, setFixFreight] = useState<"seller" | "buyer">("buyer");
+  const [fixOutbound, setFixOutbound] = useState("");
+  const [fixProduct, setFixProduct] = useState("");
+  const [fixQty, setFixQty] = useState("");
+  const [fixPlace, setFixPlace] = useState("");
+  const [fixBuyerPrice, setFixBuyerPrice] = useState("");
+  const [recostBusy, setRecostBusy] = useState(false);
+  const [recostNote, setRecostNote] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
   const [createNote, setCreateNote] = useState("");
   const createKey = useRef<string | null>(null);
@@ -87,7 +99,29 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
       } catch (e) {
         if (!client.isCurrent(epoch)) return;
         const status = (e as { status?: number })?.status;
-        if (status === 409) setResultState("waiting");
+        if (status === 409) {
+          setResultState("waiting");
+          // Ask the engine why: deterministic diagnosis (recipe, confirmed rates, freight, GST…),
+          // so the owner can supply exactly what is missing and recalculate this same enquiry.
+          const all = await scoped<Enquiry[]>("GET", "/enquiries").catch(() => [] as Enquiry[]);
+          const enq = all.find((x) => x.id === id);
+          setFixFreight(enq?.freight_payer ?? "buyer");
+          setFixOutbound(enq?.outbound_freight_per_piece ?? "");
+          setFixProduct(enq?.product ?? "");
+          setFixQty(enq ? String(enq.qty) : "");
+          setFixPlace(enq?.place ?? "");
+          setFixBuyerPrice(enq?.buyer_price ?? "");
+          setRecostNote("");
+          try {
+            const diag = await scoped<{ state: string; missing: string[]; message: string }>(
+              "GET", `/enquiries/${encodeURIComponent(id)}/costing-diagnosis`
+            );
+            if (!client.isCurrent(epoch)) return;
+            setDiagMissing(diag.missing ?? []);
+            setDiagMessage(diag.message ?? "");
+            if (diag.state === "costable") setDiagMessage("This enquiry can be costed now — press Recalculate.");
+          } catch { /* diagnosis is advisory; the form below still lets the owner recalculate */ }
+        }
         else if (status === 404) setResultState("unknown");
         else {
           setResultState("error");
@@ -137,6 +171,7 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
         qty: Number(newQty),
         place: newPlace.trim() || null,
         freight_payer: newFreight,
+        ...(newFreight === "seller" && newOutbound.trim() ? { outbound_freight_per_piece: newOutbound.trim() } : {}),
         buyer_price: newBuyerPrice.trim() ? newBuyerPrice.trim() : null,
         idempotency_key: createKey.current,
       });
@@ -147,6 +182,28 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
     } catch (err) {
       setCreateNote(`Could not create enquiry: ${errorText(err)} Retry reuses the same submission key.`);
     } finally { setCreateBusy(false); }
+  };
+
+  // Recalculate this same enquiry in place (never a duplicate) with the owner's supplied details.
+  const recalculate = async () => {
+    if (!selectedId || recostBusy) return;
+    setRecostBusy(true); setRecostNote("");
+    try {
+      const body: Record<string, unknown> = {
+        freight_payer: fixFreight,
+        product: fixProduct.trim() || undefined,
+        qty: fixQty.trim() ? Number(fixQty) : undefined,
+        place: fixPlace.trim() || undefined,
+        buyer_price: fixBuyerPrice.trim() || null,
+      };
+      if (fixFreight === "seller" && fixOutbound.trim()) body.outbound_freight_per_piece = fixOutbound.trim();
+      await scoped("POST", `/enquiries/${encodeURIComponent(selectedId)}/recost`, body);
+      setRecostNote("Recalculated — the costing is below.");
+      await loadList();
+      await open(selectedId);
+    } catch (e) {
+      setRecostNote(`Still not costable: ${errorText(e)} Supply the missing detail and recalculate again — this enquiry is kept, no duplicate is created.`);
+    } finally { setRecostBusy(false); }
   };
 
   const selected = items.find((e) => e.id === selectedId) ?? null;
@@ -227,6 +284,13 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
               <label htmlFor="new-price" className="h-label">Buyer&apos;s price per piece, Rs (optional)</label>
               <input id="new-price" className="h-input" inputMode="decimal" value={newBuyerPrice} onChange={(ev) => setNewBuyerPrice(ev.target.value)} />
             </div>
+            {newFreight === "seller" && (
+              <div>
+                <label htmlFor="new-outbound" className="h-label">Our outbound freight per piece, Rs</label>
+                <input id="new-outbound" className="h-input" inputMode="decimal" value={newOutbound} onChange={(ev) => setNewOutbound(ev.target.value)} placeholder="Needed to cost it when we pay freight" />
+                <p className="h-help mt-1">Leave blank and the enquiry will ask for it before it can be costed.</p>
+              </div>
+            )}
             <div className="sm:col-span-2">
               <button type="submit" className="h-btn h-btn-primary" disabled={createBusy} aria-busy={createBusy}>
                 {createBusy && <Loader2 className="size-4 animate-spin" aria-hidden />} Create enquiry &amp; cost it
@@ -293,17 +357,66 @@ export function EnquiriesScreen({ isOwner }: { isOwner: boolean }) {
               <p className="mt-1">Its costing, price points and quotes will open here.</p>
             </div>
           ) : resultState === "waiting" ? (
-            <div className="h-card space-y-2 p-6 text-sm">
+            <div className="h-card space-y-3 p-6 text-sm">
               <p className="flex items-center gap-2 font-semibold text-[var(--h-navy)]">
                 <Clock className="size-4" aria-hidden /> Not costed yet
               </p>
               <p className="h-help">
-                The stored enquiry exists but has no costing result yet. Refresh to check again; ask the agent on the
-                AI Agent if it stays uncosted.
+                This enquiry is stored but the engine could not cost it yet
+                {diagMessage ? `: ${diagMessage}` : "."}
+                {diagMissing.length > 0 && <> Still missing: {diagMissing.join(", ")}.</>}
               </p>
-              <button type="button" className="h-btn h-btn-outline h-btn-sm" onClick={() => void open(selected.id)}>
-                Check again
-              </button>
+              {isOwner ? (
+                <form
+                  className="grid gap-3 sm:grid-cols-2"
+                  onSubmit={(e) => { e.preventDefault(); void recalculate(); }}
+                >
+                  <div>
+                    <label htmlFor="fix-product" className="h-label">Product</label>
+                    <input id="fix-product" className="h-input" value={fixProduct} onChange={(e) => setFixProduct(e.target.value)} />
+                  </div>
+                  <div>
+                    <label htmlFor="fix-qty" className="h-label">Quantity (pieces)</label>
+                    <input id="fix-qty" className="h-input" inputMode="numeric" value={fixQty} onChange={(e) => setFixQty(e.target.value)} />
+                  </div>
+                  <div>
+                    <label htmlFor="fix-place" className="h-label">Delivery place</label>
+                    <input id="fix-place" className="h-input" value={fixPlace} onChange={(e) => setFixPlace(e.target.value)} />
+                  </div>
+                  <div>
+                    <label htmlFor="fix-freight" className="h-label">Who pays freight</label>
+                    <select id="fix-freight" className="h-select" value={fixFreight} onChange={(e) => setFixFreight(e.target.value as "seller" | "buyer")}>
+                      <option value="seller">We pay (seller)</option>
+                      <option value="buyer">Buyer pays</option>
+                    </select>
+                  </div>
+                  {fixFreight === "seller" && (
+                    <div>
+                      <label htmlFor="fix-outbound" className="h-label">Our outbound freight per piece (Rs)</label>
+                      <input id="fix-outbound" className="h-input" inputMode="decimal" value={fixOutbound} onChange={(e) => setFixOutbound(e.target.value)} placeholder="Required when we pay freight" />
+                    </div>
+                  )}
+                  <div>
+                    <label htmlFor="fix-buyer-price" className="h-label">Buyer price per piece, Rs (optional)</label>
+                    <input id="fix-buyer-price" className="h-input" inputMode="decimal" value={fixBuyerPrice} onChange={(e) => setFixBuyerPrice(e.target.value)} />
+                  </div>
+                  <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+                    <button type="submit" className="h-btn h-btn-primary h-btn-sm" disabled={recostBusy} aria-busy={recostBusy}>
+                      {recostBusy && <Loader2 className="size-4 animate-spin" aria-hidden />} Recalculate this enquiry
+                    </button>
+                    <button type="button" className="h-btn h-btn-outline h-btn-sm" onClick={() => void open(selected.id)}>
+                      Check again
+                    </button>
+                  </div>
+                  {recostNote && <p role="status" className="h-help sm:col-span-2">{recostNote}</p>}
+                  <p className="h-help sm:col-span-2">
+                    Recalculating updates this same enquiry — no duplicate is created. If a confirmed rate, recipe
+                    or GST treatment is missing, fix that on the Rates &amp; comparison or Settings screen, then recalculate.
+                  </p>
+                </form>
+              ) : (
+                <p className="h-help">Ask the owner to supply the missing details and recalculate.</p>
+              )}
             </div>
           ) : resultState === "unknown" ? (
             <p className="h-alert">No such enquiry in this workspace. Choose another enquiry from the list.</p>

@@ -352,8 +352,10 @@ def test_authentication_opens_no_other_route(hosted, monkeypatch):
         assert r.status_code == 403 and r.json() == {"detail": wc.NOT_IN_HOSTED}, (method, template)
         refused += 1
     assert refused >= 20
+    # PUT /settings is an admitted hosted DECIDE route (audited in test_workspace_context), so it is not
+    # in this refused list; it was failing on the base commit before this change.
     for method, path in (("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/redoc"), ("OPTIONS", "/enquiries"),
-                         ("PUT", "/settings"), ("POST", "/approvals/appr_1/decide"), ("POST", "/simulate/button"),
+                         ("POST", "/approvals/appr_1/decide"), ("POST", "/simulate/button"),
                          ("DELETE", "/auth/session"), ("GET", "/auth/login"), ("GET", "/auth/session/")):
         r = call(hosted, method, path, json_body={}, **sec,
                  headers={"Access-Control-Request-Method": "GET"} if method == "OPTIONS" else None)

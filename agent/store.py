@@ -114,6 +114,10 @@ class AgentStore(Protocol):
     # Atomic: check and change in one step. SqlStore: UPDATE ... SET confirmed_by_owner|rejected_by_owner = true
     # WHERE id = :id AND NOT confirmed_by_owner AND NOT rejected_by_owner; 1 row = won, 0 rows = re-read to classify.
     def decide_rate(self, rate_id: str, confirm: bool) -> RateDecision: ...
+    # Guarded GST-treatment correction (owner only, via the API): sets gst_claimable on a MATERIAL rate
+    # and returns the previous value; None when the id is unknown or names a freight rate. Never called
+    # silently: historical stored values stay until the owner makes this explicit choice.
+    def set_gst_claimable(self, rate_id: str, claimable: bool) -> Optional[bool]: ...
     def recipe_for(self, product: str) -> Optional[Recipe]: ...
     def list_recipes(self) -> list[Recipe]: ...
     def save_recipe(self, recipe: Recipe) -> None: ...  # upsert by product (hosted Settings editor; seed remains the default)
@@ -239,6 +243,15 @@ class InMemoryStore:
                 return "confirmed"
             r.rejected_by_owner = True
             return "rejected"
+
+    def set_gst_claimable(self, rate_id, claimable):
+        r = next((x for x in self.rates if x.id == rate_id), None)
+        if r is None:
+            return None
+        previous = r.gst_claimable
+        r.gst_claimable = bool(claimable)
+        return previous
+
     def recipe_for(self, product): return self.recipes.get(product)
     def list_recipes(self): return list(self.recipes.values())
     def save_recipe(self, recipe): self.recipes[recipe.product] = recipe

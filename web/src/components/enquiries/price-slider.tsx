@@ -1,8 +1,9 @@
 "use client";
 import { rs } from "./fmt";
 
-// Range is floor - 10% to stretch + 10% (plan Y3.1). Only the slider's ends are worked out here, for display;
-// profit, margin and the light at any price come from GET /enquiries/{id}/price.
+// Range is half the floor to stretch + 10%, so loss-making prices can be tested on the slider itself
+// (and typed in the manual input). Only the slider's ends are worked out here, for display; profit,
+// margin and the light at any price come from GET /enquiries/{id}/price.
 export function PriceSlider({
   floor,
   stretch,
@@ -14,7 +15,7 @@ export function PriceSlider({
   value: string;
   onChange: (v: string) => void;
 }) {
-  const min = Math.floor(Number(floor) * 0.9);
+  const min = Math.max(1, Math.floor(Number(floor) * 0.5));
   const max = Math.ceil(Number(stretch) * 1.1);
   return (
     <div>

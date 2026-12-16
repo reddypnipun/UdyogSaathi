@@ -178,11 +178,41 @@ export interface RateRow {
   material: string;
   rate_per_kg_ex_gst: Money;
   basis: Basis;
-  landed_per_kg?: Money | null;
+  landed_per_kg?: Money | null; // effective costing rate (GST in only when not claimable)
+  gst_pct?: Money | null;
+  gst_claimable?: boolean; // the owner's explicit GST treatment (guarded correction endpoint)
+  gst_per_kg?: Money | null;
+  gross_landed_per_kg?: Money | null; // always including GST when the % is known
+  freight_per_kg_applied?: Money | null;
   quoted_on?: IsoDate; // in the live Rate (shared/models.py); not in web/mock/rates.json
   valid_until: IsoDate;
   confirmed_by_owner: boolean;
   rejected_by_owner?: boolean; // Tarang's change (approved by Nipun): a rejected rate can never be confirmed or used
+  reliability?: Money | null;
+  stale?: boolean;
+}
+
+// GET /freight-rates: a stored FreightRate plus party_name/reliability/stale and engine trip totals.
+// per_kg_at_capacity divides by truck capacity for comparison only; it is not a shipment cost.
+export interface FreightRow {
+  id: string;
+  party_id: string;
+  party_name?: string;
+  route_from: string;
+  route_to: string;
+  trip_rate: Money;
+  loading: Money;
+  unloading: Money;
+  waiting: Money;
+  additional_charges?: Money | null;
+  total_trip_cost?: Money | null;
+  per_kg_at_capacity?: Money | null;
+  capacity_kg: Money;
+  is_verbal?: boolean;
+  quoted_on?: IsoDate;
+  valid_until: IsoDate;
+  confirmed_by_owner: boolean;
+  rejected_by_owner?: boolean;
   reliability?: Money | null;
   stale?: boolean;
 }

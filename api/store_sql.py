@@ -840,6 +840,16 @@ class SqlStore:
                 raise RuntimeError(f"rate {rate_id} is awaiting but the guarded update did not apply")
         return "not_found"
 
+    def set_gst_claimable(self, rate_id, claimable):
+        with self._write() as c:
+            row = c.execute(select(rates.c.gst_claimable).where(rates.c.id == rate_id)).first()
+            if row is None:
+                return None
+            previous = bool(row.gst_claimable)
+            c.execute(update(rates).where(rates.c.id == rate_id)
+                      .values(gst_claimable=bool(claimable)))
+            return previous
+
     def recipe_for(self, product):
         with self._read() as c:
             row = c.execute(select(recipes).where(recipes.c.product == product)).first()

@@ -89,7 +89,7 @@ export function SettingsScreen() {
         <section className="h-card p-4 sm:p-5" aria-label="Pricing settings form">
           <form onSubmit={(e) => void save(e)} noValidate className="space-y-5">
             <PctField id="floor" label="Floor margin" help="The lowest margin you accept at worst-case cost. Below it the light is red: Do not quote." value={floor} onChange={(v) => { setFloor(v); setSaved(false); }} />
-            <PctField id="cushion" label="Cushion above the floor" help="Margins inside this band show amber: Go with care." value={cushion} onChange={(v) => { setCushion(v); setSaved(false); }} />
+            <PctField id="cushion" label="Cushion above the floor" help="Margins inside this band show amber: Proceed with care." value={cushion} onChange={(v) => { setCushion(v); setSaved(false); }} />
             {current.price_move_threshold_pct != null && (
               <PctField id="threshold" label="Price move alert" help="Alert me when a material's average monthly rate moves at least this much, up or down. Not used in costing." value={threshold} onChange={(v) => { setThreshold(v); setSaved(false); }} />
             )}
