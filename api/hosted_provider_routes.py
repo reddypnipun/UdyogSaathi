@@ -17,7 +17,7 @@ _lock = threading.Lock()
 _day = ""
 _voice_total = 0
 _voice_by_user: dict[str, int] = {}
-_market_refreshes = 0
+_market_retry_after = 0.0
 _market_result: tuple[float, dict] | None = None
 VOICE_LIMIT = 16 * 1024 * 1024  # the original assisted WhatsApp voice-note bound
 VOICE_MIMES = {"audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/wav", "audio/x-wav", "audio/webm"}
@@ -28,10 +28,10 @@ def _today() -> str:
 
 
 def _roll_day() -> None:
-    global _day, _voice_total, _market_refreshes
+    global _day, _voice_total
     today = _today()
     if _day != today:
-        _day, _voice_total, _market_refreshes = today, 0, 0
+        _day, _voice_total = today, 0
         _voice_by_user.clear()
 
 
@@ -105,14 +105,14 @@ async def market(request: Request):
 
 def _market_benchmark():
     import time
-    global _market_refreshes, _market_result
+    global _market_retry_after, _market_result
     with _lock:
         _roll_day()
         if _market_result and time.monotonic() - _market_result[0] < 3600:
             return _market_result[1]
-        if _market_refreshes >= 20:
-            raise HTTPException(429, "market refresh limit reached for today")
-        _market_refreshes += 1  # reserve before the external call
+        if time.monotonic() < _market_retry_after:
+            raise HTTPException(503, "market benchmark temporarily unavailable; retry shortly")
+        _market_retry_after = time.monotonic() + 900
         from agent.tools.market_tools import MarketIn, market_price
         try:
             result = market_price(MarketIn(symbol="HRC-STEEL"), None)
